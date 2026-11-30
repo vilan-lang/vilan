@@ -178,7 +178,9 @@ pub fn key_mut<'a, S: 'static, F: 'static>(
 ///   non-capturing functions the emitter writes at the literal, each a field
 ///   chain with a `match` at every variant step.
 /// - [`MaybeAccess::Composed`]: a composition's (`then`, `some()`): one `Rc`
-///   holding both halves.
+///   holding both halves; and a literal's that HOLDS a value (S3b,
+///   `Doc.tags[i]`, `Doc.scores[name]`, [`MaybeAccess::capturing`]): one `Rc`
+///   holding the two projections, which capture the position or the hash.
 pub enum MaybeAccess<S: 'static, F: 'static> {
     /// A total key's access.
     Total(KeyAccess<S, F>),
@@ -206,6 +208,19 @@ impl<S: 'static, F: 'static> MaybeAccess<S, F> {
     /// A total key's access, held as a `MaybeKey`'s.
     pub fn total(access: &KeyAccess<S, F>) -> Self {
         MaybeAccess::Total(access.clone())
+    }
+
+    /// B711 S3b: a literal's access when it holds a value step — two
+    /// projections that capture the position (or the entry's hash) the
+    /// literal was built with, behind one shared allocation, so a copy of the
+    /// key is a count bump. Counted with the compositions for the leak gate.
+    pub fn capturing<Read, Write>(read: Read, write: Write) -> Self
+    where
+        Read: for<'a> Fn(&'a S) -> Option<&'a F> + 'static,
+        Write: for<'a> Fn(&'a mut S) -> Option<&'a mut F> + 'static,
+    {
+        COMPOSITIONS_MINTED.fetch_add(1, Ordering::Relaxed);
+        MaybeAccess::Composed(Rc::new(Capturing { read, write }))
     }
 
     /// This access followed by `next`'s. Two total halves stay total (one
@@ -266,6 +281,33 @@ impl<S: 'static, M: 'static, F: 'static> Probe<S, F>
 
     fn probe_mut<'a>(&self, subject: &'a mut S) -> Option<&'a mut F> {
         self.next.probe_mut(self.first.probe_mut(subject)?)
+    }
+}
+
+/// A literal's two capturing projections ([`MaybeAccess::capturing`]).
+struct Capturing<Read, Write> {
+    read: Read,
+    write: Write,
+}
+
+/// Released as a composition is, for the leak gate.
+impl<Read, Write> Drop for Capturing<Read, Write> {
+    fn drop(&mut self) {
+        COMPOSITIONS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<S, F, Read, Write> Probe<S, F> for Capturing<Read, Write>
+where
+    Read: for<'a> Fn(&'a S) -> Option<&'a F>,
+    Write: for<'a> Fn(&'a mut S) -> Option<&'a mut F>,
+{
+    fn probe<'a>(&self, subject: &'a S) -> Option<&'a F> {
+        (self.read)(subject)
+    }
+
+    fn probe_mut<'a>(&self, subject: &'a mut S) -> Option<&'a mut F> {
+        (self.write)(subject)
     }
 }
 
@@ -416,6 +458,26 @@ mod tests {
             panic!("a miss leaves the place alone");
         };
         assert_eq!(radius, 3.0);
+    }
+
+    #[test]
+    fn keys_a_capturing_access_reaches_the_position_it_was_built_with() {
+        let at = 1usize;
+        let tag = MaybeAccess::<Vec<String>, String>::capturing(
+            move |list| list.get(at),
+            move |list| list.get_mut(at),
+        );
+        let copy = tag.clone();
+        let mut tags = vec!["a".to_string(), "b".to_string()];
+        assert!(maybe_put(&copy, &mut tags, "c".to_string()));
+        assert_eq!(maybe_get(&tag, &tags).as_deref(), Some("c"));
+        tags.truncate(1);
+        assert!(!maybe_put(&tag, &mut tags, "d".to_string()), "past the end misses");
+        assert_eq!(tags, vec!["a".to_string()], "and pushes nothing");
+        let MaybeAccess::Composed(shared) = &tag else {
+            panic!("a capturing access is one shared allocation");
+        };
+        assert_eq!(Rc::strong_count(shared), 2, "a copy shares it");
     }
 
     #[test]

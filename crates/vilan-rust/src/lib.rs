@@ -6370,7 +6370,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 self.number_literal(id, whole, fraction, suffix, span)?
             }
             Expr::String(text) => format!("vilan_rt::str_new({})", rust_string(text)),
-            Expr::Key(steps) => self.key_literal(id, &steps, span)?,
+            Expr::Key(steps) => self.key_literal(id, &steps, depth, span)?,
             // debugging.md S0: a `[track_caller]` call's location argument, a
             // `Copy` handle over a `&'static str`.
             Expr::CallerLocation(anchor) => format!(
@@ -11636,6 +11636,18 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let write = self.maybe_key_probe(root, steps, true, span)?;
         let root = self.rust_type(root, span)?;
         let field = self.rust_type(field, span)?;
+        let operands = vilan_core::analyzer::key_operands(steps).count();
+        if operands > 0 {
+            // S3b: the projections hold the literal's values (`__kv0`, ..,
+            // bound where it is written), each closure its own copy.
+            let copies: String = (0..operands)
+                .map(|at| format!("let __kv{at} = __kv{at}.clone(); "))
+                .collect();
+            return Ok(format!(
+                "vilan_rt::MaybeAccess::<{root}, {field}>::capturing({{ {copies}move |subject: &{root}| {read} }}, \
+                 {{ {copies}move |subject: &mut {root}| {write} }})"
+            ));
+        }
         Ok(format!(
             "vilan_rt::MaybeAccess::<{root}, {field}>::field(|subject| {read}, |subject| {write})"
         ))
@@ -11657,6 +11669,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let mut closers: Vec<&str> = Vec::new();
         let mut place = "(*subject)".to_string();
         let mut reached = self.deeply_resolved(root);
+        let mut operand_at = 0;
         for (depth, step) in steps.iter().enumerate() {
             match *step {
                 KeyLiteralStep::Field(owner, index) => {
@@ -11716,6 +11729,49 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     );
                     closers.push(", _ => None }");
                     reached = self.declared_under(&generics, &arguments, declared);
+                    place = format!("(*{binding})");
+                }
+                // S3b: a position, `Vec::get` (a fixed array's slice `get`),
+                // and an entry, the map table's lookup by the held hash —
+                // neither creates the place.
+                KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => {
+                    let operand = format!("__kv{operand_at}");
+                    operand_at += 1;
+                    let get = if mutable { "get_mut" } else { "get" };
+                    let lookup = match (*step, self.resolve(reached).cloned()) {
+                        (KeyLiteralStep::Position(_), Some(Type::Array(element, _))) => {
+                            reached = self.deeply_resolved(element);
+                            format!("{place}.{get}({operand})")
+                        }
+                        (KeyLiteralStep::Position(_), Some(Type::Struct(_, arguments)))
+                            if arguments.len() == 1 =>
+                        {
+                            reached = self.deeply_resolved(arguments[0]);
+                            format!("{place}.{get}({operand})")
+                        }
+                        (KeyLiteralStep::Entry(_), Some(Type::Struct(map, arguments)))
+                            if arguments.len() == 2 =>
+                        {
+                            let table = self
+                                .program
+                                .structs
+                                .get(&map)
+                                .and_then(|declaration| declaration.fields.first())
+                                .map(|field| sanitize(field.name))
+                                .ok_or_else(|| unsupported("a map step into no map", span))?;
+                            reached = self.deeply_resolved(arguments[1]);
+                            format!("{place}.{table}.{get}(&{operand})")
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "a value key step into no list, array or map",
+                                span,
+                            ));
+                        }
+                    };
+                    let binding = format!("__slot{depth}");
+                    let _ = write!(out, "match {lookup} {{ Some({binding}) => ");
+                    closers.push(", None => None }");
                     place = format!("(*{binding})");
                 }
             }
@@ -11817,10 +11873,11 @@ impl<'a, 'src> Emitter<'a, 'src> {
         &mut self,
         id: Id,
         steps: &[KeyLiteralStep],
+        depth: usize,
         span: Span,
     ) -> Result<String, Error> {
         let (kind, arguments) = self.key_type_arguments(id, span)?;
-        self.key_literal_of(kind, &arguments, steps, span)
+        self.key_literal_of(kind, &arguments, steps, depth, span)
     }
 
     /// [`Self::key_literal`] at a known key struct (`Key` or `MaybeKey`) and
@@ -11830,6 +11887,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         kind: Id,
         arguments: &[TypeId],
         steps: &[KeyLiteralStep],
+        depth: usize,
         span: Span,
     ) -> Result<String, Error> {
         let key = self.ensure_struct(kind, arguments, span)?.name;
@@ -11871,10 +11929,24 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let path = self.ensure_struct(path_id, &[], span)?.name;
         let step = self.ensure_struct(step_id, &[], span)?.name;
         let mut parts = Vec::new();
+        // S3b: a value step's operand, bound where the literal is written.
+        let operands = self.key_operand_bindings(steps, depth)?;
+        let mut operand_at = 0;
         for literal_step in steps {
             let (index, name, kind) = match *literal_step {
+                KeyLiteralStep::Position(_) => {
+                    let position = format!("__kv{operand_at}");
+                    operand_at += 1;
+                    (position, "", self.variant_path(step_kind_id, 2, &[], span)?)
+                }
+                KeyLiteralStep::Entry(_) => {
+                    let hash = format!("__kv{operand_at}.clone()");
+                    operand_at += 1;
+                    let kind_path = self.variant_path(step_kind_id, 3, &[], span)?;
+                    ("0usize".to_string(), "", format!("{kind_path}({hash})"))
+                }
                 KeyLiteralStep::Field(owner, index) => (
-                    index,
+                    format!("{index}usize"),
                     self.program
                         .structs
                         .get(&owner)
@@ -11891,15 +11963,19 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     let width = declared.map_or(1, |declared| declared.data_type_ids.len());
                     let kind_path = self.variant_path(step_kind_id, 1, &[], span)?;
                     (
-                        variant,
+                        format!("{variant}usize"),
                         declared.map_or("", |declared| declared.name),
                         format!("{kind_path}({slot}usize, {width}usize)"),
                     )
                 }
             };
+            let owner = literal_step
+                .owner()
+                .map(|owner| self.program.key_step_owner(owner))
+                .unwrap_or_default();
             parts.push(format!(
-                "{step} {{ owner: vilan_rt::str_new({}), index: {index}usize, name: vilan_rt::str_new({}), kind: {kind} }}",
-                rust_literal(&self.program.key_step_owner(literal_step.owner())),
+                "{step} {{ owner: vilan_rt::str_new({}), index: {index}, name: vilan_rt::str_new({}), kind: {kind} }}",
+                rust_literal(&owner),
                 rust_literal(name),
             ));
         }
@@ -11913,6 +11989,10 @@ impl<'a, 'src> Emitter<'a, 'src> {
             "{key} {{ erased: {path} {{ parts: vec![{}] }}, {KEY_ACCESS}: {access} }}",
             parts.join(", ")
         );
+        // S3b: a literal holding a value is built where it is written.
+        if !operands.is_empty() {
+            return Ok(format!("{{ {operands}{value} }}"));
+        }
         // Built once per thread and copied where it is written, as the JS
         // emitter hoists one constant per distinct literal: evaluating a
         // literal is a copy (one allocation, the path's list; its strings are
@@ -11940,6 +12020,23 @@ impl<'a, 'src> Emitter<'a, 'src> {
         self.types.insert(slot, out);
         self.key_literals.insert(value, name.clone());
         Ok(format!("{name}()"))
+    }
+
+    /// B711 S3b: `let __kv0 = ..; ` for each value step's operand of a key
+    /// literal, in step order — a position's `usize`, an entry's `Hash` —
+    /// evaluated once, where the literal is written. Empty for a literal of
+    /// field and variant steps.
+    fn key_operand_bindings(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        depth: usize,
+    ) -> Result<String, Error> {
+        let mut out = String::new();
+        for (at, operand) in vilan_core::analyzer::key_operands(steps).enumerate() {
+            let value = self.expecting_nothing(|emitter| emitter.value_of(operand, depth))?;
+            let _ = write!(out, "let __kv{at} = {value}; ");
+        }
+        Ok(out)
     }
 
     /// B711 S2b: the lent form of a key literal's rendering (`__key_literal3()`
@@ -19309,6 +19406,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 | Intrinsic::MaybeKeyChange
                 | Intrinsic::MaybeKeyPut
                 | Intrinsic::OptionSomeKey
+                | Intrinsic::PositionKey
         ) {
             return self.maybe_key_intrinsic(intrinsic, argument_ids, call, depth, span);
         }
@@ -19535,6 +19633,23 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 kind,
                 &arguments,
                 &[KeyLiteralStep::Variant(option, 0, 0)],
+                depth,
+                span,
+            );
+        }
+        // S3b: `list_at<E>(at)` / `array_at<E, N>(at)` — the one position
+        // step, rooted at the collection, holding the argument.
+        if matches!(intrinsic, Intrinsic::PositionKey) {
+            let call = call.ok_or_else(|| unsupported("`list_at` outside a call", span))?;
+            let at = *argument_ids
+                .first()
+                .ok_or_else(|| unsupported("`list_at` without its position", span))?;
+            let (kind, arguments) = self.key_type_arguments(call, span)?;
+            return self.key_literal_of(
+                kind,
+                &arguments,
+                &[KeyLiteralStep::Position(at)],
+                depth,
                 span,
             );
         }
@@ -19912,6 +20027,11 @@ impl<'a, 'src> Emitter<'a, 'src> {
             // receiver is the VALUE, not a place, so it is borrowed rather than
             // moved: a `Map::insert` hashes the key and then stores it.
             Intrinsic::CanonicalHash => format!("vilan_rt::canonical_hash(&{})", next()),
+            // B711 S3b: an entry step's `Hash` as JSON text.
+            Intrinsic::HashSpelling => format!(
+                "vilan_rt::str_new(&vilan_rt::Json::json(&{}))",
+                next()
+            ),
             // `hashes_equal(a, b)` — `===` on the two canonical keys, which is
             // NOT the map's own key equality. `vilan_rt::Hash` says why.
             Intrinsic::HashEq => {

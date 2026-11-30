@@ -3154,20 +3154,32 @@ fn helper_source(name: &str) -> &'static str {
              }"
         }
         // B711 S3a: a `MaybeKey`'s place — `[container, slot]`, or `null`
-        // where a variant step finds another variant. A part is `[owner,
-        // index, name, kind]`, `kind` `[0]` for a field and `[1, position,
-        // width]` for a variant's payload slot, whose enum array is `[tag,
-        // ..payload]`: the step tests the tag, then descends past it.
+        // where a step misses. A part is `[owner, index, name, kind]`, `kind`
+        // `[0]` for a field, `[1, position, width]` for a variant's payload
+        // slot, whose enum array is `[tag, ..payload]` (the step tests the
+        // tag, then descends past it), `[2]` for a list's or an array's
+        // position `index` (S3b: there while the array is longer) and `[3,
+        // hash]` for a map's entry (S3b: `HashMap { table }`, the table the
+        // pair `[ map, pending ]` holding `[ key, slot ]` under the hash, the
+        // slot an `Option`, there while `Some`).
         "__mkey_reach" => {
             "function __mkey_reach(value, key) {\n\
              \tconst parts = key[0][0];\n\
              \tconst last = parts.length - 1;\n\
              \tfor (let at = 0; ; at++) {\n\
              \t\tconst part = parts[at];\n\
+             \t\tconst kind = part[3][0];\n\
              \t\tlet slot = part[1];\n\
-             \t\tif (part[3][0] === 1) {\n\
+             \t\tif (kind === 1) {\n\
              \t\t\tif (value[0] !== slot) return null;\n\
              \t\t\tslot = 1 + part[3][1];\n\
+             \t\t} else if (kind === 2) {\n\
+             \t\t\tif (slot >= value.length) return null;\n\
+             \t\t} else if (kind === 3) {\n\
+             \t\t\tconst entry = value[0][0].get(part[3][1]);\n\
+             \t\t\tif (entry === undefined || entry[1][0] !== 0) return null;\n\
+             \t\t\tvalue = entry[1];\n\
+             \t\t\tslot = 1;\n\
              \t\t}\n\
              \t\tif (at === last) return [ value, slot ];\n\
              \t\tvalue = value[slot];\n\
@@ -4316,6 +4328,46 @@ fn collect_bound_names_in_order(scope: &JsScope, into: &mut Vec<String>) {
     for child in &scope.children {
         collect_bound_names_in_order(child, into);
     }
+}
+
+/// B711 S3b: the operands of a key literal's value steps, out of the key
+/// [`Transformer::emit_key_value`] built for it (`[[[part, ..]]]`, a
+/// position's operand at its part's `index`, an entry's in its kind), in step
+/// order. Empty for a literal with no value step; `None` when the key is no
+/// such array (a hoisted temp names it).
+fn key_value_operands<'src>(
+    steps: &[KeyLiteralStep],
+    key: &js::Node<'src>,
+) -> Option<Vec<js::Node<'src>>> {
+    if crate::analyzer::key_operands(steps).next().is_none() {
+        return Some(Vec::new());
+    }
+    let js::Node::Array(outer) = key else {
+        return None;
+    };
+    let [js::Node::Array(erased)] = outer.as_slice() else {
+        return None;
+    };
+    let [js::Node::Array(parts)] = erased.as_slice() else {
+        return None;
+    };
+    let mut operands = Vec::new();
+    for (step, part) in steps.iter().zip(parts) {
+        let js::Node::Array(fields) = part else {
+            continue;
+        };
+        match step {
+            KeyLiteralStep::Position(_) => operands.push(fields.get(1)?.clone()),
+            KeyLiteralStep::Entry(_) => {
+                let js::Node::Array(kind) = fields.get(3)? else {
+                    return None;
+                };
+                operands.push(kind.get(1)?.clone());
+            }
+            _ => {}
+        }
+    }
+    Some(operands)
 }
 
 /// B711 S3a: what a `MaybeKey` literal's accessor function does at its
@@ -6191,6 +6243,10 @@ impl<'src> Transformer<'src> {
             Expr::Lift(subject, _, continuation) => {
                 self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*continuation)
             }
+            // B711 S3b: a key literal evaluates its value steps' operands.
+            Expr::Key(steps) => {
+                crate::analyzer::key_operands(steps).any(|operand| self.expr_has_side_effects(operand))
+            }
             // A key subscript (B711) cannot fail: it is as pure as its operands.
             Expr::Index(subject, index) if self.program.key_subscripts.contains(&expr_id) => {
                 self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*index)
@@ -6245,8 +6301,7 @@ impl<'src> Transformer<'src> {
                 .is_some_and(|value_id| self.expr_has_side_effects(value_id)),
             // Pure: literals and names, a closure that is defined and not called,
             // and the declaration forms, which emit nothing here at all.
-            Expr::Key(_)
-            | Expr::Bool(_)
+            Expr::Bool(_)
             | Expr::Closure(_)
             | Expr::Enum(_)
             | Expr::EnumVariant(_, _)
@@ -7666,47 +7721,9 @@ impl<'src> Transformer<'src> {
             recorder.key_literals.insert(name.clone(), id);
         });
         let frame = self.record_enter();
-        let number = |value: usize| js::Node::Number(value.to_string(), None);
         let parts = steps
             .iter()
-            .map(|step| {
-                // `KeyStep { owner, index, name, kind }`, `kind` std's
-                // `StepKind`: `[0]` a field, `[1, position, width]` a
-                // variant's payload slot (S3a).
-                let (index, step_name, kind) = match *step {
-                    KeyLiteralStep::Field(owner, index) => (
-                        index,
-                        self.program
-                            .structs
-                            .get(&owner)
-                            .and_then(|struct_| struct_.fields.get(index))
-                            .map_or("", |field| field.name),
-                        vec![number(0)],
-                    ),
-                    KeyLiteralStep::Variant(owner, variant, slot) => {
-                        let declared = self
-                            .program
-                            .enums
-                            .get(&owner)
-                            .and_then(|enum_| enum_.variants.get(variant));
-                        (
-                            variant,
-                            declared.map_or("", |declared| declared.name),
-                            vec![
-                                number(1),
-                                number(slot),
-                                number(declared.map_or(1, |declared| declared.data_type_ids.len())),
-                            ],
-                        )
-                    }
-                };
-                js::Node::Array(vec![
-                    js::Node::String(Cow::Owned(self.program.key_step_owner(step.owner()))),
-                    number(index),
-                    js::Node::String(Cow::Owned(step_name.to_string())),
-                    js::Node::Array(kind),
-                ])
-            })
+            .map(|step| self.key_part(*step, None))
             .collect();
         self.monomorphized
             .push(js::Node::ConstVariable(js::Variable {
@@ -7718,6 +7735,94 @@ impl<'src> Transformer<'src> {
         self.record_leave(frame, emission);
         self.record_landed(emission);
         name
+    }
+
+    /// One `KeyStep { owner, index, name, kind }` of a key literal, `kind`
+    /// std's `StepKind`: `[0]` a field, `[1, position, width]` a variant's
+    /// payload slot (S3a), `[2]` a position and `[3, hash]` an entry (S3b),
+    /// whose run-time value — the position, the hash — is `operand`.
+    fn key_part(&self, step: KeyLiteralStep, operand: Option<js::Node<'src>>) -> js::Node<'src> {
+        let number = |value: usize| js::Node::Number(value.to_string(), None);
+        let (index, step_name, kind) = match step {
+            KeyLiteralStep::Field(owner, index) => (
+                number(index),
+                self.program
+                    .structs
+                    .get(&owner)
+                    .and_then(|struct_| struct_.fields.get(index))
+                    .map_or("", |field| field.name),
+                vec![number(0)],
+            ),
+            KeyLiteralStep::Variant(owner, variant, slot) => {
+                let declared = self
+                    .program
+                    .enums
+                    .get(&owner)
+                    .and_then(|enum_| enum_.variants.get(variant));
+                (
+                    number(variant),
+                    declared.map_or("", |declared| declared.name),
+                    vec![
+                        number(1),
+                        number(slot),
+                        number(declared.map_or(1, |declared| declared.data_type_ids.len())),
+                    ],
+                )
+            }
+            KeyLiteralStep::Position(_) => {
+                (operand.unwrap_or(js::Node::Void), "", vec![number(2)])
+            }
+            KeyLiteralStep::Entry(_) => (
+                number(0),
+                "",
+                vec![number(3), operand.unwrap_or(js::Node::Void)],
+            ),
+        };
+        let owner = step
+            .owner()
+            .map(|owner| self.program.key_step_owner(owner))
+            .unwrap_or_default();
+        js::Node::Array(vec![
+            js::Node::String(Cow::Owned(owner)),
+            index,
+            js::Node::String(Cow::Owned(step_name.to_string())),
+            js::Node::Array(kind),
+        ])
+    }
+
+    /// B711 S3b: a key literal holding a value step (`Doc.tags[i]`) as a
+    /// value, built where it is written — its operands evaluated in step
+    /// order — as `[[[part, ..]]]`. Its constant parts are one hoisted
+    /// constant each, shared as a whole literal's are.
+    fn emit_key_value(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        block: &mut Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let mut parts = Vec::with_capacity(steps.len());
+        for step in steps {
+            let part = match step.operand() {
+                Some(operand) => {
+                    let value = self.walk_entity(operand, block).unwrap_or(js::Node::Void);
+                    self.key_part(*step, Some(value))
+                }
+                None => {
+                    let constant = self.emit_key_literal(std::slice::from_ref(step));
+                    js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(js::Node::PropertyIndex(
+                                Box::new(js::Node::Local(constant)),
+                                Box::new(js::Node::Number("0".to_string(), None)),
+                            )),
+                            Box::new(js::Node::Number("0".to_string(), None)),
+                        )),
+                        Box::new(js::Node::Number("0".to_string(), None)),
+                    )
+                }
+            };
+            parts.push(part);
+        }
+        js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(parts)])])
     }
 
     /// B711 S3a: `k.get(&s)`, `k.view(&s, body)`, `k.change(&mut s, body)`,
@@ -7739,12 +7844,27 @@ impl<'src> Transformer<'src> {
         let third = args.next().unwrap_or(js::Node::Void);
         // A key LITERAL is walked by a function of its own, the code a
         // hand-written `match` would be: no step is read at run time.
-        if let Some(steps) = call_expr_id.and_then(|id| self.maybe_key_literal_receiver(id)) {
-            let (access, arguments) = match intrinsic {
-                Intrinsic::MaybeKeyGet => (MaybeKeyAccess::Get { copy: !scalar }, vec![subject]),
-                Intrinsic::MaybeKeyPut => (MaybeKeyAccess::Put, vec![subject, third]),
-                _ => (MaybeKeyAccess::Lend { scalar }, vec![subject, third]),
+        // S3b: a literal's value steps are the accessor's arguments, taken
+        // from the key the call's receiver built (`[[[part, ..]]]`), so each
+        // operand runs once, where the literal is written.
+        let literal = call_expr_id
+            .and_then(|id| self.maybe_key_literal_receiver(id))
+            .and_then(|steps| {
+                let operands = key_value_operands(&steps, &key)?;
+                Some((steps, operands))
+            });
+        if let Some((steps, operands)) = literal {
+            // The operands first: the key is written before the subject.
+            let access = match intrinsic {
+                Intrinsic::MaybeKeyGet => MaybeKeyAccess::Get { copy: !scalar },
+                Intrinsic::MaybeKeyPut => MaybeKeyAccess::Put,
+                _ => MaybeKeyAccess::Lend { scalar },
             };
+            let mut arguments = operands;
+            arguments.push(subject);
+            if !matches!(intrinsic, Intrinsic::MaybeKeyGet) {
+                arguments.push(third);
+            }
             let name = self.emit_maybe_key_accessor(&steps, access);
             return js::Node::Call(Box::new(js::Node::Local(name)), arguments);
         }
@@ -7805,7 +7925,8 @@ impl<'src> Transformer<'src> {
         steps: &[KeyLiteralStep],
         access: MaybeKeyAccess,
     ) -> String {
-        let memo = (steps.to_vec(), access);
+        // One accessor per SHAPE: `Doc.tags[i]` and `Doc.tags[j]` share one.
+        let memo = (steps.iter().map(|step| step.shape()).collect(), access);
         if let Some(name) = self.maybe_key_accessors.get(&memo) {
             let name = name.clone();
             self.record_hit(|recorder| recorder.key_literals.get(&name).copied());
@@ -7825,10 +7946,82 @@ impl<'src> Transformer<'src> {
         };
         let mut body = Vec::new();
         let mut current = local("value");
-        let mut place = (local("value"), 0);
+        let mut place = (local("value"), number(0));
+        // S3b: each value step's operand is a parameter, `a0`, `a1`, .. in
+        // step order.
+        let mut operands: Vec<String> = Vec::new();
         for (at, step) in steps.iter().enumerate() {
             let slot = match *step {
-                KeyLiteralStep::Field(_, index) => index,
+                KeyLiteralStep::Field(_, index) => number(index),
+                // A position: there while the list (or array) is longer.
+                KeyLiteralStep::Position(_) => {
+                    let position = format!("a{}", operands.len());
+                    operands.push(position.clone());
+                    let tested = format!("v{at}");
+                    body.push(js::Node::ConstVariable(js::Variable {
+                        name: tested.clone(),
+                        value: Box::new(current),
+                    }));
+                    body.push(js::Node::If(js::IfBranch::If(
+                        Box::new(js::Node::Binary(
+                            BinaryOp::GtEq,
+                            Box::new(local(&position)),
+                            Box::new(js::Node::Property(
+                                Box::new(local(&tested)),
+                                "length".to_string(),
+                            )),
+                        )),
+                        vec![js::Node::Return(Box::new(miss.clone()))],
+                        None,
+                    )));
+                    current = local(&tested);
+                    local(&position)
+                }
+                // An entry: the map's table (`HashMap { table }`, a
+                // `NativeMap` pair `[ map, pending ]`) holds `[ key, slot ]`
+                // under the hash, the slot an `Option` — there while `Some`.
+                KeyLiteralStep::Entry(_) => {
+                    let hash = format!("a{}", operands.len());
+                    operands.push(hash.clone());
+                    let entry = format!("v{at}");
+                    let table = js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(Box::new(current), Box::new(number(0)))),
+                        Box::new(number(0)),
+                    );
+                    body.push(js::Node::ConstVariable(js::Variable {
+                        name: entry.clone(),
+                        value: Box::new(js::Node::Call(
+                            Box::new(js::Node::Property(Box::new(table), "get".to_string())),
+                            vec![local(&hash)],
+                        )),
+                    }));
+                    let slot_tag = js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(local(&entry)),
+                            Box::new(number(1)),
+                        )),
+                        Box::new(number(0)),
+                    );
+                    body.push(js::Node::If(js::IfBranch::If(
+                        Box::new(js::Node::Binary(
+                            BinaryOp::Or,
+                            Box::new(js::Node::Binary(
+                                BinaryOp::Eq,
+                                Box::new(local(&entry)),
+                                Box::new(local("undefined")),
+                            )),
+                            Box::new(js::Node::Binary(
+                                BinaryOp::NotEq,
+                                Box::new(slot_tag),
+                                Box::new(number(0)),
+                            )),
+                        )),
+                        vec![js::Node::Return(Box::new(miss.clone()))],
+                        None,
+                    )));
+                    current = js::Node::PropertyIndex(Box::new(local(&entry)), Box::new(number(1)));
+                    number(1)
+                }
                 KeyLiteralStep::Variant(_, tag, position) => {
                     let tested = format!("v{at}");
                     body.push(js::Node::ConstVariable(js::Variable {
@@ -7848,17 +8041,17 @@ impl<'src> Transformer<'src> {
                         None,
                     )));
                     current = local(&tested);
-                    1 + position
+                    number(1 + position)
                 }
             };
             if at + 1 == steps.len() {
                 place = (current.clone(), slot);
             } else {
-                current = js::Node::PropertyIndex(Box::new(current), Box::new(number(slot)));
+                current = js::Node::PropertyIndex(Box::new(current), Box::new(slot));
             }
         }
         let (holder, slot) = place;
-        let field = js::Node::PropertyIndex(Box::new(holder.clone()), Box::new(number(slot)));
+        let field = js::Node::PropertyIndex(Box::new(holder.clone()), Box::new(slot.clone()));
         let (parameters, tail) = match access {
             MaybeKeyAccess::Get { copy } => {
                 let value = if copy {
@@ -7877,7 +8070,7 @@ impl<'src> Transformer<'src> {
             }
             MaybeKeyAccess::Lend { scalar } => {
                 let lent = if scalar {
-                    js::Node::Array(vec![holder, number(slot)])
+                    js::Node::Array(vec![holder, slot])
                 } else {
                     field
                 };
@@ -7898,13 +8091,16 @@ impl<'src> Transformer<'src> {
             ),
         };
         body.extend(tail);
+        // The operands, then `value` and the continuation's own argument.
+        let parameters: Vec<String> = operands
+            .into_iter()
+            .chain(parameters.into_iter().map(str::to_string))
+            .collect();
         self.monomorphized.push(js::Node::Function(js::Function {
             name: name.clone(),
             parameters: parameters
                 .into_iter()
-                .map(|parameter| js::Parameter {
-                    name: parameter.to_string(),
-                })
+                .map(|parameter| js::Parameter { name: parameter })
                 .collect(),
             body,
             is_async: false,
@@ -8535,6 +8731,12 @@ impl<'src> Transformer<'src> {
                 )
             }
             Expr::Void => js::Node::Void,
+            // B711 S3b: a literal with a value step is built where it is
+            // written; one without is its hoisted constant.
+            Expr::Key(steps) if crate::analyzer::key_operands(steps).next().is_some() => {
+                let steps = steps.clone();
+                self.emit_key_value(&steps, block)
+            }
             Expr::Key(steps) => js::Node::Local(self.emit_key_literal(steps)),
             Expr::Null => js::Node::Null,
             Expr::Bool(x) => js::Node::Bool(*x),
@@ -12937,6 +13139,20 @@ impl<'src> Transformer<'src> {
                 }
                 None => js::Node::Void,
             },
+            // B711 S3b: the one step `[at]`, rooted at the collection.
+            Intrinsic::PositionKey => {
+                let at = args.next().unwrap_or(js::Node::Void);
+                let part = self.key_part(KeyLiteralStep::Position(Id(0)), Some(at));
+                js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
+            }
+            // B711 S3b: a `Hash` is a JS primitive; its JSON text.
+            Intrinsic::HashSpelling => js::Node::Call(
+                Box::new(js::Node::Property(
+                    Box::new(js::Node::Local("JSON".to_string())),
+                    "stringify".to_string(),
+                )),
+                vec![args.next().unwrap_or(js::Node::Void)],
+            ),
             // B711 S1c: a key's position, `[at]`'s one slot.
             Intrinsic::TupleKeyIndex => js::Node::PropertyIndex(
                 Box::new(args.next().unwrap_or(js::Node::Void)),

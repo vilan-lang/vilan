@@ -1841,6 +1841,15 @@ impl<K, V> NativeMap<K, V> {
             .and_then(|slot| self.entries[*slot].2.as_ref())
     }
 
+    /// The value under `hash`, writable in place, when the key is held — a
+    /// key's entry step (B711 S3b). Unlike [`NativeMap::slot`] it never
+    /// creates the entry, and the slot it lends stays `Some`, so nothing is
+    /// left pending.
+    pub fn get_mut(&mut self, hash: &Hash) -> Option<&mut V> {
+        let slot = *self.index.get(hash)?;
+        self.entries[slot].2.as_mut()
+    }
+
     /// The key held under `hash`, when its slot is `Some`.
     pub fn key(&self, hash: &Hash) -> Option<&K> {
         self.index.get(hash).and_then(|slot| {
