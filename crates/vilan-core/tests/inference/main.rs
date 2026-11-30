@@ -32,6 +32,7 @@ mod contextual_keywords;
 mod debugging;
 mod dyn_objects;
 mod field_syntax_keys;
+mod partial_doors;
 mod generics;
 mod hmr;
 mod index_type;
