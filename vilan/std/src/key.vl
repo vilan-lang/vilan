@@ -44,8 +44,8 @@ export struct KeyPath {
 /// same field (or slot) of the same declaration, the same position, or the same
 /// entry — `Left.x` and `Right.x` are different steps even when both are each
 /// struct's first field, and `Pair<i32>.left` and `Pair<str>.left` are the same
-/// step (the field of one declaration). A position step and an entry step are
-/// never equal.
+/// step (the field of one declaration). A position step and an entry step are never
+/// equal.
 export struct KeyStep {
 	[internal("the declaring struct or enum, by its file and name; read it through `owner()`")] owner: str,
 	[internal("the field's, the variant's or the list position's position; read it through `index()`")] index: usize,
@@ -407,8 +407,8 @@ export impl MaybeKey<type S, type F> with Debug {
 
 // B711 S3b: list and map steps (`proposal/struct-keys.md` §3.4, R5).
 
-/// The JSON text of an entry step's `Hash` (`"ada"`, `3`), how `name()` spells
-/// an entry: the key itself is not kept, only its hash.
+/// The JSON text of an entry step's `Hash` (`"ada"`, `3`), how `name()` spells an
+/// entry: the key itself is not kept, only its hash.
 external fun hash_spelling(hash: Hash): str;
 
 /// The one step `[at]` from a `List<E>` to its element at position `at` — an

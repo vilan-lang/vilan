@@ -691,10 +691,16 @@ fn list_map_keys_a_literal_is_built_where_it_is_written_with_one_accessor_per_sh
         1,
         "one accessor for both positions' `get`:\n{js}"
     );
-    assert!(js.contains("[ \"\", i, \"\", [ 2 ] ]"), "a position step built inline:\n{js}");
+    assert!(
+        js.contains("[ \"\", i, \"\", [ 2 ] ]"),
+        "a position step built inline:\n{js}"
+    );
     assert!(
         js.contains("value[1][0][0].get(a0);"),
         "an entry looks its hash up in the map's table:\n{js}"
     );
-    assert!(js.contains("__mkey_get(d, k, 0)"), "a held key walks its steps:\n{js}");
+    assert!(
+        js.contains("__mkey_get(d, k, 0)"),
+        "a held key walks its steps:\n{js}"
+    );
 }

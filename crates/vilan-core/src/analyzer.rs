@@ -70961,11 +70961,14 @@ impl<'src> Analyzer<'src> {
         // (`Expr::Key` in `infer_type_path`) and otherwise settled as a `Key`
         // once the fixpoint ends ([`Self::settle_key_literal_types`]). A
         // generic root's is the expectation's (R8).
-        let root_is_generic = steps.first().and_then(|step| step.owner()).is_some_and(|root| {
-            self.structs
-                .get(&root)
-                .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty())
-        });
+        let root_is_generic = steps
+            .first()
+            .and_then(|step| step.owner())
+            .is_some_and(|root| {
+                self.structs
+                    .get(&root)
+                    .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty())
+            });
         let partial = key_steps_are_partial(&steps);
         let typed = (!root_is_generic && partial)
             .then(|| self.key_literal_type(&steps, &Type::Unknown, &HashMap::default()));
@@ -71308,9 +71311,7 @@ impl<'src> Analyzer<'src> {
             Some(Type::Struct(usize_id, Vec::new()))
         };
         match &reached {
-            Type::Struct(list, arguments)
-                if Some(*list) == list_id && arguments.len() == 1 =>
-            {
+            Type::Struct(list, arguments) if Some(*list) == list_id && arguments.len() == 1 => {
                 let Some(expected) = position(self) else {
                     return Resolution::Failed;
                 };
@@ -71675,9 +71676,7 @@ impl<'src> Analyzer<'src> {
                              step, `{path_so_far}[key]`"
                         )
                     }
-                    _ => format!(
-                        "has type `{reached_name}`, which has no fields a key can name"
-                    ),
+                    _ => format!("has type `{reached_name}`, which has no fields a key can name"),
                 };
                 return Err(format!(
                     "a key reaches only struct fields: `{path_so_far}` {what}"

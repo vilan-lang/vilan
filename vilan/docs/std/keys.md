@@ -3,7 +3,8 @@
 Typed paths into a struct (B711; the rules are the spec's, types §5.13).
 `Task.title` is a `Key<Task, str>`, and `task[key]` is the field it names, as a
 place. A path through a place that may not be there — an `Option`'s payload,
-`Doc.title::Some`, or a variant's payload slot, `Doc.shape::Rect.0` — is a
+`Doc.title::Some`, a variant's payload slot, `Doc.shape::Rect.0`, a list's
+position, `Doc.tags[i]`, or a map's entry, `Doc.scores["ada"]` — is a
 `MaybeKey<Doc, F>`, reached by continuation (`get`, `view`, `change`, `put`).
 `Key` and `MaybeKey` are in the prelude; `KeyPath` and `KeyStep` are imported
 by name where a program writes their types:
@@ -32,7 +33,7 @@ as `both(&mut s.a, &mut s.b)` does.
 | `k.name()` | method | the field names joined with `.`: `"meta.owner"` |
 | `k.starts_with(prefix)` | method | whether `prefix`'s path starts this key's (a key starts with itself) |
 | `KeyPath` | struct | an erased path: `name()`, `steps()`, `starts_with(p)`, `then(p)`; `PartialEq`, `Hashable` |
-| `KeyStep` | struct | one step: `name()`, `index()`, `owner()` (the declaring struct or enum, `src/model.vl::Task`, for display), `position()` (a variant step's payload slot), `may_miss()` |
+| `KeyStep` | struct | one step: `name()`, `index()` (a field's, a variant's or a list position's), `owner()` (the declaring struct or enum, `src/model.vl::Task`, for display; `""` for a value step), `position()` (a variant step's payload slot), `may_miss()` |
 | `[field_syntax]` | attribute | on a handle's `fun at<U>(self, key: Key<T, U>)`: `handle.name` reads as `handle.at(T.name)` |
 | `S.x::Some`, `S.x::V.0` | expression | a `MaybeKey<S, F>`: an `Option`'s payload, or one slot of a variant's payload |
 | `MaybeKey<S, F>` | struct | a path of `S` to a place of type `F` that may not be there; `PartialEq`, `Hashable`, `Debug`; no constructor |
@@ -42,6 +43,9 @@ as `both(&mut s.a, &mut s.b)` does.
 | `k.put(&mut s, v)` | method | writes the place when it is there, never creating it; answers whether it was |
 | `k.maybe()` | method | a `Key` held in a value as a `MaybeKey` (a literal needs no call) |
 | `k.some()` | method | on a key (either kind) whose field is an `Option<T>`: the key of its `Some` payload |
+| `S.xs[i]`, `S.m[key]` | expression | a `MaybeKey<S, F>`: a `List`'s or a `[T; n]`'s position, or a `HashMap`'s entry, holding the value |
+| `k.at(i)` | method | on a key (either kind) whose field is a `List<E>` or a `[E; n]`: the key of position `i` |
+| `k.entry(key)` | method | on a key (either kind) whose field is a `HashMap<K, V>`: the key of the entry under `key` |
 
 ## Reading and writing through a key
 
@@ -326,10 +330,103 @@ A `[field_syntax]` door takes a `Key`, not a `MaybeKey`: a variant step
 written through one (`handle.title::Some`) is a step on the read's VALUE, and
 refused as one.
 
+## Steps that hold a value: lists and maps
+
+A VALUE STEP, `[..]` after a key's step, reaches into the collection that
+step reached: a `List`'s or a fixed array's POSITION (a `usize`), or a
+`HashMap`'s ENTRY (the map's key type). The bracket is any expression,
+evaluated once where the literal is written, and the key holds its value.
+Either step may miss, so the literal is a `MaybeKey`; steps continue past
+it.
+
+```vilan
+import std::hash_map::HashMap;
+
+struct Row { name: str, note: Option<str> }
+struct Doc { rows: List<Row>, scores: HashMap<str, i32>, grid: [i32; 4] }
+
+fun main() {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	mut d = Doc { rows = [Row { name = "a", note = Some("n") }], scores, grid = [1, 2, 3, 4] };
+	mut at: usize = 0;
+	let first = Doc.rows[at].name;       // holds 0
+	at = 5;
+	print(first.get(&d));                 // Some("a")
+	print(Doc.rows[at].name.get(&d));     // None: past the end
+	print(Doc.rows[0].note::Some.get(&d)); // Some("n")
+	print(Doc.scores["ada"].change(&mut d, |s| {
+		s += 1;
+	}));                                   // true
+	print(Doc.scores["bo"].put(&mut d, 9)); // false: nothing is inserted
+	print(Doc.grid[3].put(&mut d, 40));     // true
+	print(d.scores.len());                 // 1
+	print(Doc.scores["ada"].name());       // scores["ada"]
+}
+```
+
+- **A position, never an item.** `Doc.tags[2]` names whatever sits at 2. It
+  misses past the end. A row that follows its item across an insert is the
+  lens's slot, a different thing.
+- **An entry by its key's hash.** The step holds `key.hash()`, the map's own
+  lookup, so a struct key with a hand-written `Hashable` reaches the entry
+  any key hashing the same does. It misses where the map holds no such key.
+- **Nothing is created.** `put` past the end pushes nothing, `put` under an
+  absent key inserts nothing, and a miss never panics (unlike `list[i]`). An
+  inserting step is not part of this stage.
+- **Only in a literal's path.** `d.tags[1]` on a VALUE is the ordinary
+  subscript. On a key HELD in a value, the step is a method: `k.at(i)` where
+  the key's field is a `List` or a fixed array, `k.entry(key)` where it is a
+  `HashMap`, on a `Key` or a `MaybeKey`, for generic code:
+
+```vilan
+import std::hash_map::HashMap;
+
+struct Doc { tags: List<str>, scores: HashMap<str, i32> }
+
+fun nth<S>(key: Key<S, List<str>>, at: usize, subject: &S): Option<str> {
+	key.at(at).get(subject)
+}
+
+fun main() {
+	let d = Doc { tags = ["a", "b"], scores = HashMap::new() };
+	print(nth(Doc.tags, 1, &d));                              // Some("b")
+	print(Doc.tags.at(1) == Doc.tags[1]);                     // true
+	print(Doc.scores.entry("ada") == Doc.scores["ada"]);      // true
+}
+```
+
+**Identity.** A position step is its index, an entry step its key's `Hash`;
+a position and an entry are never the same step. `Doc.tags[1]` and
+`Doc.tags[2]` are disjoint places, and `Doc.rows[1].name` starts with
+`Doc.rows[1]` and with `Doc.rows`. `name()` spells a position as written,
+`tags[2]`, and an entry by its key's `Hash` as JSON text, `scores["ada"]`,
+`by_n[7]` (a struct key's canonical text is quoted, `by_id["[1]"]`), since
+the key itself is not kept. `Debug` writes the whole key, `Doc.rows[0].name`.
+A value step's `KeyStep` has `owner()` and `name()` empty, `index()` the
+position (`0` for an entry), `position()` `None`, and `may_miss()` true.
+
+**Refusals**, each saying the rule and the fix: a position that is no
+`usize` (with the conversion), an entry key of another type than the map's,
+an array position the type proves out of range, a value step into anything
+but a `List`, a fixed array or a `HashMap` (a `HashSet`, a tuple, a reactive
+cell, a struct, a scalar: no library defines steps of its own), a map keyed
+by a resource, an entry step under a generic root whose map key is the
+root's parameter (step with `.entry(key)` where the type is known), and `[..]`
+on a key held in a value (with `.at(i)` and `.entry(key)`).
+
+**Cost.** A literal holding a value step is no constant: it is built where it
+is written, one array of its steps (its constant steps shared) on the JS
+backend. A continuation through such a literal calls one emitted accessor per
+literal SHAPE with the step values as arguments — `Doc.tags[1].get(&d)` and
+`Doc.tags[i].get(&d)` share one — which tests the length, or looks the hash
+up in the map's table, before it descends; no key value is read. Natively the
+literal's access is one shared allocation holding its two projections, which
+capture the position or the hash.
+
 ## What a key does not reach
 
 A key's FIELD steps reach the fields of structs the program declares; an
-`Option` or another enum is stepped into with a variant step. A list
-element, a map entry, a tuple position, a type parameter, a host
-(`external`) type or a resource is refused by name; list and map steps are
-a later stage.
+`Option` or another enum is stepped into with a variant step, a `List`, a
+fixed array or a `HashMap` with a value step. A tuple position, a type
+parameter, a host (`external`) type or a resource is refused by name.

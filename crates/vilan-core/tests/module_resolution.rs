@@ -11073,6 +11073,10 @@ fn b711_a_value_step_s_meaning_is_in_the_struct_s_interface_fingerprint() {
     let body = base.replace("\t1\n", "\t2\n");
     assert_ne!(interface(base), interface(&retyped), "element type");
     assert_ne!(interface(base), interface(&arrayed), "collection kind");
-    assert_ne!(interface(base), interface(&mapped), "a position made an entry");
+    assert_ne!(
+        interface(base),
+        interface(&mapped),
+        "a position made an entry"
+    );
     assert_eq!(interface(base), interface(&body), "a body edit");
 }

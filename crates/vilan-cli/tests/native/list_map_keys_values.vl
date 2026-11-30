@@ -2,8 +2,8 @@
 // its index, an entry by its key's hash), `starts_with`, names, `Debug`, the
 // steps' kinds, the methods `at` and `entry` on both key kinds, a struct map
 // key hashed by its own impl, keys in a table, and keys folded in a `const`.
-import std::hash_map::HashMap;
 import std::hash::{ Hash, Hashable, canonical_hash };
+import std::hash_map::HashMap;
 
 struct Tag {
 	id: i32,

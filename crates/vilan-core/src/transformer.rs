@@ -6244,9 +6244,8 @@ impl<'src> Transformer<'src> {
                 self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*continuation)
             }
             // B711 S3b: a key literal evaluates its value steps' operands.
-            Expr::Key(steps) => {
-                crate::analyzer::key_operands(steps).any(|operand| self.expr_has_side_effects(operand))
-            }
+            Expr::Key(steps) => crate::analyzer::key_operands(steps)
+                .any(|operand| self.expr_has_side_effects(operand)),
             // A key subscript (B711) cannot fail: it is as pure as its operands.
             Expr::Index(subject, index) if self.program.key_subscripts.contains(&expr_id) => {
                 self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*index)
@@ -7769,9 +7768,7 @@ impl<'src> Transformer<'src> {
                     ],
                 )
             }
-            KeyLiteralStep::Position(_) => {
-                (operand.unwrap_or(js::Node::Void), "", vec![number(2)])
-            }
+            KeyLiteralStep::Position(_) => (operand.unwrap_or(js::Node::Void), "", vec![number(2)]),
             KeyLiteralStep::Entry(_) => (
                 number(0),
                 "",
@@ -7805,7 +7802,9 @@ impl<'src> Transformer<'src> {
                 Some(operand) => {
                     // A scalar VIEW as the bracket (`Doc.tags[i]`, `i: &usize`)
                     // is read through: the key holds the value.
-                    let value = self.walk_value_read(operand, block).unwrap_or(js::Node::Void);
+                    let value = self
+                        .walk_value_read(operand, block)
+                        .unwrap_or(js::Node::Void);
                     self.key_part(*step, Some(value))
                 }
                 None => {
@@ -7987,7 +7986,10 @@ impl<'src> Transformer<'src> {
                     operands.push(hash.clone());
                     let entry = format!("v{at}");
                     let table = js::Node::PropertyIndex(
-                        Box::new(js::Node::PropertyIndex(Box::new(current), Box::new(number(0)))),
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(current),
+                            Box::new(number(0)),
+                        )),
                         Box::new(number(0)),
                     );
                     body.push(js::Node::ConstVariable(js::Variable {
@@ -8168,7 +8170,7 @@ impl<'src> Transformer<'src> {
                 .method_call_substitution
                 .get(&call_expr_id)
                 .or_else(|| self.program.method_call_substitution.get(call_id))?;
-            Some(self.resolve_type_id(*substitution.get(&own)?))
+            Some(self.resolve_type_id(*substitution.get(own)?))
         });
         field.is_some_and(|field| self.resolves_to_scalar_view_pointee(field))
     }

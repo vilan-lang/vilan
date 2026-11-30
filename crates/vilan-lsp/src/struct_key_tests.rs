@@ -753,9 +753,8 @@ fn value_steps_completion_continues_after_a_value_step() {
 fn value_steps_hover_on_a_field_past_a_value_step_shows_the_key() {
     on_big_stack(|| {
         let document = analyzed(VALUE_SOURCE);
-        let past = VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal")
-            + "Doc.rows[i].".len()
-            + 1;
+        let past =
+            VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal") + "Doc.rows[i].".len() + 1;
         let hover = document.hover(past).expect("a hover on the field");
         assert!(
             hover.contains("Doc.rows[i].name: MaybeKey<Doc, str>"),
@@ -772,8 +771,8 @@ fn value_steps_renaming_a_field_rewrites_a_literal_past_a_value_step() {
     on_big_stack(|| {
         let document = analyzed(VALUE_SOURCE);
         let declaration = VALUE_SOURCE.find("name: str").expect("the field");
-        let literal = VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal")
-            + "Doc.rows[i].".len();
+        let literal =
+            VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal") + "Doc.rows[i].".len();
         let starts: Vec<usize> = document
             .references(declaration)
             .into_iter()
@@ -804,7 +803,10 @@ fn value_steps_renaming_a_field_rewrites_a_literal_past_a_value_step() {
 fn value_steps_editing_a_value_step_is_diagnosed_then_cleared() {
     on_big_stack(|| {
         let mut document = analyzed(VALUE_SOURCE);
-        let at = VALUE_SOURCE.find("Doc.scores[\"ada\"]").expect("the literal") + "Doc.scores[".len();
+        let at = VALUE_SOURCE
+            .find("Doc.scores[\"ada\"]")
+            .expect("the literal")
+            + "Doc.scores[".len();
         let broken = edited(&mut document, at, at + "\"ada\"".len(), "3");
         assert_eq!(
             messages(&broken),

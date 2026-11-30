@@ -9548,11 +9548,13 @@ impl<'a, 'src> Emitter<'a, 'src> {
             }
             // A `Hash` is a JS primitive in a `const` value (B711 S3b: an
             // entry step's), natively the runtime's enum over it.
-            (ConstValue::Str(_) | ConstValue::Number(_) | ConstValue::Bool(_) | ConstValue::Null, _)
-                if resolved.is_some_and(|type_id| {
-                    self.rust_type(type_id, span)
-                        .is_ok_and(|rendered| rendered == "vilan_rt::Hash")
-                }) =>
+            (
+                ConstValue::Str(_) | ConstValue::Number(_) | ConstValue::Bool(_) | ConstValue::Null,
+                _,
+            ) if resolved.is_some_and(|type_id| {
+                self.rust_type(type_id, span)
+                    .is_ok_and(|rendered| rendered == "vilan_rt::Hash")
+            }) =>
             {
                 const_hash(value).ok_or_else(|| unsupported("a `const` hash of no primitive", span))
             }
@@ -19718,7 +19720,8 @@ impl<'a, 'src> Emitter<'a, 'src> {
         // S3b: `list_at<E>(at)` / `array_at<E, N>(at)` — the one position
         // step, rooted at the collection, holding the argument.
         if matches!(intrinsic, Intrinsic::PositionKey | Intrinsic::EntryKey) {
-            let call = call.ok_or_else(|| unsupported("a key step intrinsic outside a call", span))?;
+            let call =
+                call.ok_or_else(|| unsupported("a key step intrinsic outside a call", span))?;
             let operand = *argument_ids
                 .first()
                 .ok_or_else(|| unsupported("a key step intrinsic without its value", span))?;
@@ -20105,10 +20108,9 @@ impl<'a, 'src> Emitter<'a, 'src> {
             // moved: a `Map::insert` hashes the key and then stores it.
             Intrinsic::CanonicalHash => format!("vilan_rt::canonical_hash(&{})", next()),
             // B711 S3b: an entry step's `Hash` as JSON text.
-            Intrinsic::HashSpelling => format!(
-                "vilan_rt::str_new(&vilan_rt::Json::json(&{}))",
-                next()
-            ),
+            Intrinsic::HashSpelling => {
+                format!("vilan_rt::str_new(&vilan_rt::Json::json(&{}))", next())
+            }
             // `hashes_equal(a, b)` — `===` on the two canonical keys, which is
             // NOT the map's own key equality. `vilan_rt::Hash` says why.
             Intrinsic::HashEq => {

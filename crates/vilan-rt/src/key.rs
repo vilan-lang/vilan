@@ -472,7 +472,10 @@ mod tests {
         assert!(maybe_put(&copy, &mut tags, "c".to_string()));
         assert_eq!(maybe_get(&tag, &tags).as_deref(), Some("c"));
         tags.truncate(1);
-        assert!(!maybe_put(&tag, &mut tags, "d".to_string()), "past the end misses");
+        assert!(
+            !maybe_put(&tag, &mut tags, "d".to_string()),
+            "past the end misses"
+        );
         assert_eq!(tags, vec!["a".to_string()], "and pushes nothing");
         let MaybeAccess::Composed(shared) = &tag else {
             panic!("a capturing access is one shared allocation");

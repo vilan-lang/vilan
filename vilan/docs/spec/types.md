@@ -1836,8 +1836,9 @@ fun main() {
   code outside std can read one. A key therefore always names a real field.
 - **Field steps reach struct fields.** A field step must reach a struct the
   program declares; an `Option` or another enum is stepped into by a VARIANT
-  step (below); a list element, a map entry, a tuple position, a type
-  parameter, a host (`external`) type or a resource is refused by name. A key
+  step, a `List`, a fixed array or a `HashMap` by a VALUE step (both below); a
+  tuple position, a type parameter, a host (`external`) type or a resource is
+  refused by name. A key
   TO a field of any type is fine (`Doc.title` over `title: Option<str>` is a
   `Key<Doc, Option<str>>`). A field std marks `[internal]` has no key outside
   std, as it is no member there.
@@ -1981,6 +1982,65 @@ fun main() {
   a variant step's payload slot (`None` for a field step) and `may_miss()`
   whether its place may be missing.
 
+**Steps that hold a value** (B711 S3b; the paper's R5). A VALUE STEP `[e]`
+after a key's step reaches into the collection that step reached: a `List`'s
+or a fixed array's POSITION (`e` a `usize`) or a `HashMap`'s ENTRY (`e` the
+map's key type). The bracket is any expression, evaluated once where the
+literal is written, and the key holds its value; a scalar view there is read
+through. Either step may miss, so the literal is a `MaybeKey`, and steps
+continue past it (a field, a variant step, another value step):
+
+```vilan
+import std::hash_map::HashMap;
+
+struct Row { name: str }
+struct Doc { rows: List<Row>, scores: HashMap<str, i32> }
+
+fun main() {
+	mut d = Doc { rows = [Row { name = "a" }], scores = HashMap::new() };
+	let i: usize = 0;
+	print(Doc.rows[i].name.put(&mut d, "b"));   // true
+	print(Doc.rows[3].name.get(&d));            // None: past the end
+	print(Doc.scores["ada"].put(&mut d, 1));    // false: nothing is inserted
+	print(Doc.rows[i].name.name());             // rows[0].name
+}
+```
+
+- **What takes one.** Only a `List`, a `[T; n]` and a `HashMap`, the steps
+  std's own collections have (R13: no library defines steps of its own). A
+  value step into anything else is refused, naming what takes one: a
+  `HashSet` (no place per member), a tuple, a reactive cell or another std
+  type, a struct (whose fields take field steps), a scalar. An array
+  position the type proves out of range (`[4]` of a `[T; 4]`) is refused.
+- **A step only in a literal's path.** `[e]` is a value step only where its
+  subject is a key LITERAL's path, rooted at a struct type; on a value it is
+  the ordinary subscript it always was (R9), and on a key HELD in a value it
+  is refused with the methods that take the step: `k.at(i)` (a key, of either
+  kind, whose field is a `List<E>` or a `[E; n]`) and `k.entry(key)` (one
+  whose field is a `HashMap<K, V>`), which are the value steps for generic
+  code.
+- **A position, never an item** (R5). `Doc.tags[2]` names whatever sits at
+  2. It misses past the end. An ENTRY misses where the map holds no such key
+  (a `slot` left `None` holds none). No continuation creates a place: `put`
+  past the end pushes nothing, and `put` under an absent key inserts nothing.
+  Unlike `list[i]`, a miss never panics.
+- **Identity.** A position step is identified by its index; an entry step by
+  its key's `Hash`, the map's own lookup (`key.hash()`, so a struct key that
+  hashes by a subset of its fields reaches the entry any key of that subset
+  does). A position and an entry are never the same step. K3-K5 hold:
+  `Doc.tags[1]` and `Doc.tags[2]` are disjoint places, and `Doc.rows[1].name`
+  starts with `Doc.rows[1]` and with `Doc.rows`. `name()` spells a position
+  as written (`tags[2]`) and an entry by its key's hash as JSON text
+  (`scores["ada"]`, `by_n[7]`; a struct key's canonical text is quoted,
+  `by_id["[1]"]`): the key itself is not kept. A value step's `KeyStep` has
+  no `owner()` and no `name()` (both `""`), `index()` is the position (`0` for
+  an entry), `position()` is `None` and `may_miss()` is true.
+- **Refusals.** A position of another type than `usize` (with the conversion
+  to write); an entry of another type than the map's key type; a map keyed
+  by a resource; an entry step under a GENERIC root whose map key is the
+  root's parameter (the bracket cannot be checked where the literal is
+  written: step with `.entry(key)` where the type is known).
+
 *Implementation note: both backends emit keys, with the same output. On JS a
 key is its path, and a subscript through a key held in a value walks the
 path's steps. Natively (B711 S1b, the paper's R11) a key also carries the
@@ -1995,8 +2055,14 @@ JS tests the enum's tag before it descends into the payload (a continuation
 through a literal calls one emitted accessor per literal and continuation;
 through a held key it walks the steps); natively a
 `MaybeKey` carries projections answering `Option`, a literal's two plain
-functions with one `match` per variant step. List and map steps and keys
-parsed from run-time data are later stages.*
+functions with one `match` per variant step. A literal holding a VALUE step
+is no constant: it is built where it is written. On JS a continuation through
+one calls one accessor per literal SHAPE (`Doc.tags[1]` and `Doc.tags[i]`
+share it) with the step values as arguments, testing a list's length or
+looking the hash up in the map's table before it descends; natively such a
+literal carries one shared allocation holding its two projections, which
+capture the position or the hash. Keys parsed from run-time data are a later
+stage.*
 
 *`Debug`: `Key`, `KeyPath`, `KeyStep` and `TupleKey` implement it, so
 `[derive(Debug)]` takes a struct holding one. A key debugs as it is written,

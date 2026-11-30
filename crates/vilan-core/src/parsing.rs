@@ -12754,7 +12754,10 @@ mod tests {
             panic!("{parsed:?}");
         };
         assert!(matches!(subject.0, Node::Index(..)), "{subject:?}");
-        assert!(matches!(member.0, Node::KeyVariant(("Some", _), None)), "{member:?}");
+        assert!(
+            matches!(member.0, Node::KeyVariant(("Some", _), None)),
+            "{member:?}"
+        );
         let parsed = expr("Doc.maybe::Some[0]");
         let Node::Index(subject, _) = &parsed.0 else {
             panic!("{parsed:?}");
