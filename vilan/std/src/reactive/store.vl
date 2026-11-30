@@ -2337,7 +2337,9 @@ macro fun store_through_impls(name: str, generics: List<GenericParameter>): str 
 	import macro_std::build::impl_of;
 
 	let subject = i"{name}{store_bare_binders(generics)}";
-	impl_of(subject).implements("StoreThrough").render()
+	impl_of(subject)
+		.implements("StoreThrough")
+		.render()
 		+ impl_of(subject).implements("RemoteThrough").render()
 }
 
@@ -3004,14 +3006,13 @@ export macro fun Storable(item: Item): Source {
 
 // === Partial steps on the face (B711 S3c) ====================================
 
-export import pkg::reactive::store_core::{ StoreThrough };
-
 import pkg::key::{ MaybeKey, StepKind };
+export import pkg::reactive::store_core::StoreThrough;
 
-/// A type a remote store handle steps through by a partial key: a derived
-/// struct's field and a derived enum's or an `Option`'s variant. A map's entry
-/// on the wire is a demand boundary of its own, made from the key's value, which
-/// a key holds only as its hash: reach it with `.at(key)`.
+/// A type a remote store handle steps through by a partial key: a derived struct's
+/// field and a derived enum's or an `Option`'s variant. A map's entry on the wire
+/// is a demand boundary of its own, made from the key's value, which a key holds
+/// only as its hash: reach it with `.at(key)`.
 ///
 /// The bound of the remote handles' partial door, `reach`, held, like the local
 /// door's `StoreThrough`, at every partial step of a key literal passed to it.
@@ -3019,9 +3020,9 @@ export trait RemoteThrough with StoreThrough {}
 
 export impl Option<type P> with RemoteThrough {}
 
-/// The wire path `key`'s steps make below `at`, as the replica's path takes
-/// them (`maybe_key_path`): one `MirrorStep::Field` per field, and a variant's
-/// payload child `1 + i` (and its slot's for a payload of several).
+/// The wire path `key`'s steps make below `at`, as the replica's path takes them
+/// (`maybe_key_path`): one `MirrorStep::Field` per field, and a variant's payload
+/// child `1 + i` (and its slot's for a payload of several).
 fun mirror_maybe_below<S, F>(at: MirrorAt, key: &MaybeKey<S, F>): MirrorAt {
 	mut below = at;
 	for step in key.erased.parts {

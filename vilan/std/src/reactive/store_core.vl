@@ -1496,10 +1496,10 @@ import pkg::hash::Hashable;
 import pkg::hash_map::HashMap;
 import pkg::key::{ MaybeKey, StepKind };
 
-/// A type a store handle steps through by a partial key: a derived struct's
-/// field, a derived enum's or an `Option`'s variant, and a map's entry. A list's
-/// position has no node of its own (it shifts under a splice): read an element
-/// of a keyed list with `.by_key(key)`.
+/// A type a store handle steps through by a partial key: a derived struct's field,
+/// a derived enum's or an `Option`'s variant, and a map's entry. A list's position
+/// has no node of its own (it shifts under a splice): read an element of a keyed
+/// list with `.by_key(key)`.
 ///
 /// The bound of the handles' partial door, `reach`; the compiler holds every
 /// partial step of a key literal passed to it to the same bound, at the type the
@@ -1550,8 +1550,8 @@ fun maybe_key_path<S, F>(
 }
 
 export impl Store<type T: StoreThrough> {
-	/// The handle on the place `key` names, through every partial step on its way
-	/// — what field syntax reads past a variant step or a map's entry:
+	/// The handle on the place `key` names, through every partial step on its way —
+	/// what field syntax reads past a variant step or a map's entry:
 	/// `app.owner::Some` is `app.reach(App.owner::Some)`, the handle `.some()`
 	/// makes, and `app.scores["ada"]` is `app.reach(App.scores["ada"])`, the one
 	/// `.at("ada").some()` makes (it never inserts). In place: a read copies only
@@ -1576,8 +1576,8 @@ export impl Store<type T: StoreThrough> {
 }
 
 export impl StoreSome<type P: StoreThrough> {
-	/// The handle on the place `key` names, through this handle's variant and
-	/// every partial step on the key's way (`Store::reach`'s twin).
+	/// The handle on the place `key` names, through this handle's variant and every
+	/// partial step on the key's way (`Store::reach`'s twin).
 	[field_syntax]
 	fun reach<U>(self, key: MaybeKey<P, U>): StoreSome<U> {
 		let (path, gate) = maybe_key_path(self.path, self.gate, &key);

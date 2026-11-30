@@ -76,7 +76,9 @@ fun local() {
 	print(i"held: {app.reach(held).identity() == app.owner.some().name.identity()}");
 	let watching = Owner::new();
 	run_with_owner(watching, || {
-		app.owner.some().name.effect_on_change(|name| print(i"old name woke {name.unwrap_or("-")}"));
+		app.owner
+			.some().name
+			.effect_on_change(|name| print(i"old name woke {name.unwrap_or("-")}"));
 		app.owner::Some.name.effect_on_change(|name| print(i"new name woke {name.unwrap_or("-")}"));
 		app.owner::Some.nick::Some.effect_on_change(|_nick| print("nick woke"));
 		app.scores["ada"].effect_on_change(|score| print(i"ada woke {score.unwrap_or(0)}"));

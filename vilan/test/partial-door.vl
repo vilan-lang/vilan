@@ -68,12 +68,14 @@ struct App {
 fun main() {
 	mut scores: HashMap<str, i32> = HashMap::new();
 	scores.insert("ada", 3);
-	let root = Root { state = Shared::new(Profile {
-		nick = Some("al"),
-		shape = Shape::Rect(1.0, 2.0),
-		depth = Some(Some(4)),
-		scores,
-	}) };
+	let root = Root {
+		state = Shared::new(Profile {
+			nick = Some("al"),
+			shape = Shape::Rect(1.0, 2.0),
+			depth = Some(Some(4)),
+			scores,
+		}),
+	};
 	assert(root.nick::Some.get() == Some("al"), "an option's payload");
 	assert(root.shape::Rect.1.get() == Some(2.0), "one slot of a payload");
 	assert(root.shape::Circle.get() == None, "a variant that is not live");

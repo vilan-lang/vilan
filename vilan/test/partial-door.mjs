@@ -600,9 +600,10 @@ function name2(self) {
 	return name(self[0]);
 }
 function maybe_key_path(path, gate, key) {
+	const parts = key[0][0];
 	let at = path;
 	let behind = gate;
-	for (const step of key[0][0]) {
+	for (const step of parts) {
 		const $m = step[3];
 		let $n = null;
 		if ($m[0] === 0) {
@@ -626,7 +627,7 @@ function maybe_key_path(path, gate, key) {
 			$n = undefined;
 		} else {
 			$n = (() => {
-				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1545:26");
+				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1546:26");
 			})();
 		}
 		$n;
@@ -920,9 +921,10 @@ function get2(self) {
 }
 const $aF = [ [ [ [ "partial-door.vl::App", 1, "scores", [ 0 ] ] ] ] ];
 function maybe_key_path2(path, gate, key) {
+	const parts = key[0][0];
 	let at = path;
 	let behind = gate;
-	for (const step of key[0][0]) {
+	for (const step of parts) {
 		const $aG = step[3];
 		let $aH = null;
 		if ($aG[0] === 0) {
@@ -946,7 +948,7 @@ function maybe_key_path2(path, gate, key) {
 			$aH = undefined;
 		} else {
 			$aH = (() => {
-				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1545:26");
+				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1546:26");
 			})();
 		}
 		$aH;
@@ -1060,17 +1062,17 @@ const waking = __shared_new([ 1 ]);
 let scores = new3();
 insert(scores, "ada", 3);
 const root = [ __shared_new([ [ 0, "al" ], [ 1, 1.0, 2.0 ], [ 0, [ 0, 4 ] ], scores ]) ];
-assert(eq3(get(maybe(root, $a)), [ 0, "al" ]), "an option\'s payload", "partial-door.vl:77:2");
-assert(eq3(get(maybe(root, $h)), [ 0, 2.0 ]), "one slot of a payload", "partial-door.vl:78:2");
-assert(eq3(get(maybe(root, $i)), [ 1 ]), "a variant that is not live", "partial-door.vl:79:2");
-assert(put(maybe(root, $j), 5), "a nested option", "partial-door.vl:80:2");
-assert(eq3(get(maybe(root, [ [ [ $k[0][0][0], [ "", 0, "", [ 3, hash("ada") ] ] ] ] ])), [ 0, 3 ]), "a map\'s entry", "partial-door.vl:81:2");
-assert(!(put(maybe(root, [ [ [ $k[0][0][0], [ "", 0, "", [ 3, hash("bob") ] ] ] ] ]), 1)), "an absent entry is never made", "partial-door.vl:82:2");
-assert(eq4(maybe(root, $a)[1], maybe(root, $a)[1]), "one key", "partial-door.vl:83:2");
+assert(eq3(get(maybe(root, $a)), [ 0, "al" ]), "an option\'s payload", "partial-door.vl:79:2");
+assert(eq3(get(maybe(root, $h)), [ 0, 2.0 ]), "one slot of a payload", "partial-door.vl:80:2");
+assert(eq3(get(maybe(root, $i)), [ 1 ]), "a variant that is not live", "partial-door.vl:81:2");
+assert(put(maybe(root, $j), 5), "a nested option", "partial-door.vl:82:2");
+assert(eq3(get(maybe(root, [ [ [ $k[0][0][0], [ "", 0, "", [ 3, hash("ada") ] ] ] ] ])), [ 0, 3 ]), "a map\'s entry", "partial-door.vl:83:2");
+assert(!(put(maybe(root, [ [ [ $k[0][0][0], [ "", 0, "", [ 3, hash("bob") ] ] ] ] ]), 1)), "an absent entry is never made", "partial-door.vl:84:2");
+assert(eq4(maybe(root, $a)[1], maybe(root, $a)[1]), "one key", "partial-door.vl:85:2");
 const app = new4([ [ 0, [ "ann" ] ], new3() ]);
-assert(eq3(identity(reach(app, $l)), identity(some(field(app, $z)))), "the store\'s one node", "partial-door.vl:85:2");
-assert(patch(field2(reach(app, $l), $E), "bo", [ 1 ]), "a write through the step", "partial-door.vl:86:2");
-assert(eq3(get2(field2(some(field(app, $z)), $E)), [ 0, "bo" ]), "read the old way", "partial-door.vl:87:2");
-assert(!(patch2(reach2(app, [ [ [ $aF[0][0][0], [ "", 0, "", [ 3, hash("ada") ] ] ] ] ]), 1, [ 1 ])), "an absent entry is never made in a store", "partial-door.vl:88:2");
+assert(eq3(identity(reach(app, $l)), identity(some(field(app, $z)))), "the store\'s one node", "partial-door.vl:87:2");
+assert(patch(field2(reach(app, $l), $E), "bo", [ 1 ]), "a write through the step", "partial-door.vl:88:2");
+assert(eq3(get2(field2(some(field(app, $z)), $E)), [ 0, "bo" ]), "read the old way", "partial-door.vl:89:2");
+assert(!(patch2(reach2(app, [ [ [ $aF[0][0][0], [ "", 0, "", [ 3, hash("ada") ] ] ] ] ]), 1, [ 1 ])), "an absent entry is never made in a store", "partial-door.vl:90:2");
 console.log("partial door ok");
 //# sourceMappingURL=partial-door.mjs.map
