@@ -1522,9 +1522,10 @@ fun maybe_key_path<S, F>(
 	gate: Shared<StorePathStep>,
 	key: &MaybeKey<S, F>,
 ): (Shared<StorePathStep>, Shared<StorePathStep>) {
+	let parts = &key.erased.parts;
 	mut at = path;
 	mut behind = gate;
-	for step in key.erased.parts {
+	for step in parts {
 		match step.kind {
 			StepKind::Field => {
 				at = path_child(at, StoreStep::Field(step.index));
