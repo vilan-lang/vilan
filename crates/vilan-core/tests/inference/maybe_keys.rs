@@ -604,7 +604,10 @@ fn keys_std_layout() {
         declared("export struct KeyStep {"),
         ["owner", "index", "name", "kind"]
     );
-    assert_eq!(declared("export enum StepKind {"), ["Field", "Variant"]);
+    assert_eq!(
+        declared("export enum StepKind {"),
+        ["Field", "Variant", "Position", "Entry"]
+    );
 }
 
 /// The continuations call their closure before they return and keep
@@ -707,5 +710,36 @@ fn maybe_keys_fold_in_a_const_expression() {
         }
         "#,
         "Some(\"ada\")\nshape::Rect.0\nSome(7)\n1 9\nNone\n",
+    );
+}
+
+/// B711 S3b (found building it, and on `ee39574a9`): a continuation through a
+/// key a METHOD answers, in generic code, lent a scalar place as its value
+/// rather than its `(base, key)` pair on JS — a call result records no type,
+/// so the place read as an aggregate and the closure's write threw. The
+/// continuation's own `F`, bound by the call, decides.
+#[test]
+fn maybe_keys_a_continuation_through_a_method_s_key_lends_a_scalar_as_a_view() {
+    assert_compiles_and_runs(
+        r#"
+        struct Doc { count: Option<i32>, label: Option<str> }
+
+        fun bump<S>(key: Key<S, Option<i32>>, subject: &mut S): bool {
+            key.some().change(subject, |c| { c += 1; })
+        }
+
+        fun shout<S>(key: Key<S, Option<str>>, subject: &mut S): bool {
+            key.some().change(subject, |l| { l = *l + "!"; })
+        }
+
+        fun main() {
+            mut d = Doc { count = Some(1), label = Some("a") };
+            print(bump(Doc.count, &mut d));
+            print(shout(Doc.label, &mut d));
+            print(d.count);
+            print(d.label);
+        }
+        "#,
+        "true\ntrue\nSome(2)\nSome(\"a!\")\n",
     );
 }

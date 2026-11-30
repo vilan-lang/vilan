@@ -7803,7 +7803,9 @@ impl<'src> Transformer<'src> {
         for step in steps {
             let part = match step.operand() {
                 Some(operand) => {
-                    let value = self.walk_entity(operand, block).unwrap_or(js::Node::Void);
+                    // A scalar VIEW as the bracket (`Doc.tags[i]`, `i: &usize`)
+                    // is read through: the key holds the value.
+                    let value = self.walk_value_read(operand, block).unwrap_or(js::Node::Void);
                     self.key_part(*step, Some(value))
                 }
                 None => {
@@ -8117,25 +8119,58 @@ impl<'src> Transformer<'src> {
         let Some(Expr::Call(call_id)) = self.program.entity_map.get(&call_expr_id) else {
             return false;
         };
-        let Some(receiver_type_id) = self
-            .program
-            .function_calls
-            .get(call_id)
-            .and_then(|function_call| function_call.argument_ids.first())
-            .and_then(|receiver_id| self.expr_type_id(*receiver_id))
-        else {
+        let Some(function_call) = self.program.function_calls.get(call_id) else {
             return false;
         };
-        let Some(Type::Struct(_, arguments)) = self
+        let field_of = |type_id: TypeId| match self
             .program
             .type_id_to_type_map
-            .get(&self.resolve_type_id(receiver_type_id))
-        else {
-            return false;
+            .get(&self.resolve_type_id(type_id))
+        {
+            Some(Type::Struct(_, arguments)) => arguments.get(1).copied(),
+            _ => None,
         };
-        arguments
-            .get(1)
-            .is_some_and(|field| self.resolves_to_scalar_view_pointee(*field))
+        // The receiver's recorded type. A call result records none (B711
+        // S3b: `key.at(i).change(..)`, `key.some().change(..)` in generic
+        // code), and neither does a field type left at a parameter: the
+        // continuation's OWN `F` is then read through the call's
+        // substitution, which binds it at this instance.
+        let recorded = function_call
+            .argument_ids
+            .first()
+            .and_then(|receiver_id| self.expr_type_id(*receiver_id))
+            .and_then(field_of)
+            .map(|field| self.resolve_type_id(field))
+            .filter(|field| {
+                !matches!(
+                    self.program.type_id_to_type_map.get(field),
+                    Some(Type::Generic(_))
+                )
+            });
+        let field = recorded.or_else(|| {
+            let Some(Expr::Local(callee)) = self.program.entity_map.get(&function_call.subject_id)
+            else {
+                return None;
+            };
+
+            let receiver_parameter = self
+                .program
+                .external_functions
+                .get(callee)?
+                .parameters
+                .first()?;
+            let own = field_of(self.program.parameters.get(receiver_parameter)?.type_id)?;
+            let Some(Type::Generic(own)) = self.program.type_id_to_type_map.get(&own) else {
+                return Some(own);
+            };
+            let substitution = self
+                .program
+                .method_call_substitution
+                .get(&call_expr_id)
+                .or_else(|| self.program.method_call_substitution.get(call_id))?;
+            Some(self.resolve_type_id(*substitution.get(&own)?))
+        });
+        field.is_some_and(|field| self.resolves_to_scalar_view_pointee(field))
     }
 
     /// B711: the field positions of a key subscript's index when it is written

@@ -696,3 +696,126 @@ fn maybe_keys_editing_a_variant_step_is_diagnosed_then_cleared() {
         assert!(restored.diagnostics.is_empty(), "{:?}", messages(&restored));
     });
 }
+
+// --- B711 S3b: list and map steps in the editor ----------------------------------
+
+const VALUE_SOURCE: &str = "import std::hash_map::HashMap;\n\n\
+     struct Row {\n\t/// The row's label.\n\tname: str,\n\tnote: Option<str>,\n}\n\n\
+     struct Doc {\n\trows: List<Row>,\n\tnotes: List<Option<str>>,\n\tscores: HashMap<str, i32>,\n}\n\n\
+     fun main() {\n\tmut d = Doc { rows = [], notes = [], scores = HashMap::new() };\n\
+     \tlet i: usize = 0;\n\tlet k = Doc.rows[i].name;\n\tlet s = Doc.scores[\"ada\"];\n\
+     \tprint(k.get(&d));\n\tprint(s.put(&mut d, 1));\n}\n";
+
+/// `VALUE_SOURCE` with `let k = ...;` replaced by `let k = <typed>;`, and the
+/// offset of the end of `<typed>`.
+fn typing_value(typed: &str) -> (Document, usize) {
+    let text = VALUE_SOURCE.replace("let k = Doc.rows[i].name;", &format!("let k = {typed};"));
+    let at = text.find(&format!("{typed};")).expect("the typed key") + typed.len();
+    (analyzed(&text), at)
+}
+
+#[test]
+fn value_steps_a_file_using_list_and_map_steps_analyzes_clean() {
+    on_big_stack(|| {
+        let document = analyzed(VALUE_SOURCE);
+        assert!(document.diagnostics.is_empty(), "{:?}", messages(&document));
+    });
+}
+
+/// After a position step, the element struct's fields as `MaybeKey`s, then
+/// the key's methods; after a position into a list of options, `::` offers
+/// `Some`.
+#[test]
+fn value_steps_completion_continues_after_a_value_step() {
+    on_big_stack(|| {
+        let (document, at) = typing_value("Doc.rows[0].");
+        let completed = document.completion(at);
+        let labels_seen: Vec<&str> = completed
+            .iter()
+            .map(|candidate| candidate.label.as_str())
+            .collect();
+        assert_eq!(&labels_seen[..2], ["name", "note"], "{labels_seen:?}");
+        assert_eq!(completed[0].detail.as_deref(), Some("MaybeKey<Doc, str>"));
+        for method in ["get", "view", "change", "put", "then", "name"] {
+            assert!(labels_seen.contains(&method), "{method} in {labels_seen:?}");
+        }
+        let (document, at) = typing_value("Doc.notes[i]::");
+        assert_eq!(labels(&document, at), vec!["Some"]);
+        let (document, at) = typing_value("Doc.scores[\"ada\"].");
+        let labels_seen = labels(&document, at);
+        assert!(labels_seen.contains(&"get".to_string()), "{labels_seen:?}");
+    });
+}
+
+/// A field step past a value step hovers as the key it spells, with its
+/// type, then the field's `///`.
+#[test]
+fn value_steps_hover_on_a_field_past_a_value_step_shows_the_key() {
+    on_big_stack(|| {
+        let document = analyzed(VALUE_SOURCE);
+        let past = VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal")
+            + "Doc.rows[i].".len()
+            + 1;
+        let hover = document.hover(past).expect("a hover on the field");
+        assert!(
+            hover.contains("Doc.rows[i].name: MaybeKey<Doc, str>"),
+            "{hover}"
+        );
+        assert!(hover.contains("The row's label."), "{hover}");
+    });
+}
+
+/// A field's references list the literal that reaches it through a value
+/// step, and a rename rewrites it.
+#[test]
+fn value_steps_renaming_a_field_rewrites_a_literal_past_a_value_step() {
+    on_big_stack(|| {
+        let document = analyzed(VALUE_SOURCE);
+        let declaration = VALUE_SOURCE.find("name: str").expect("the field");
+        let literal = VALUE_SOURCE.find("Doc.rows[i].name").expect("the literal")
+            + "Doc.rows[i].".len();
+        let starts: Vec<usize> = document
+            .references(declaration)
+            .into_iter()
+            .map(|(_, span)| span.start)
+            .collect();
+        assert!(starts.contains(&literal), "{starts:?}");
+        let edits = document
+            .rename_edits(declaration, "label")
+            .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+        let mut spans: Vec<(usize, usize)> = edits
+            .iter()
+            .map(|(_, span, _)| (span.start, span.end))
+            .collect();
+        spans.sort_unstable();
+        let mut renamed = VALUE_SOURCE.to_string();
+        for (start, end) in spans.into_iter().rev() {
+            renamed.replace_range(start..end, "label");
+        }
+        assert!(renamed.contains("Doc.rows[i].label"), "{renamed}");
+        let after = analyzed(&renamed);
+        assert!(after.diagnostics.is_empty(), "{:?}", messages(&after));
+    });
+}
+
+/// Mid-edit: a value step whose bracket has the wrong type is refused, then
+/// cleared when it is fixed.
+#[test]
+fn value_steps_editing_a_value_step_is_diagnosed_then_cleared() {
+    on_big_stack(|| {
+        let mut document = analyzed(VALUE_SOURCE);
+        let at = VALUE_SOURCE.find("Doc.scores[\"ada\"]").expect("the literal") + "Doc.scores[".len();
+        let broken = edited(&mut document, at, at + "\"ada\"".len(), "3");
+        assert_eq!(
+            messages(&broken),
+            vec![
+                "`Doc.scores` is a `HashMap<str, i32>`, so its entry step takes the map's key \
+                 type, `str`, and `3` has type `i32`"
+                    .to_string()
+            ],
+        );
+        let mut broken = broken;
+        let fixed = edited(&mut broken, at, at + 1, "\"ada\"");
+        assert!(fixed.diagnostics.is_empty(), "{:?}", messages(&fixed));
+    });
+}

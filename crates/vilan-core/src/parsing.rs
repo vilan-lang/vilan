@@ -12744,6 +12744,24 @@ mod tests {
         assert!(variant(&after_position).is_some());
     }
 
+    /// B711 S3b: a variant step follows a value step's subscript —
+    /// `Doc.rows[i]::Some` is `MemberAccessor(Index(Doc.rows, i), KeyVariant)`
+    /// — and a subscript follows a variant step.
+    #[test]
+    fn a_key_variant_step_follows_a_subscript() {
+        let parsed = expr("Doc.rows[i]::Some");
+        let Node::MemberAccessor(subject, member) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::Index(..)), "{subject:?}");
+        assert!(matches!(member.0, Node::KeyVariant(("Some", _), None)), "{member:?}");
+        let parsed = expr("Doc.maybe::Some[0]");
+        let Node::Index(subject, _) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::MemberAccessor(..)), "{subject:?}");
+    }
+
     /// A `::` path is the BASE's, before any postfix, and stays a path; `::`
     /// after a postfix that is no member is no step; a half-typed step keeps
     /// an empty name, and a name on the next line is not taken.
