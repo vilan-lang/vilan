@@ -71573,11 +71573,14 @@ impl<'src> Analyzer<'src> {
     ) -> Result<(Id, usize), String> {
         let reached_name = self.pretty_print_type(reached, &HashMap::default());
         let (owner, arguments) = match reached {
+            // S3b: a map is stepped into by an entry step (its own fields are
+            // std's internals).
             Type::Struct(owner, arguments)
                 if self
                     .structs
                     .get(owner)
-                    .is_some_and(|struct_| !struct_.external) =>
+                    .is_some_and(|struct_| !struct_.external)
+                    && self.primitive_struct_ids.get("HashMap") != Some(owner) =>
             {
                 (*owner, arguments.clone())
             }
@@ -71651,9 +71654,29 @@ impl<'src> Analyzer<'src> {
                     _ if steps_is_empty => {
                         "is an external type, which has no fields a key can name".to_string()
                     }
+                    // S3b: a collection is stepped into by a value step.
+                    Type::Array(..) => format!(
+                        "has type `{reached_name}`, whose elements a key reaches with a position \
+                         step, `{path_so_far}[i]`"
+                    ),
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("List") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose elements a key reaches with a \
+                             position step, `{path_so_far}[i]`"
+                        )
+                    }
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("HashMap") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose values a key reaches with an entry \
+                             step, `{path_so_far}[key]`"
+                        )
+                    }
                     _ => format!(
-                        "has type `{reached_name}`, which has no fields a key can name (a list \
-                         element or a map entry is a later stage)"
+                        "has type `{reached_name}`, which has no fields a key can name"
                     ),
                 };
                 return Err(format!(

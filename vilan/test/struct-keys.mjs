@@ -80,8 +80,7 @@ function starts_with(self, prefix) {
 	}
 	let at3 = 0;
 	for (const step of prefix[0]) {
-		const own = __at(self[0], at3, "std/src/key.vl:142:14");
-		if (step[1] !== own[1] || step[0] !== own[0] || slot_of(step) !== slot_of(own)) {
+		if (!(same_place(step, __at(self[0], at3, "std/src/key.vl:154:25")))) {
 			return false;
 		}
 		at3 = at3 + 1;
@@ -103,29 +102,69 @@ function eq2(self, other) {
 }
 function spelled(step, leads) {
 	const $h = step[3];
-	if ($h[0] === 1) {
-		let $i = null;
-		if ($h[2] > 1) {
-			$i = "::" + step[2] + "." + $h[1];
+	let $i = null;
+	if ($h[0] === 0) {
+		let $j = null;
+		if (leads) {
+			$j = step[2];
 		} else {
-			$i = "::" + step[2];
+			$j = "." + step[2];
 		}
-		return $i;
-	}
-	let $j = null;
-	if (leads) {
-		$j = step[2];
+		$i = $j;
+	} else if ($h[0] === 1) {
+		const position = $h[1];
+		const width = $h[2];
+		let $k = null;
+		if (width > 1) {
+			$k = "::" + step[2] + "." + position;
+		} else {
+			$k = "::" + step[2];
+		}
+		$i = $k;
+	} else if ($h[0] === 2) {
+		$i = "[" + step[1] + "]";
 	} else {
-		$j = "." + step[2];
+		const hash2 = $h[1];
+		$i = "[" + JSON.stringify(hash2) + "]";
 	}
-	return $j;
+	return $i;
 }
-function slot_of(step) {
-	const $k = step[3];
-	if ($k[0] === 1) {
-		return $k[1] + 1;
+function same_place(step, other) {
+	if (step[1] !== other[1] || step[0] !== other[0]) {
+		return false;
 	}
-	return 0;
+	const $l = step[3];
+	let $m = null;
+	if ($l[0] === 0) {
+		const $n = other[3];
+		$m = $n[0] === 0;
+	} else if ($l[0] === 1) {
+		const position = $l[1];
+		const $o = other[3];
+		let $p = null;
+		if ($o[0] === 1) {
+			const other_position = $o[1];
+			$p = position === other_position;
+		} else {
+			$p = false;
+		}
+		$m = $p;
+	} else if ($l[0] === 2) {
+		const $q = other[3];
+		$m = $q[0] === 2;
+	} else {
+		const hash2 = $l[1];
+		const $r = other[3];
+		let $s = null;
+		if ($r[0] === 3) {
+			const other_hash = $r[1];
+			$s = eq(hash2, other_hash);
+		} else {
+			$s = false;
+		}
+		$m = $s;
+	}
+	return $m;
 }
 const $b = [ [ [ [ "struct-keys.vl::Task", 0, "title", [ 0 ] ] ] ] ];
 function write(task2, key, value) {
@@ -170,15 +209,15 @@ function get(self, key) {
 	return __nmap_get(self[0], hash(key));
 }
 function unwrap_or(self, fallback) {
-	const $l = self;
-	let $m = null;
-	if ($l[0] === 0) {
-		const x = $l[1];
-		$m = x;
+	const $t = self;
+	let $u = null;
+	if ($t[0] === 0) {
+		const x = $t[1];
+		$u = x;
 	} else {
-		$m = __clone(fallback);
+		$u = __clone(fallback);
 	}
-	return $m;
+	return $u;
 }
 let task = [ "a", [ "ada", 1 ] ];
 task[1][0] = "bob";

@@ -148,6 +148,7 @@ macro_rules! corpus_manifest {
             list_get_pop => "list-get-pop.vl",
             list_join => "list-join.vl",
             list_literal_iteration => "list-literal-iteration.vl",
+            list_map_keys => "list-map-keys.vl",
             list_methods => "list-methods.vl",
             list_search => "list-search.vl",
             list_sort => "list-sort.vl",

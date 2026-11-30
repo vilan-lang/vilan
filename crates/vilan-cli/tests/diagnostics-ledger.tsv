@@ -829,3 +829,13 @@ NEW	-	`{enum}::{variant}`'s payload has {positions}: `.{position}` is out of ran
 NEW	-	`{enum}::{variant}` holds {slots} values, and a key reaches one slot at a time: name it by its position, `{path}::{variant}.0` to `{path}::{variant}.{last}`
 NEW	-	Expected {expected}, but got {got} instead: this key's path has a step that may find nothing (a variant step), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there
 NEW	-	Expected {expected}, but got {got} instead: a total key held in a value becomes a `MaybeKey` with `.maybe()` (a key literal needs no call)
+NEW	-	{rule}, and `{bracket}` has type `{got}`{conversion}
+NEW	-	`{path}` is a `{type}`, so its position step takes a `{index}`, the index `xs[i]` takes
+NEW	-	`{path}` is a `{type}`, so its entry step takes the map's key type, `{key}`
+NEW	-	`{path}` is a `{type}`, whose positions are 0 to {last}: `[{position}]` is never there, so it names no place a key can reach
+NEW	-	`{path}` is a `{type}` whose key type is a parameter of the generic `{root}`, and a map entry step in a key literal needs the key type where it is written: make the key, then step with `.entry({bracket})` where its type is known
+NEW	-	`{path}` is keyed by `{key}`, a resource, and a key holds its entry's key by copy: a resource is moved, never copied
+NEW	-	a value step (`[..]`) in a key reaches a `List`'s or a fixed array's position, or a `HashMap`'s entry, and nothing else: `{path}` is {what}
+NEW	-	cannot index {type}: a value step (`[..]`) stands only in a key literal's path (`Doc.tags[i]`), and this key is held in a value: extend it with `.at(i)` for a list's or an array's position, or `.entry(key)` for a map's entry
+NEW	-	has type `{type}`, whose elements a key reaches with a position step, `{path}[i]`
+NEW	-	has type `{type}`, whose values a key reaches with an entry step, `{path}[key]`

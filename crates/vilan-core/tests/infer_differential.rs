@@ -189,6 +189,7 @@ const FOLDS: &[&str] = &[
     "lens-laws.vl",
     "lens-rope.vl",
     "lens-set.vl",
+    "list-map-keys.vl",
     "list-sort.vl",
     "macro-block.vl",
     "map.vl",

@@ -137,10 +137,18 @@ function __mkey_reach(value, key) {
 	const last = parts.length - 1;
 	for (let at = 0; ; at++) {
 		const part = parts[at];
+		const kind = part[3][0];
 		let slot = part[1];
-		if (part[3][0] === 1) {
+		if (kind === 1) {
 			if (value[0] !== slot) return null;
 			slot = 1 + part[3][1];
+		} else if (kind === 2) {
+			if (slot >= value.length) return null;
+		} else if (kind === 3) {
+			const entry = value[0][0].get(part[3][1]);
+			if (entry === undefined || entry[1][0] !== 0) return null;
+			value = entry[1];
+			slot = 1;
 		}
 		if (at === last) return [ value, slot ];
 		value = value[slot];
@@ -178,8 +186,7 @@ function starts_with(self, prefix) {
 	}
 	let at = 0;
 	for (const step of prefix[0]) {
-		const own = __at(self[0], at, "std/src/key.vl:142:14");
-		if (step[1] !== own[1] || step[0] !== own[0] || slot_of(step) !== slot_of(own)) {
+		if (!(same_place(step, __at(self[0], at, "std/src/key.vl:154:25")))) {
 			return false;
 		}
 		at = at + 1;
@@ -203,7 +210,7 @@ function written(path) {
 	if (path[0].length === 0) {
 		return "";
 	}
-	let out = owner_name(__at(path[0], 0, "std/src/key.vl:246:23"));
+	let out = owner_name(__at(path[0], 0, "std/src/key.vl:261:23"));
 	for (const step of path[0]) {
 		out = out + spelled(step, false);
 	}
@@ -211,33 +218,73 @@ function written(path) {
 }
 function owner_name(step) {
 	const segments = step[0].split("::");
-	return __at(__at(segments, segments.length - 1, "std/src/key.vl:257:2").split("#"), 0, "std/src/key.vl:257:2");
+	return __at(__at(segments, segments.length - 1, "std/src/key.vl:272:2").split("#"), 0, "std/src/key.vl:272:2");
 }
 function spelled(step, leads) {
-	const $z = step[3];
-	if ($z[0] === 1) {
-		let $A = null;
-		if ($z[2] > 1) {
-			$A = "::" + step[2] + "." + $z[1];
+	const $G = step[3];
+	let $H = null;
+	if ($G[0] === 0) {
+		let $I = null;
+		if (leads) {
+			$I = step[2];
 		} else {
-			$A = "::" + step[2];
+			$I = "." + step[2];
 		}
-		return $A;
-	}
-	let $B = null;
-	if (leads) {
-		$B = step[2];
+		$H = $I;
+	} else if ($G[0] === 1) {
+		const position = $G[1];
+		const width = $G[2];
+		let $J = null;
+		if (width > 1) {
+			$J = "::" + step[2] + "." + position;
+		} else {
+			$J = "::" + step[2];
+		}
+		$H = $J;
+	} else if ($G[0] === 2) {
+		$H = "[" + step[1] + "]";
 	} else {
-		$B = "." + step[2];
+		const hash = $G[1];
+		$H = "[" + JSON.stringify(hash) + "]";
 	}
-	return $B;
+	return $H;
 }
-function slot_of(step) {
-	const $y = step[3];
-	if ($y[0] === 1) {
-		return $y[1] + 1;
+function same_place(step, other) {
+	if (step[1] !== other[1] || step[0] !== other[0]) {
+		return false;
 	}
-	return 0;
+	const $y = step[3];
+	let $z = null;
+	if ($y[0] === 0) {
+		const $A = other[3];
+		$z = $A[0] === 0;
+	} else if ($y[0] === 1) {
+		const position = $y[1];
+		const $B = other[3];
+		let $C = null;
+		if ($B[0] === 1) {
+			const other_position = $B[1];
+			$C = position === other_position;
+		} else {
+			$C = false;
+		}
+		$z = $C;
+	} else if ($y[0] === 2) {
+		const $D = other[3];
+		$z = $D[0] === 2;
+	} else {
+		const hash = $y[1];
+		const $E = other[3];
+		let $F = null;
+		if ($E[0] === 3) {
+			const other_hash = $E[1];
+			$F = eq(hash, other_hash);
+		} else {
+			$F = false;
+		}
+		$z = $F;
+	}
+	return $z;
 }
 function eq3(self, b) {
 	const $c = self;
@@ -339,7 +386,7 @@ function name2(self) {
 function debug(self) {
 	return written(self[0]);
 }
-function $C(value, field) {
+function $K(value, field) {
 	const v1 = value[0];
 	if (v1[0] !== 0) {
 		return false;
@@ -397,7 +444,7 @@ console.log(name2($o));
 console.log(debug(age));
 d[0] = [ 1 ];
 d[2] = [ 2 ];
-assert(!($C(d, "b")), "a put never creates a place", "maybe-keys.vl:63:2");
+assert(!($K(d, "b")), "a put never creates a place", "maybe-keys.vl:63:2");
 assert(!(grow(d, $o)), "a miss lends nothing", "maybe-keys.vl:64:2");
 console.log(__dbg_flat(__show_Option_str(d[0])));
 //# sourceMappingURL=maybe-keys.mjs.map
