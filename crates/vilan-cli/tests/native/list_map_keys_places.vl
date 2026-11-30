@@ -109,6 +109,13 @@ fun main() {
 	let write = |value: str| Doc.tags[1].put(&mut captured, value);
 	print(write("captured"));
 	print(captured.tags);
+	// a closure capturing a value step's operand
+	let slot: usize = 2;
+	let who_captured = "ada";
+	let read = || Doc.tags[slot].get(&captured);
+	let score = || Doc.scores[who_captured].get(&d);
+	print(read());
+	print(score());
 	// a `Shared` cell
 	let cell = Shared::new(doc());
 	print(Doc.scores["ada"].put(&mut cell.write(), 99));
