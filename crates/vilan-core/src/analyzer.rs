@@ -58591,9 +58591,9 @@ impl<'src> Analyzer<'src> {
             if Some(*wanted) == self.key_struct_id && Some(*given) == self.maybe_key_struct_id {
                 return format!(
                     "Expected {expected}, but got {got} instead: this key's path has a step that \
-                     may find nothing (a variant step), so it is a `MaybeKey`, which reaches its \
-                     place with `get`, `view`, `change` or `put`; a `Key` names a place that is \
-                     always there"
+                     may find nothing (a variant step, a list's or an array's position, or a \
+                     map's entry), so it is a `MaybeKey`, which reaches its place with `get`, \
+                     `view`, `change` or `put`; a `Key` names a place that is always there"
                 );
             }
             if Some(*wanted) == self.maybe_key_struct_id && Some(*given) == self.key_struct_id {
@@ -71484,6 +71484,12 @@ impl<'src> Analyzer<'src> {
         path_so_far: &str,
         reached_name: &str,
     ) -> Option<Resolution> {
+        // A collection whose own type did not resolve (`HashMap<Missing, V>`)
+        // already has its diagnostic: the bracket has nothing to be checked
+        // against, and a second sentence naming `unknown` would say nothing.
+        if matches!(expected, Type::Unknown | Type::Any | Type::Never) {
+            return None;
+        }
         let bracket_type = self.infer_type(index_id, expected, &HashMap::default());
         match bracket_type {
             Type::Unresolved => return Some(Resolution::Deferred),

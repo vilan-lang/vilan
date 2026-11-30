@@ -486,7 +486,7 @@ fn maybe_keys_have_no_subscript() {
 fn maybe_keys_and_keys_do_not_convert_silently() {
     maybe_refused(
         "fun total(k: Key<Doc, f64>) {} fun main() { total(Doc.shape::Circle); }",
-        "Expected Key<Doc, f64>, but got MaybeKey<Doc, f64> instead: this key's path has a step that may find nothing (a variant step), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there",
+        "Expected Key<Doc, f64>, but got MaybeKey<Doc, f64> instead: this key's path has a step that may find nothing (a variant step, a list's or an array's position, or a map's entry), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there",
     );
     maybe_refused(
         "fun partial(k: MaybeKey<Doc, i32>) {} fun main() { let k = Doc.n; partial(k); }",

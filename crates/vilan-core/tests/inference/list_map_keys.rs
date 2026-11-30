@@ -525,6 +525,17 @@ fn list_map_keys_a_bracket_of_the_wrong_type_is_refused() {
     );
 }
 
+/// A map whose own key type did not resolve has its diagnostic where the type
+/// is written; the entry step adds no second sentence about `unknown`.
+#[test]
+fn list_map_keys_a_bracket_is_not_checked_against_a_type_that_did_not_resolve() {
+    let source = "import std::hash_map::HashMap;\n\
+                  struct Doc { by: HashMap<Missing, str> }\n\
+                  fun main() { let k = Doc.by[7]; }";
+    assert_fails_with(source, "cannot find type 'Missing'");
+    assert_fails_without(source, "entry step takes the map's key type");
+}
+
 /// An array position the type proves is never there names no place.
 #[test]
 fn list_map_keys_an_array_position_out_of_its_type_s_range_is_refused() {

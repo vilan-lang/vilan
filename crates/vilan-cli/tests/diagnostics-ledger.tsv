@@ -827,7 +827,7 @@ NEW	-	enum '{enum}' has no variant '{variant}'{suggestion}
 NEW	-	`{enum}::{variant}` is a unit variant: it holds no value, so there is no place for a key to reach; to test for it, read `{path}` and write `is {enum}::{variant}`
 NEW	-	`{enum}::{variant}`'s payload has {positions}: `.{position}` is out of range
 NEW	-	`{enum}::{variant}` holds {slots} values, and a key reaches one slot at a time: name it by its position, `{path}::{variant}.0` to `{path}::{variant}.{last}`
-NEW	-	Expected {expected}, but got {got} instead: this key's path has a step that may find nothing (a variant step), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there
+NEW	-	Expected {expected}, but got {got} instead: this key's path has a step that may find nothing (a variant step, a list's or an array's position, or a map's entry), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there
 NEW	-	Expected {expected}, but got {got} instead: a total key held in a value becomes a `MaybeKey` with `.maybe()` (a key literal needs no call)
 NEW	-	{rule}, and `{bracket}` has type `{got}`{conversion}
 NEW	-	`{path}` is a `{type}`, so its position step takes a `{index}`, the index `xs[i]` takes
