@@ -19736,6 +19736,16 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let [key, subject, rest @ ..] = argument_ids else {
             return Err(unsupported("a `MaybeKey` call without its subject", span));
         };
+        // S3b: a LITERAL holding a value step is walked in place, the
+        // hand-written `match` its steps spell over the values it holds: no
+        // key, path or access is built for the call.
+        if let Some(steps) = self
+            .key_literal_steps(*key)
+            .filter(|steps| vilan_core::analyzer::key_operands(steps).next().is_some())
+        {
+            return self
+                .maybe_key_literal_in_place(intrinsic, *key, &steps, *subject, rest, depth, span);
+        }
         let mut prelude = String::new();
         let key_text = self.expecting_nothing(|emitter| emitter.expression(*key, depth))?;
         let access = match self.lent_key_literal(&key_text) {
@@ -19777,6 +19787,62 @@ impl<'a, 'src> Emitter<'a, 'src> {
             return Ok(call_text);
         }
         Ok(format!("{{ {prelude}{call_text} }}"))
+    }
+
+    /// B711 S3b: a `MaybeKey` continuation through a key LITERAL that holds a
+    /// value step (`Doc.tags[i].get(&d)`), in place: the literal's values,
+    /// then the continuation's own argument, then the subject, each settled
+    /// in a `let` in the order they are written, and the literal's probe over
+    /// the subject.
+    fn maybe_key_literal_in_place(
+        &mut self,
+        intrinsic: Intrinsic,
+        key: Id,
+        steps: &[KeyLiteralStep],
+        subject: Id,
+        rest: &[Id],
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let (_, arguments) = self.key_type_arguments(key, span)?;
+        let root = *arguments
+            .first()
+            .ok_or_else(|| unsupported("a `MaybeKey` with no root type", span))?;
+        let mut prelude = self.key_operand_bindings(steps, depth)?;
+        match (intrinsic, rest.first()) {
+            (Intrinsic::MaybeKeyGet, _) => {}
+            (Intrinsic::MaybeKeyPut, Some(value)) => {
+                let value = self.consumed_value_of_expecting(*value, None, depth)?;
+                let _ = write!(prelude, "let __value = {value}; ");
+            }
+            (_, Some(body)) => {
+                let body = self.expecting_nothing(|emitter| emitter.value_of(*body, depth))?;
+                let _ = write!(prelude, "let __body = {body}; ");
+            }
+            _ => return Err(unsupported("a `MaybeKey` call without its argument", span)),
+        }
+        let mutable = matches!(
+            intrinsic,
+            Intrinsic::MaybeKeyChange | Intrinsic::MaybeKeyPut
+        );
+        let subject_text = self.expecting_nothing(|emitter| emitter.expression(subject, depth))?;
+        let root_type = self.rust_type(root, span)?;
+        let borrow = if mutable { "&mut " } else { "&" };
+        let _ = write!(
+            prelude,
+            "let subject: {borrow}{root_type} = {subject_text}; "
+        );
+        let probe = self.maybe_key_probe(root, steps, mutable, span)?;
+        let walk = match intrinsic {
+            Intrinsic::MaybeKeyGet => format!("({probe}).cloned()"),
+            Intrinsic::MaybeKeyPut => format!(
+                "match {probe} {{ Some(__place) => {{ *__place = __value; true }} None => false }}"
+            ),
+            _ => format!(
+                "match {probe} {{ Some(__place) => {{ (&*__body)(__place); true }} None => false }}"
+            ),
+        };
+        Ok(format!("{{ {prelude}{walk} }}"))
     }
 
     /// The type an intrinsic's argument at `index` is expected to have, read
