@@ -5629,6 +5629,16 @@ pub struct Analyzer<'src> {
     // lists no reference for it; an assignment to the read is told it is a
     // call's value.
     field_syntax_keyed: HashMap<Id, Id>,
+    // B711 S3c: the member reads (and variant steps) that a variant step or
+    // a subscript follows — `app.owner` in `app.owner::Some`, `app.scores` in
+    // `app.scores["ada"]` — recorded when the walk meets the step, so the
+    // read can FOLD into the partial door's key rather than call the total
+    // door ([`Self::read_field_through_key`]).
+    field_syntax_step_subjects: HashSet<Id>,
+    // B711 S3c: the reads folded so far, each a key literal's path waiting
+    // for its partial step: the receiver the chain calls the partial door
+    // on, and the door's name.
+    field_syntax_folds: HashMap<Id, (Id, &'src str)>,
     // The source-defined `enum bool` (from `std/boolean.vl`), captured after the
     // module loads. `bool` literals, comparisons, and `is` tests all type as
     // this enum; the transformer lowers it to a native JS boolean.
@@ -8667,6 +8677,8 @@ impl<'src> Analyzer<'src> {
             field_syntax_pending: Vec::new(),
             field_syntax_fields: HashMap::default(),
             field_syntax_keyed: HashMap::default(),
+            field_syntax_step_subjects: HashSet::default(),
+            field_syntax_folds: HashMap::default(),
             bool_enum_id: None,
             list_element_slots: HashMap::default(),
             variant_use_holes: HashMap::default(),
@@ -36645,7 +36657,9 @@ impl<'src> Analyzer<'src> {
             return;
         }
         let methods = self.field_syntax_methods.clone();
-        let mut first_on: HashMap<Id, &'src str> = HashMap::default();
+        // One door of each kind per handle: the total (`Key`) and the partial
+        // (`MaybeKey`, B711 S3c).
+        let mut first_on: HashMap<(Id, bool), &'src str> = HashMap::default();
         for (implementation_index, member_id) in methods {
             let Some(function_id) = self.field_syntax().function_of(member_id) else {
                 continue;
@@ -36673,20 +36687,28 @@ impl<'src> Analyzer<'src> {
                         .to_string(),
                 ),
                 (Some(_), Err(problem)) => Some(problem.message()),
-                (Some(handle), Ok(_)) => match first_on.get(&handle) {
+                (Some(handle), Ok(shape)) => match first_on.get(&(handle, shape.partial)) {
                     Some(first) => {
                         let handle_name = self
                             .structs
                             .get(&handle)
                             .map_or("", |structure| structure.name);
-                        Some(format!(
-                            "`{handle_name}` already has a `[field_syntax]` method, `{first}`: a \
-                             handle type has one, so that `handle.name` means one call - read \
-                             through `{name}` by calling it"
-                        ))
+                        Some(match shape.partial {
+                            false => format!(
+                                "`{handle_name}` already has a `[field_syntax]` method, `{first}`: \
+                                 a handle type has one, so that `handle.name` means one call - \
+                                 read through `{name}` by calling it"
+                            ),
+                            true => format!(
+                                "`{handle_name}` already has a partial `[field_syntax]` method, \
+                                 `{first}`: a handle type has one taking a `MaybeKey`, so that \
+                                 `handle.name::Some` means one call - read through `{name}` by \
+                                 calling it"
+                            ),
+                        })
                     }
                     None => {
-                        first_on.insert(handle, name);
+                        first_on.insert((handle, shape.partial), name);
                         None
                     }
                 },
@@ -36700,6 +36722,193 @@ impl<'src> Analyzer<'src> {
                 });
             }
         }
+    }
+
+    /// B711 S3c: a key literal handed to a PARTIAL `[field_syntax]` door —
+    /// written (`app.reach(App.rows[2])`) or minted by field syntax
+    /// (`app.rows[2]`) — is held, at each of its partial steps, to the bounds
+    /// the door's impl puts on its key's root `T`, at the type the step
+    /// leaves: the door steps through each partial step as a field-syntax
+    /// read would, so a step out of a type the door does not step through is
+    /// refused where it is written (std's store: a `List`'s position, which
+    /// has no node of its own, is no `StoreThrough`). The steer is the bound
+    /// trait's own first doc paragraph, as the total door's bound refusal's
+    /// is. A key held in a value is the door's own business at run time.
+    fn check_partial_door_steps(&mut self) {
+        if self.field_syntax_methods.is_empty() || self.maybe_key_struct_id.is_none() {
+            return;
+        }
+        let mut doors: HashMap<Id, (&'src str, TypeId)> = HashMap::default();
+        for &(_, member_id) in &self.field_syntax_methods {
+            let surface = self.field_syntax();
+            let Some(function_id) = surface.function_of(member_id) else {
+                continue;
+            };
+            let Ok(shape) = surface.key_parameter(function_id) else {
+                continue;
+            };
+            if !shape.partial {
+                continue;
+            }
+            let Some(Type::Generic(constraint)) = self.type_id_to_type_map.get(&shape.root) else {
+                continue;
+            };
+            if let Some(function) = self.functions.get(&function_id) {
+                doors.insert(function_id, (function.name, *constraint));
+            }
+        }
+        if doors.is_empty() {
+            return;
+        }
+        let mut sites: Vec<(Id, Id, &'src str, TypeId)> = Vec::new();
+        for (call_id, call) in &self.function_calls {
+            let Some(Expr::Local(function_id)) = self.expr_id_to_expr_map.get(&call.subject_id)
+            else {
+                continue;
+            };
+            let Some(&(name, constraint)) = doors.get(function_id) else {
+                continue;
+            };
+            for argument in &call.argument_ids {
+                if let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(argument)
+                    && key_steps_are_partial(steps)
+                {
+                    sites.push((*call_id, *argument, name, constraint));
+                }
+            }
+        }
+        sites.sort_by_key(|site| site.1.0);
+        let minted: HashMap<Id, Id> = self
+            .field_syntax_keyed
+            .iter()
+            .map(|(read, key)| (*key, *read))
+            .collect();
+        for (call_id, key_id, method_name, constraint) in sites {
+            if self.reusable_entity(call_id) {
+                continue;
+            }
+            let bounds = self.generic_bound_traits(constraint);
+            if bounds.is_empty() {
+                continue;
+            }
+            let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(&key_id).cloned() else {
+                continue;
+            };
+            let Some(key_type) = self
+                .expr_id_to_type_id_map
+                .get(&key_id)
+                .or_else(|| self.resolved_types.get(&key_id))
+                .copied()
+            else {
+                continue;
+            };
+            let Type::Struct(_, key_arguments) = key_type.get_type(self) else {
+                continue;
+            };
+            let Some(&root_type) = key_arguments.first() else {
+                continue;
+            };
+            let Some(root) = steps.first().and_then(|step| step.owner()) else {
+                continue;
+            };
+            let substitution: SubstitutionContext = match root_type.get_type(self) {
+                Type::Struct(_, arguments) | Type::Enum(_, arguments) => {
+                    let parameters = match self.structs.get(&root) {
+                        Some(structure) => structure.generic_parameter_constraint_ids.clone(),
+                        None => self
+                            .enums
+                            .get(&root)
+                            .map(|enum_| enum_.generic_parameter_constraint_ids.clone())
+                            .unwrap_or_default(),
+                    };
+                    parameters.into_iter().zip(arguments).collect()
+                }
+                _ => continue,
+            };
+            for (index, step) in steps.iter().enumerate() {
+                if !step.is_partial() {
+                    continue;
+                }
+                let Some(declared) = self.key_path_type(root, &steps[..index]) else {
+                    break;
+                };
+                let parent = self.substitute_type(&declared, &substitution);
+                let missing = bounds
+                    .iter()
+                    .find(|(trait_id, arguments)| {
+                        !self.satisfies_trait_bound(&parent, *trait_id, arguments, 0)
+                    })
+                    .map(|(trait_id, _)| *trait_id);
+                let Some(trait_id) = missing else {
+                    continue;
+                };
+                let msg = self.partial_step_refusal(
+                    minted.get(&key_id).copied(),
+                    method_name,
+                    root,
+                    &steps,
+                    index,
+                    &parent,
+                    trait_id,
+                );
+                self.diagnostics.push(Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span: **self.span_map.get(&key_id).unwrap_or(&&EMPTY_SPAN),
+                    msg,
+                });
+                break;
+            }
+        }
+    }
+
+    /// B711 S3c: [`Self::check_partial_door_steps`]'s refusal of the partial
+    /// step `index` of the key `steps` (rooted at `root`), which leaves a
+    /// `parent` that misses the door's bound `trait_id`. `read` is the
+    /// field-syntax read that minted the key, when one did.
+    #[allow(clippy::too_many_arguments)]
+    fn partial_step_refusal(
+        &self,
+        read: Option<Id>,
+        method_name: &str,
+        root: Id,
+        steps: &[KeyLiteralStep],
+        index: usize,
+        parent: &Type,
+        trait_id: Id,
+    ) -> String {
+        let spelling = self.key_path_spelling(root, steps);
+        let before = self.key_path_spelling(root, &steps[..index]);
+        let through = self.key_path_spelling(root, &steps[..=index]);
+        let step = through.strip_prefix(&before).unwrap_or(&through);
+        let parent_label = self.pretty_print_type(parent, &HashMap::default());
+        let trait_name = self.traits.get(&trait_id).map_or("", |trait_| trait_.name);
+        let steer = self
+            .traits
+            .get(&trait_id)
+            .and_then(|trait_| {
+                let text = self.source_text(self.source_of_id(trait_id)?)?;
+                crate::field_syntax::doc_summary(text, trait_.name_span.start)
+            })
+            .map(|doc| format!(". `{trait_name}`: {doc}"))
+            .unwrap_or_default();
+        let written = read.and_then(|read| {
+            let span = **self.span_map.get(&read)?;
+            self.source_of_id(read)
+                .and_then(|source| self.source_text(source))
+                .and_then(|text| text.get(span.into_range()))
+                .filter(|text| !text.contains('\n'))
+        });
+        let call = format!("{method_name}({spelling})");
+        let lead = match written {
+            Some(written) => format!("`{written}` reads through `[field_syntax]` as `.{call}`"),
+            None => format!("this call is `.{call}`"),
+        };
+        format!(
+            "{lead}, and its step `{step}` leaves a `{parent_label}`: `{method_name}` steps through \
+             each partial step of its key as field syntax would, and its impl needs \
+             `{parent_label}: {trait_name}`, which `{parent_label}` does not implement{steer}"
+        )
     }
 
     /// Element-syntax S4: `<div text("hi")>` — an undotted `text(…)` head item
@@ -42961,6 +43170,11 @@ impl<'src> Analyzer<'src> {
             Node::Index(subject, index) => {
                 let subject_id = self.walk_expr_node(subject, scope_id);
                 let index_id = self.walk_expr_node(index, scope_id);
+                // B711 S3c: a field-syntax read before it may fold into the
+                // partial door's key (`app.scores["ada"]`).
+                if matches!(subject.0, Node::MemberAccessor(..)) {
+                    self.field_syntax_step_subjects.insert(subject_id);
+                }
                 self.constraints.push(Constraint::Subscript {
                     id,
                     subject_id,
@@ -43387,6 +43601,9 @@ impl<'src> Analyzer<'src> {
             // variant step, resolved like a field step once its subject is.
             Node::KeyVariant((name, name_span), position) => {
                 self.member_name_spans.insert(id, *name_span);
+                // B711 S3c: a field-syntax read before it may fold into the
+                // partial door's key (`app.owner::Some`).
+                self.field_syntax_step_subjects.insert(subject_id);
                 self.constraints
                     .push(Constraint::FieldAccessor(FieldAccessorConstraint {
                         id,
@@ -70620,7 +70837,9 @@ impl<'src> Analyzer<'src> {
             return Resolution::Deferred;
         }
         if let Some(written) = &constraint.variant {
-            return self.resolve_key_variant_step(id, subject_id, member_name, written);
+            let folded = self.field_syntax_folds.get(&subject_id).copied();
+            let resolution = self.resolve_key_variant_step(id, subject_id, member_name, written);
+            return self.finish_partial_fold(id, folded, resolution);
         }
         if let Some(resolution) = self.resolve_key_step(id, subject_id, member_name) {
             return resolution;
@@ -72146,6 +72365,7 @@ impl<'src> Analyzer<'src> {
             parameters: &self.parameters,
             keyed_methods: &self.field_syntax_methods,
             key_struct: self.key_struct_id,
+            maybe_key_struct: self.maybe_key_struct_id,
         }
     }
 
@@ -72244,6 +72464,27 @@ impl<'src> Analyzer<'src> {
                 return Resolution::Failed;
             }
         };
+        // B711 S3c: a variant step or a subscript follows, and the receiver
+        // has a partial door over the same struct: the read is the start of
+        // that door's key (`app.owner::Some` is `app.reach(App.owner::Some)`),
+        // so it stands as the key literal `T.member` until its partial step
+        // resolves ([`Self::finish_partial_fold`]), and calls nothing itself.
+        if self.field_syntax_step_subjects.contains(&id)
+            && let Some(((_, partial_function), (partial_root, _))) =
+                self.field_syntax().partial_method(receiver)
+            && partial_root == keyed.subject
+            && let Some(partial_name) = self
+                .functions
+                .get(&partial_function)
+                .map(|function| function.name)
+        {
+            self.expr_id_to_expr_map
+                .insert(id, Expr::Key(vec![KeyLiteralStep::Field(owner, field_index)]));
+            self.field_syntax_fields.insert(id, (owner, field_index));
+            self.field_syntax_folds
+                .insert(id, (subject_id, partial_name));
+            return Resolution::Resolved;
+        }
         let key_id = self.new_entity_id();
         self.expr_id_to_expr_map.insert(
             key_id,
@@ -72285,6 +72526,68 @@ impl<'src> Analyzer<'src> {
         self.constraints.push(Constraint::MethodCall {
             id,
             subject_id,
+            member_name: method_name,
+            generic_argument_ids: Vec::new(),
+            argument_ids: vec![key_id],
+            arguments_span,
+        });
+        Resolution::Resolved
+    }
+
+    /// B711 S3c: a key step (`::Variant`, `[..]`) whose subject was a FOLDED
+    /// field-syntax read has built the key literal of the read's path and
+    /// this step at `id`. Another partial step follows it (`app.depth::Some
+    /// ::Some`): it folds on, the literal's path so far. None does: the step
+    /// is the partial door's call on the chain's receiver with that literal
+    /// — `app.owner::Some` is `app.reach(App.owner::Some)` — under the same
+    /// entity, as a total read is its door's call. The literal moves to an
+    /// entity of its own, the call's argument, with the step's span.
+    fn finish_partial_fold(
+        &mut self,
+        id: Id,
+        folded: Option<(Id, &'src str)>,
+        resolution: Resolution,
+    ) -> Resolution {
+        let Some((receiver, method_name)) = folded else {
+            return resolution;
+        };
+        if !matches!(resolution, Resolution::Resolved)
+            || !matches!(self.expr_id_to_expr_map.get(&id), Some(Expr::Key(_)))
+        {
+            return resolution;
+        }
+        if self.field_syntax_step_subjects.contains(&id) {
+            self.field_syntax_folds.insert(id, (receiver, method_name));
+            return resolution;
+        }
+        let Some(literal) = self.expr_id_to_expr_map.remove(&id) else {
+            return resolution;
+        };
+        let key_id = self.new_entity_id();
+        self.expr_id_to_expr_map.insert(key_id, literal);
+        if let Some(type_id) = self.expr_id_to_type_id_map.remove(&id) {
+            self.expr_id_to_type_id_map.insert(key_id, type_id);
+        }
+        if let Some(type_id) = self.resolved_types.remove(&id) {
+            self.resolved_types.insert(key_id, type_id);
+        }
+        if let Some(span) = self.span_map.get(&id).copied() {
+            self.span_map.insert(key_id, span);
+        }
+        if let Some(scope_id) = self.expr_id_to_scope_id_map.get(&id).copied() {
+            self.expr_id_to_scope_id_map.insert(key_id, scope_id);
+        }
+        let arguments_span = self
+            .member_name_spans
+            .get(&id)
+            .map_or(EMPTY_SPAN, |span| Span {
+                start: span.end,
+                end: span.end,
+            });
+        self.field_syntax_keyed.insert(id, key_id);
+        self.constraints.push(Constraint::MethodCall {
+            id,
+            subject_id: receiver,
             member_name: method_name,
             generic_argument_ids: Vec::new(),
             argument_ids: vec![key_id],
@@ -72436,7 +72739,9 @@ impl<'src> Analyzer<'src> {
         // value step of the literal. A key held in a value (or any other
         // subject) keeps the subscript's meaning.
         if let Some((root, steps)) = self.key_literal_subject(subject_id) {
-            return self.resolve_key_value_step(id, index_id, root, steps);
+            let folded = self.field_syntax_folds.get(&subject_id).copied();
+            let resolution = self.resolve_key_value_step(id, index_id, root, steps);
+            return self.finish_partial_fold(id, folded, resolution);
         }
         let subject_type = self.infer_type(subject_id, &Type::Unknown, &HashMap::default());
         let list_id = self.primitive_struct_ids.get("List").copied();
@@ -95788,6 +96093,7 @@ fn analyze_over_world<'src>(
         analyzer.check_deprecated();
         analyzer.check_element_attribute_shadowing();
         analyzer.check_field_syntax_declarations();
+        analyzer.check_partial_door_steps();
         analyzer.check_view_escape();
         analyzer.check_invalidation();
         analyzer.check_reseat_escape();
