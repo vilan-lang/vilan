@@ -72478,8 +72478,10 @@ impl<'src> Analyzer<'src> {
                 .get(&partial_function)
                 .map(|function| function.name)
         {
-            self.expr_id_to_expr_map
-                .insert(id, Expr::Key(vec![KeyLiteralStep::Field(owner, field_index)]));
+            self.expr_id_to_expr_map.insert(
+                id,
+                Expr::Key(vec![KeyLiteralStep::Field(owner, field_index)]),
+            );
             self.field_syntax_fields.insert(id, (owner, field_index));
             self.field_syntax_folds
                 .insert(id, (subject_id, partial_name));

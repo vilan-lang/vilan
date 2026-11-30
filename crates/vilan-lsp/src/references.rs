@@ -700,6 +700,30 @@ impl ReferenceIndex {
                     // `[field_syntax]` method, `app.user` through a store
                     // projection) is a reference to the FIELD it names, so a
                     // field's references list it and a rename rewrites it.
+                    // B711 S3c: a partial door's read past a variant step
+                    // (`Online` in `r.presence::Online`) names its VARIANT,
+                    // the last step of the key the read minted.
+                    if let Some(key) = program.field_syntax_keyed.get(use_id)
+                        && let Some(Expr::Key(steps)) = program.entity_map.get(key)
+                        && let Some(&KeyLiteralStep::Variant(enum_id, variant, _)) = steps.last()
+                    {
+                        if let Some(declaration) = program.variant_entity(enum_id, variant) {
+                            let definition = Definition::Entity(declaration);
+                            if let Some(name) = name_of(program, definition) {
+                                push(
+                                    &mut rows,
+                                    &mut dropped,
+                                    source_of.of(*use_id),
+                                    Some(*member_span),
+                                    name,
+                                    Anchor::Exact,
+                                    definition,
+                                    false,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(&(struct_id, index)) = program.field_syntax_fields.get(use_id) {
                         let definition = Definition::Field(struct_id, index);
                         if let Some(name) = name_of(program, definition) {
