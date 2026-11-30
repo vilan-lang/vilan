@@ -71397,6 +71397,15 @@ impl<'src> Analyzer<'src> {
                 {
                     return resolution;
                 }
+                // A key type that is not `Hashable` makes the map type itself
+                // refused, where it is written; the step says nothing more.
+                if let Some(hashable) = self.hashable_trait_id
+                    && !matches!(expected, Type::Generic(_))
+                    && !self.type_implements_trait(&expected, hashable)
+                {
+                    self.expr_id_to_expr_map.insert(id, Expr::Error);
+                    return Resolution::Failed;
+                }
                 let hash_id = self.mint_key_entry_hash(index_id);
                 steps.push(KeyLiteralStep::Entry(hash_id));
             }
@@ -71413,18 +71422,31 @@ impl<'src> Analyzer<'src> {
                         "a tuple, and a key does not step into a tuple's positions".to_string()
                     }
                     Type::Struct(struct_id, _)
+                        if self.primitive_struct_ids.values().any(|id| id == struct_id) =>
+                    {
+                        format!("a `{reached_name}`, which has no places a key can name")
+                    }
+                    Type::Struct(struct_id, _)
                         if self
                             .source_of_id(*struct_id)
                             .is_some_and(|source| self.std_sources.contains(&source)) =>
                     {
                         format!(
-                            "std's own `{reached_name}`, whose inside a key does not reach (a \
-                             reactive cell is read and written through the cell)"
+                            "std's own `{reached_name}`, whose inside a key does not reach: read \
+                             and write it through its own methods"
                         )
                     }
-                    Type::Struct(..) => format!(
-                        "a struct: a key reaches its fields with a field step (`{path_so_far}.name`)"
-                    ),
+                    Type::Struct(struct_id, _) => {
+                        let field = self
+                            .structs
+                            .get(struct_id)
+                            .and_then(|struct_| struct_.fields.first())
+                            .map_or("name", |field| field.name);
+                        format!(
+                            "a `{reached_name}`, a struct: a key reaches its fields with a field \
+                             step (`{path_so_far}.{field}`), and a type defines no steps of its own"
+                        )
+                    }
                     Type::Enum(..) => {
                         "an enum: a key reaches its payload with a variant step (`::Variant`)"
                             .to_string()
@@ -71498,7 +71520,7 @@ impl<'src> Analyzer<'src> {
             trace: Vec::new(),
             note: None,
             span,
-            msg: format!("{rule}, and `{bracket}` is a `{bracket_name}`{conversion}"),
+            msg: format!("{rule}, and `{bracket}` has type `{bracket_name}`{conversion}"),
         });
         self.expr_id_to_expr_map.insert(id, Expr::Error);
         Some(Resolution::Failed)
@@ -72491,14 +72513,28 @@ impl<'src> Analyzer<'src> {
                     return resolution;
                 }
                 let subject_str = self.pretty_print_type(&subject_type, &HashMap::default());
+                // B711 S3b: a key held in a value takes its value steps as
+                // methods; `[..]` is a step only in a literal's path.
+                let held_key = matches!(&subject_type, Type::Struct(key, _)
+                    if Some(*key) == self.key_struct_id || Some(*key) == self.maybe_key_struct_id);
+                let msg = if held_key {
+                    format!(
+                        "cannot index {subject_str}: a value step (`[..]`) stands only in a key \
+                         literal's path (`Doc.tags[i]`), and this key is held in a value: extend \
+                         it with `.at(i)` for a list's or an array's position, or `.entry(key)` \
+                         for a map's entry"
+                    )
+                } else {
+                    format!(
+                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
+                        subject_str
+                    )
+                };
                 self.diagnostics.push(Error {
                     trace: Vec::new(),
                     note: None,
                     span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
-                    msg: format!(
-                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
-                        subject_str
-                    ),
+                    msg,
                 });
                 self.expr_id_to_expr_map.insert(id, Expr::Error);
                 Resolution::Failed
@@ -80149,6 +80185,9 @@ pub enum Intrinsic {
     // B711 S3b: `std::key::list_at<E>(at)` / `array_at<E, N>(at)` -> the key
     // `[at]` rooted at the collection (what `k.at(i)` composes with).
     PositionKey,
+    // B711 S3b: `std::key::map_entry<K, V>(hash)` -> the key `[hash]` rooted
+    // at the map (what `k.entry(key)` composes with).
+    EntryKey,
     // B711 S3b: `std::key::hash_spelling(hash)` -> an entry step's `Hash` as
     // JSON text, how `name()` spells it.
     HashSpelling,
@@ -96300,6 +96339,9 @@ fn analyze_over_world<'src>(
         if let Some(id) = module_member("key", name) {
             intrinsics.insert(id, Intrinsic::PositionKey);
         }
+    }
+    if let Some(id) = module_member("key", "map_entry") {
+        intrinsics.insert(id, Intrinsic::EntryKey);
     }
     if let Some(id) = module_member("key", "hash_spelling") {
         intrinsics.insert(id, Intrinsic::HashSpelling);

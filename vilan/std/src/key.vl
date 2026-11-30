@@ -447,3 +447,29 @@ export impl MaybeKey<type S, [type E; const N]> {
 		self.then(array_at<E, N>(at))
 	}
 }
+
+// The map's own lookup is by `key.hash()`, so an entry step holds that hash, and
+// `entry` takes the map's key type. (Imported here, below the list steps, so the
+// lines above keep their positions; importing `std::hash_map` costs a program with
+// keys and no map nothing measurable.)
+
+import pkg::hash_map::HashMap;
+
+/// The one step `[hash]` from a `HashMap<K, V>` to the value under the key whose
+/// `Hash` is `hash` — an intrinsic, a key rooted at the map itself.
+external fun map_entry<K, V>(hash: Hash): MaybeKey<HashMap<K, V>, V>;
+
+export impl Key<type S, HashMap<type K: Hashable, type V>> {
+	/// The entry under `key` of the map this key reaches: `Doc.scores.entry(name)`
+	/// is `Doc.scores[name]`, for generic code. It never creates the entry.
+	fun entry(self, key: K): MaybeKey<S, V> {
+		self.maybe().then(map_entry<K, V>(key.hash()))
+	}
+}
+
+export impl MaybeKey<type S, HashMap<type K: Hashable, type V>> {
+	/// The entry under `key` of the map this key reaches.
+	fun entry(self, key: K): MaybeKey<S, V> {
+		self.then(map_entry<K, V>(key.hash()))
+	}
+}

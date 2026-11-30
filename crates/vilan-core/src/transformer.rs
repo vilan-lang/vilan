@@ -8008,7 +8008,7 @@ impl<'src> Transformer<'src> {
                             Box::new(js::Node::Binary(
                                 BinaryOp::Eq,
                                 Box::new(local(&entry)),
-                                Box::new(local("undefined")),
+                                Box::new(js::Node::Void),
                             )),
                             Box::new(js::Node::Binary(
                                 BinaryOp::NotEq,
@@ -13145,12 +13145,14 @@ impl<'src> Transformer<'src> {
                 let part = self.key_part(KeyLiteralStep::Position(Id(0)), Some(at));
                 js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
             }
+            Intrinsic::EntryKey => {
+                let hash = args.next().unwrap_or(js::Node::Void);
+                let part = self.key_part(KeyLiteralStep::Entry(Id(0)), Some(hash));
+                js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
+            }
             // B711 S3b: a `Hash` is a JS primitive; its JSON text.
             Intrinsic::HashSpelling => js::Node::Call(
-                Box::new(js::Node::Property(
-                    Box::new(js::Node::Local("JSON".to_string())),
-                    "stringify".to_string(),
-                )),
+                Box::new(js::Node::Local("JSON.stringify".to_string())),
                 vec![args.next().unwrap_or(js::Node::Void)],
             ),
             // B711 S1c: a key's position, `[at]`'s one slot.

@@ -430,11 +430,20 @@ enum Step {
 /// no vilan field, so no source can name it.
 const KEY_ACCESS: &str = "__access";
 
-/// The positions of a `const` key's path, out of `std::key`'s layout (`[[parts]]`,
-/// each part `[owner, index, name]`).
-fn const_key_steps(
-    items: &[vilan_core::interpreter::ConstValue],
-) -> Option<Vec<(usize, Option<usize>)>> {
+/// One step of a `const` key's path, as [`const_key_steps`] reads it.
+enum ConstKeyStep {
+    /// A field (its index) or a variant's payload slot (the variant's index
+    /// and the slot).
+    Declared(usize, Option<usize>),
+    /// B711 S3b: a list's or an array's position.
+    Position(usize),
+    /// B711 S3b: a map's entry, by its key's `Hash` (a JS primitive).
+    Entry(vilan_core::interpreter::ConstValue),
+}
+
+/// The steps of a `const` key's path, out of `std::key`'s layout (`[[parts]]`,
+/// each part `[owner, index, name, kind]`).
+fn const_key_steps(items: &[vilan_core::interpreter::ConstValue]) -> Option<Vec<ConstKeyStep>> {
     use vilan_core::interpreter::ConstValue;
     let [ConstValue::Array(path)] = items else {
         return None;
@@ -453,7 +462,8 @@ fn const_key_steps(
                 _ => return None,
             };
             // `StepKind`: `[0]` a field, `[1, position, width]` a variant's
-            // payload slot (B711 S3a).
+            // payload slot (B711 S3a), `[2]` a position, `[3, hash]` an entry
+            // (S3b).
             let slot = match step.get(3) {
                 Some(ConstValue::Array(kind)) => match kind.as_slice() {
                     [ConstValue::Number(tag), ConstValue::Number(position), ..]
@@ -461,13 +471,36 @@ fn const_key_steps(
                     {
                         Some(*position as usize)
                     }
+                    [ConstValue::Number(tag)] if *tag == 2.0 => {
+                        return Some(ConstKeyStep::Position(index));
+                    }
+                    [ConstValue::Number(tag), hash] if *tag == 3.0 => {
+                        return Some(ConstKeyStep::Entry(hash.clone()));
+                    }
                     _ => None,
                 },
                 _ => None,
             };
-            Some((index, slot))
+            Some(ConstKeyStep::Declared(index, slot))
         })
         .collect()
+}
+
+/// A `const` `Hash` — the JS primitive it is — as `vilan_rt::Hash`.
+fn const_hash(value: &vilan_core::interpreter::ConstValue) -> Option<String> {
+    use vilan_core::interpreter::ConstValue;
+    Some(match value {
+        ConstValue::Str(text) => format!("vilan_rt::Hash::Text(vilan_rt::str_new({text:?}))"),
+        ConstValue::Number(number) => format!("vilan_rt::Hash::Number({number:?}f64)"),
+        ConstValue::Bool(value) => format!("vilan_rt::Hash::Bool({value})"),
+        ConstValue::Null => "vilan_rt::Hash::Null".to_string(),
+        _ => return None,
+    })
+}
+
+/// How many value steps `steps` holds so far: the next one's operand number.
+fn steps_operands(steps: &[KeyLiteralStep]) -> usize {
+    vilan_core::analyzer::key_operands(steps).count()
 }
 
 /// What a [`Step`] spine reads through: a `Shared` view call's cell, or a
@@ -9513,6 +9546,16 @@ impl<'a, 'src> Emitter<'a, 'src> {
             {
                 Ok("()".to_string())
             }
+            // A `Hash` is a JS primitive in a `const` value (B711 S3b: an
+            // entry step's), natively the runtime's enum over it.
+            (ConstValue::Str(_) | ConstValue::Number(_) | ConstValue::Bool(_) | ConstValue::Null, _)
+                if resolved.is_some_and(|type_id| {
+                    self.rust_type(type_id, span)
+                        .is_ok_and(|rendered| rendered == "vilan_rt::Hash")
+                }) =>
+            {
+                const_hash(value).ok_or_else(|| unsupported("a `const` hash of no primitive", span))
+            }
             (ConstValue::Str(text), _) => Ok(format!("vilan_rt::str_new({text:?})")),
             (ConstValue::Bool(value), _) => Ok(value.to_string()),
             (ConstValue::Number(number), _) => {
@@ -11806,7 +11849,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         &mut self,
         kind: Id,
         arguments: &[TypeId],
-        positions: &[(usize, Option<usize>)],
+        positions: &[ConstKeyStep],
         span: Span,
     ) -> Result<String, Error> {
         let root = arguments
@@ -11815,7 +11858,37 @@ impl<'a, 'src> Emitter<'a, 'src> {
             .ok_or_else(|| unsupported("a `Key` with no root type", span))?;
         let mut reached = self.deeply_resolved(root);
         let mut steps = Vec::new();
-        for (index, slot) in positions {
+        // S3b: a value step's value, bound as the literal's operand would be.
+        let mut bindings = String::new();
+        for position in positions {
+            let (index, slot) = match position {
+                ConstKeyStep::Declared(index, slot) => (index, slot),
+                ConstKeyStep::Position(at) => {
+                    let _ = write!(bindings, "let __kv{} = {at}usize; ", steps_operands(&steps));
+                    steps.push(KeyLiteralStep::Position(Id(0)));
+                    reached = match self.resolve(reached).cloned() {
+                        Some(Type::Array(element, _)) => self.deeply_resolved(element),
+                        Some(Type::Struct(_, arguments)) if arguments.len() == 1 => {
+                            self.deeply_resolved(arguments[0])
+                        }
+                        _ => return Err(unsupported("a `const` key position into no list", span)),
+                    };
+                    continue;
+                }
+                ConstKeyStep::Entry(hash) => {
+                    let hash = const_hash(hash)
+                        .ok_or_else(|| unsupported("a `const` key entry of no hash", span))?;
+                    let _ = write!(bindings, "let __kv{} = {hash}; ", steps_operands(&steps));
+                    steps.push(KeyLiteralStep::Entry(Id(0)));
+                    reached = match self.resolve(reached).cloned() {
+                        Some(Type::Struct(_, arguments)) if arguments.len() == 2 => {
+                            self.deeply_resolved(arguments[1])
+                        }
+                        _ => return Err(unsupported("a `const` key entry into no map", span)),
+                    };
+                    continue;
+                }
+            };
             let (step, generics, arguments, declared) =
                 match (self.resolve(reached).cloned(), slot) {
                     (Some(Type::Struct(struct_id, arguments)), None) => {
@@ -11859,7 +11932,11 @@ impl<'a, 'src> Emitter<'a, 'src> {
             reached = self.declared_under(&generics, &arguments, declared);
         }
         if self.program.maybe_key_struct_id == Some(kind) {
-            return self.maybe_key_literal_access(arguments, &steps, span);
+            let access = self.maybe_key_literal_access(arguments, &steps, span)?;
+            if bindings.is_empty() {
+                return Ok(access);
+            }
+            return Ok(format!("{{ {bindings}{access} }}"));
         }
         let chain = self.key_field_chain(&steps, span)?;
         self.key_field_access(arguments, &chain, span)
@@ -19407,6 +19484,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 | Intrinsic::MaybeKeyPut
                 | Intrinsic::OptionSomeKey
                 | Intrinsic::PositionKey
+                | Intrinsic::EntryKey
         ) {
             return self.maybe_key_intrinsic(intrinsic, argument_ids, call, depth, span);
         }
@@ -19639,19 +19717,18 @@ impl<'a, 'src> Emitter<'a, 'src> {
         }
         // S3b: `list_at<E>(at)` / `array_at<E, N>(at)` — the one position
         // step, rooted at the collection, holding the argument.
-        if matches!(intrinsic, Intrinsic::PositionKey) {
-            let call = call.ok_or_else(|| unsupported("`list_at` outside a call", span))?;
-            let at = *argument_ids
+        if matches!(intrinsic, Intrinsic::PositionKey | Intrinsic::EntryKey) {
+            let call = call.ok_or_else(|| unsupported("a key step intrinsic outside a call", span))?;
+            let operand = *argument_ids
                 .first()
-                .ok_or_else(|| unsupported("`list_at` without its position", span))?;
+                .ok_or_else(|| unsupported("a key step intrinsic without its value", span))?;
+            let step = if matches!(intrinsic, Intrinsic::PositionKey) {
+                KeyLiteralStep::Position(operand)
+            } else {
+                KeyLiteralStep::Entry(operand)
+            };
             let (kind, arguments) = self.key_type_arguments(call, span)?;
-            return self.key_literal_of(
-                kind,
-                &arguments,
-                &[KeyLiteralStep::Position(at)],
-                depth,
-                span,
-            );
+            return self.key_literal_of(kind, &arguments, &[step], depth, span);
         }
         let [key, subject, rest @ ..] = argument_ids else {
             return Err(unsupported("a `MaybeKey` call without its subject", span));
