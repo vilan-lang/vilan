@@ -640,12 +640,13 @@ fn keys_a_step_past_a_struct_field_is_refused() {
     );
     assert_fails_with(
         &format!("{shapes} fun main() {{ let k = Doc.tags.len; }}"),
-        "a key reaches only struct fields: `Doc.tags` has type `List<str>`, which has no fields a key can name",
+        // S3b: a collection is stepped into with a value step, and the
+        // refusal says how.
+        "a key reaches only struct fields: `Doc.tags` has type `List<str>`, whose elements a key reaches with a position step, `Doc.tags[i]`",
     );
     assert_fails_with(
         &format!("{shapes} fun main() {{ let k = Doc.scores.size; }}"),
-        // A std struct's internal fields are no members, and so have no keys.
-        "struct 'HashMap' has no field 'size'",
+        "a key reaches only struct fields: `Doc.scores` has type `HashMap<str, i32>`, whose values a key reaches with an entry step, `Doc.scores[key]`",
     );
     assert_fails_with(
         &format!("{shapes} fun main() {{ let k = Doc.at.0; }}"),

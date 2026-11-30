@@ -6174,16 +6174,18 @@ impl<'a, 'src> Parser<'a, 'src> {
         // B711 S3a: `Doc.title::Some`, `Doc.shape::Rect.0` — a variant step
         // of a key literal. `::` after a postfix is no form anything else
         // reads (a `::` path is the BASE's, before any postfix), so the step
-        // is admitted only after a member (`.name`, `.0`) or another variant
-        // step, and name resolution decides whether the chain is a key. Asked
-        // last, so a chain that ends anywhere else pays nothing for it.
+        // is admitted only after a member (`.name`, `.0`), another variant
+        // step or a subscript (B711 S3b: `Doc.rows[i]::Some`, a value step
+        // then a variant step), and name resolution decides whether the
+        // chain is a key. Asked last, so a chain that ends anywhere else pays
+        // nothing for it.
         if matches!(
             before.last(),
             Some((
                 Postfix::Member((
                     Node::Accessor(_) | Node::Number(_, None, None) | Node::KeyVariant(..),
                     _
-                )),
+                )) | Postfix::Index(_),
                 _
             ))
         ) && self.peek_is_op("::")
@@ -12740,6 +12742,27 @@ mod tests {
         assert!(variant(inner).is_some() && variant(&twice).is_some());
         let after_position = expr("Doc.shape::Rect.1::Some");
         assert!(variant(&after_position).is_some());
+    }
+
+    /// B711 S3b: a variant step follows a value step's subscript —
+    /// `Doc.rows[i]::Some` is `MemberAccessor(Index(Doc.rows, i), KeyVariant)`
+    /// — and a subscript follows a variant step.
+    #[test]
+    fn a_key_variant_step_follows_a_subscript() {
+        let parsed = expr("Doc.rows[i]::Some");
+        let Node::MemberAccessor(subject, member) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::Index(..)), "{subject:?}");
+        assert!(
+            matches!(member.0, Node::KeyVariant(("Some", _), None)),
+            "{member:?}"
+        );
+        let parsed = expr("Doc.maybe::Some[0]");
+        let Node::Index(subject, _) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::MemberAccessor(..)), "{subject:?}");
     }
 
     /// A `::` path is the BASE's, before any postfix, and stays a path; `::`

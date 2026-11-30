@@ -671,7 +671,10 @@ impl ReferenceIndex {
                                 None => continue,
                             }
                         }
-                        None => continue,
+                        // S3b: a value step names no declaration.
+                        Some(&KeyLiteralStep::Position(_) | &KeyLiteralStep::Entry(_)) | None => {
+                            continue;
+                        }
                     };
                     let Some(name) = name_of(program, definition) else {
                         continue;

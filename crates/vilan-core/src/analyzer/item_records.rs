@@ -433,12 +433,13 @@ fn expr_ids(expr: &Expr<'_>, ids: &mut Vec<Id>, types: &mut Vec<TypeId>) {
             ids.push(*struct_id);
             ids.extend(fields.values().copied());
         }
+        // B711 S3b: a key literal's value steps' operands are its children.
+        Expr::Key(steps) => ids.extend(crate::analyzer::key_operands(steps)),
         Expr::Bool(_)
         | Expr::Error
         | Expr::LiftBinder
         | Expr::Jump(_)
         | Expr::Null
-        | Expr::Key(_)
         | Expr::Number(..)
         | Expr::String(_)
         | Expr::MultilineString(_)

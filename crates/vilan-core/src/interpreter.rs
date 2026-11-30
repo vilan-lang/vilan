@@ -3862,8 +3862,9 @@ fn key_positions(key: &Value) -> Result<Vec<usize>, Failure> {
 }
 
 /// B711 S3a: where a `MaybeKey` reaches in `value` — the array holding the
-/// place and the place's slot — or `None` where a variant step finds another
-/// variant (the walk `__mkey_reach` emits).
+/// place and the place's slot — or `None` where a step misses (the walk
+/// `__mkey_reach` emits): a variant step at another variant, a position past
+/// the end (S3b), an entry its map does not hold (S3b).
 #[allow(
     clippy::type_complexity,
     reason = "the holder and its slot, as the helper answers"
@@ -3878,12 +3879,27 @@ fn maybe_key_place<'a>(
     for (at, part) in parts.iter().enumerate() {
         let mut slot = expect_number(&array_slot(part, 1)?)? as usize;
         let kind = array_slot(part, 3)?;
-        if expect_number(&array_slot(&kind, 0)?)? == 1.0 {
+        let tag_of_kind = expect_number(&array_slot(&kind, 0)?)?;
+        if tag_of_kind == 1.0 {
             let tag = expect_number(&array_slot(&value, 0)?)? as usize;
             if tag != slot {
                 return Ok(None);
             }
             slot = 1 + expect_number(&array_slot(&kind, 1)?)? as usize;
+        } else if tag_of_kind == 2.0 {
+            if slot >= expect_array(&value)?.borrow().len() {
+                return Ok(None);
+            }
+        } else if tag_of_kind == 3.0 {
+            // `HashMap { table }`, the table a `NativeMap` pair.
+            let (_, map) = nmap_parts(&array_slot(&value, 0)?)?;
+            let key = Key::of(&array_slot(&kind, 1)?)?;
+            let entry = map.borrow().get(&key).map(|(_, entry)| entry.clone());
+            let Some(entry) = entry.filter(|entry| nmap_held(entry).is_some()) else {
+                return Ok(None);
+            };
+            value = nmap_slot_of(&entry)?;
+            slot = 1;
         }
         if at + 1 == parts.len() {
             return Ok(Some((expect_array(&value)?, slot)));

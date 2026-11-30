@@ -37,6 +37,9 @@ enum KeyReached {
     Enum(Id),
     /// A variant step's payload of this many slots, awaiting its position.
     Positions(usize),
+    /// S3b: a `List`, a fixed array or a `HashMap` (this type), whose next
+    /// step is a value step (`[i]`, `[key]`).
+    Collection(TypeId),
     /// A type no step goes into.
     Leaf,
 }
@@ -2376,7 +2379,7 @@ impl<'a, 'src> Analysis<'a, 'src> {
                     items.push(completion);
                 }
             }
-            KeyReached::Enum(_) | KeyReached::Leaf => {}
+            KeyReached::Enum(_) | KeyReached::Collection(_) | KeyReached::Leaf => {}
         }
         if chain.steps > 0 && !matches!(chain.reached, KeyReached::Positions(_)) {
             let offered: HashSet<String> = items.iter().map(|item| item.label.clone()).collect();
@@ -2459,6 +2462,8 @@ impl<'a, 'src> Analysis<'a, 'src> {
             Field(&'t str),
             Position(usize),
             Variant(&'t str),
+            // S3b: `[..]`, a value step (whatever the bracket holds).
+            Value,
         }
         let mut written = Vec::new();
         let mut at = last;
@@ -2487,11 +2492,23 @@ impl<'a, 'src> Analysis<'a, 'src> {
                     written.push(Written::Position(whole.parse().ok()?));
                     at -= 2;
                 }
+                // S3b: `[..]` after a step is a value step; the walk resumes
+                // at what the bracket follows.
+                Token::Ctrl(']') => {
+                    let open = matching_open_bracket(tokens, at)?;
+                    written.push(Written::Value);
+                    at = open.checked_sub(1)?;
+                }
                 _ => return None,
             }
         };
         let (root_index, root_name) = root;
         written.reverse();
+        // A value step follows a step, never the bare root (`Doc[0]` is a
+        // type subscripted).
+        if matches!(written.first(), Some(Written::Value)) {
+            return None;
+        }
         let declared = |binding: Id| match program.entity_map.get(&binding) {
             Some(Expr::Struct(id)) => Some(*id),
             _ if program.structs.contains_key(&binding) => Some(binding),
@@ -2551,6 +2568,17 @@ impl<'a, 'src> Analysis<'a, 'src> {
                     .iter()
                     .find(|field| field.name == *name && self.field_is_a_member(*struct_id, field))
                     .map(|field| field.type_id),
+                // S3b: a list's or an array's element, a map's value.
+                (Written::Value, KeyReached::Collection(collection), None) => {
+                    partial = true;
+                    match program.type_id_to_type_map.get(collection) {
+                        Some(Type::Array(element, _)) => Some(*element),
+                        Some(Type::Struct(_, collection_arguments)) => {
+                            collection_arguments.last().copied()
+                        }
+                        _ => None,
+                    }
+                }
                 (Written::Variant(name), KeyReached::Enum(enum_id), None) => {
                     let enum_id = *enum_id;
                     let (index, variant) = program
@@ -2593,6 +2621,19 @@ impl<'a, 'src> Analysis<'a, 'src> {
                 });
             };
             (reached, generics, arguments) = match program.type_id_to_type_map.get(&type_id) {
+                // S3b: a collection keeps the declaration's parameters, which
+                // its element is written in.
+                Some(Type::Array(..)) => (KeyReached::Collection(type_id), generics, arguments),
+                Some(Type::Struct(next, _))
+                    if program.structs.get(next).is_some_and(|structure| {
+                        matches!(structure.name, "List" | "HashMap")
+                            && program
+                                .source_of(*next)
+                                .is_some_and(|source| program.std_sources.contains(&source))
+                    }) =>
+                {
+                    (KeyReached::Collection(type_id), generics, arguments)
+                }
                 Some(Type::Struct(next, next_arguments)) => match step_struct(*next) {
                     Some(struct_id) => (
                         KeyReached::Struct(struct_id),
@@ -2631,6 +2672,12 @@ impl<'a, 'src> Analysis<'a, 'src> {
         let Some(before) = separator.checked_sub(1) else {
             return false;
         };
+        // S3b: `.rows[i]::` — a value step's bracket closes a step when what
+        // it opens after does.
+        if matches!(tokens[before].0, Token::Ctrl(']')) {
+            return matching_open_bracket(tokens, before)
+                .is_some_and(|open| self.key_step_before_path(tokens, open));
+        }
         let led = |index: usize, token: &Token<'_>| {
             index >= 1
                 && matches!(token, Token::Ident(_) | Token::Number(_, None, None))

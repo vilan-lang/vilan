@@ -5146,6 +5146,9 @@ impl Document {
                 );
                 return Some(out);
             }
+            // S3b: a value step has no member to hover; its bracket hovers
+            // as itself.
+            KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => return None,
         };
         let field = program.structs.get(&owner)?.fields.get(index)?;
         let field_line = self
@@ -6579,6 +6582,8 @@ impl Document {
                             span_of(program, declaration)?,
                         ))
                     }
+                    // S3b: a value step names no declaration.
+                    KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => None,
                 },
                 Expr::EnumVariant(enum_id, _) => {
                     Some((program.source_of(*enum_id)?, span_of(program, *enum_id)?))

@@ -10312,6 +10312,20 @@ mod reformats {
         );
     }
 
+    /// B711 S3b: a key's value steps print as subscripts do, against their
+    /// step, and a variant step after one prints against its bracket.
+    #[test]
+    fn a_key_value_step_prints_against_its_step() {
+        let source = "fun main() {\n\tlet a = Doc.tags[i];\n\tlet b = Doc.scores[\"ada\"];\n\
+                      \tlet c = Doc.rows[i].note::Some;\n\tlet d = Doc.matrix[i][j];\n\
+                      \tlet e = Doc.maybe_tags::Some[0];\n\tlet f = Doc.notes[i]::Some.name;\n}\n";
+        assert_formats(source, source);
+        assert_formats(
+            "fun main() {\n\tlet k = Doc.rows[ i ] :: Some;\n}\n",
+            "fun main() {\n\tlet k = Doc.rows[i]::Some;\n}\n",
+        );
+    }
+
     /// N141: an identity expectation over a source the formatter DECLINES is
     /// a failure, not a pass — `format` hands the declined source back
     /// unchanged, which is exactly what an identity pin expects.

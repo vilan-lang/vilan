@@ -36,6 +36,8 @@ pub fn push_expression_children(program: &Program, expr_id: Id, children: &mut V
             children.push(*a);
             children.push(*b);
         }
+        // B711 S3b: a key literal evaluates its value steps' operands.
+        Expr::Key(steps) => children.extend(crate::analyzer::key_operands(steps)),
         Expr::Async(a)
         | Expr::Await(a)
         | Expr::Ascribe(a)

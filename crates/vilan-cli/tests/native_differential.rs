@@ -19912,6 +19912,80 @@ fn maybe_keys_composed_partial_keys_leave_nothing_live_natively() {
     );
 }
 
+/// B711 S3b (R11): list and map steps natively — a literal holding a value
+/// carries one capturing access (`MaybeAccess::capturing`: two projections
+/// over the position or the entry's hash). `list_map_keys_places.vl`
+/// reaches positions and entries by continuation over every subject the
+/// backend lowers its own way, misses included; `list_map_keys_values.vl`
+/// compares, names and composes them (`at`, `entry`, a struct map key hashed
+/// by its own impl, keys in a table, `const` folds); and the corpus program
+/// `list-map-keys.vl`.
+#[test]
+fn list_map_keys_build_the_same_on_both_backends() {
+    let staged = stage();
+    let mut programs = Vec::new();
+    for (name, program) in [
+        (
+            "native_probe_list_map_keys_places.vl",
+            include_str!("native/list_map_keys_places.vl"),
+        ),
+        (
+            "native_probe_list_map_keys_values.vl",
+            include_str!("native/list_map_keys_values.vl"),
+        ),
+    ] {
+        std::fs::write(staged.join(name), program).expect("write the probe program");
+        programs.push(name);
+    }
+    programs.push("list-map-keys.vl");
+    let verdicts = legs_in_parallel("list-map-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: list and map keys must build and answer the same on both backends"
+        );
+    }
+}
+
+/// B711 S3b: value-step keys leave nothing live natively.
+/// `list_map_keys_leak.vl` makes fifty position literals and fifty `entry()`
+/// keys in a loop and stores them in a list and a map; at exit none of the
+/// hundred and fifty capturing accesses and compositions is live.
+#[test]
+fn list_map_keys_value_step_keys_leave_nothing_live_natively() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_list_map_keys_leak.vl"),
+        include_str!("native/list_map_keys_leak.vl"),
+    )
+    .expect("write the keyed probe");
+    assert_eq!(
+        compare(&staged, "native_probe_list_map_keys_leak.vl"),
+        Verdict::Identical,
+        "the value-step probe must answer the same on both backends"
+    );
+    let output = vilan(&staged)
+        .env("VILAN_NATIVE_LEAK_CENSUS", "1")
+        .args([
+            "run",
+            "--backend",
+            "rust",
+            "native_probe_list_map_keys_leak.vl",
+        ])
+        .output()
+        .expect("run the program natively");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "vilan-native: key compositions minted=150 live=0"),
+        "a hundred and fifty, none live at exit:\n{stderr}"
+    );
+}
+
 /// B711 S1b: keys leave nothing live natively. `keys_leak.vl` composes keys
 /// with `then` in a loop and stores them in a list, a struct, a map and a
 /// closure's capture; at exit no composition is live, and its counted cells

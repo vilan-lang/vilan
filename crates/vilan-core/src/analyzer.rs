@@ -841,13 +841,25 @@ pub enum KeyLiteralStep {
     /// variant, the variant's position, and the slot's. It may miss at run
     /// time, so a path holding one is a `MaybeKey`.
     Variant(Id, usize, usize),
+    /// A list's or a fixed array's POSITION (S3b, `Doc.tags[i]`, R5): the
+    /// bracket's entity, a `usize` evaluated where the literal is written and
+    /// held by the key. It misses past the end.
+    Position(Id),
+    /// A map's ENTRY (S3b, `Doc.scores[name]`, R5): the entity of the entry
+    /// key's `Hash` — the `hash()` call the analyzer mints on the bracket
+    /// ([`Analyzer::key_entry_hashes`]), evaluated where the literal is
+    /// written. The key holds the hash, which is the step's identity and what
+    /// the map is looked up by. It misses where the map holds no such key.
+    Entry(Id),
 }
 
 impl KeyLiteralStep {
-    /// The declaration the step belongs to: a struct, or an enum.
-    pub fn owner(self) -> Id {
+    /// The declaration the step belongs to: a struct, or an enum. A value
+    /// step belongs to no declaration.
+    pub fn owner(self) -> Option<Id> {
         match self {
-            KeyLiteralStep::Field(owner, _) | KeyLiteralStep::Variant(owner, ..) => owner,
+            KeyLiteralStep::Field(owner, _) | KeyLiteralStep::Variant(owner, ..) => Some(owner),
+            KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => None,
         }
     }
 
@@ -855,19 +867,47 @@ impl KeyLiteralStep {
     pub fn field(self) -> Option<(Id, usize)> {
         match self {
             KeyLiteralStep::Field(owner, index) => Some((owner, index)),
-            KeyLiteralStep::Variant(..) => None,
+            _ => None,
         }
     }
 
     /// Whether the place may be missing at run time.
     pub fn is_partial(self) -> bool {
-        matches!(self, KeyLiteralStep::Variant(..))
+        !matches!(self, KeyLiteralStep::Field(..))
+    }
+
+    /// The entity a value step evaluates where the literal is written: a
+    /// position's bracket, an entry's hash. `None` for a field or a variant
+    /// step, which hold nothing.
+    pub fn operand(self) -> Option<Id> {
+        match self {
+            KeyLiteralStep::Position(operand) | KeyLiteralStep::Entry(operand) => Some(operand),
+            KeyLiteralStep::Field(..) | KeyLiteralStep::Variant(..) => None,
+        }
+    }
+
+    /// The step with its operand forgotten: what two literals of one SHAPE
+    /// share (`Doc.tags[i]` and `Doc.tags[j]`), so an emitter can write one
+    /// accessor for both.
+    pub fn shape(self) -> KeyLiteralStep {
+        match self {
+            KeyLiteralStep::Position(_) => KeyLiteralStep::Position(Id(0)),
+            KeyLiteralStep::Entry(_) => KeyLiteralStep::Entry(Id(0)),
+            step => step,
+        }
     }
 }
 
 /// Whether a key literal's steps make a `MaybeKey` (any step may miss).
 pub fn key_steps_are_partial(steps: &[KeyLiteralStep]) -> bool {
     steps.iter().any(|step| step.is_partial())
+}
+
+/// B711 S3b: the entities a key literal evaluates where it is written, in
+/// step order — its value steps' operands. Empty for a literal of field and
+/// variant steps alone, which is a constant.
+pub fn key_operands(steps: &[KeyLiteralStep]) -> impl Iterator<Item = Id> + '_ {
+    steps.iter().filter_map(|step| step.operand())
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -6847,6 +6887,10 @@ pub struct Analyzer<'src> {
     /// waits for the expectation they land in (a `Key`, or a `MaybeKey`
     /// where one is expected); `settle_key_literal_types` types the rest.
     unsettled_key_literals: Vec<Id>,
+    /// B711 S3b: each map entry step's minted `hash()` call ([`KeyLiteralStep::Entry`]),
+    /// by its entity, to the bracket it hashes. Generated code: the call is
+    /// exempt from the trait-scope rule, since the author wrote no `hash()`.
+    key_entry_hashes: HashMap<Id, Id>,
     /// The std `Callable` marker (B340), resolved by identity from
     /// `std::operators` after loading. `x(args)` on a receiver whose type
     /// implements it resolves as the method `call`; keyed on the real std
@@ -8869,6 +8913,7 @@ impl<'src> Analyzer<'src> {
             key_struct_id: None,
             maybe_key_struct_id: None,
             unsettled_key_literals: Vec::new(),
+            key_entry_hashes: HashMap::default(),
             lift_trait_id: None,
             callable_trait_id: None,
             hmr_stash_fn_id: None,
@@ -16354,6 +16399,9 @@ impl<'src> Analyzer<'src> {
             | Expr::Destructure(inner, _)
             | Expr::Is(inner, _) => out.push(*inner),
             Expr::Binary(_, lhs, rhs) | Expr::Index(lhs, rhs) => out.extend([*lhs, *rhs]),
+            // B711 S3b: a key literal's value steps are evaluated where it is
+            // written.
+            Expr::Key(steps) => out.extend(key_operands(steps)),
             Expr::Block((statements, tail)) => {
                 out.extend(statements.iter().copied());
                 out.push(*tail);
@@ -16412,7 +16460,6 @@ impl<'src> Analyzer<'src> {
             | Expr::String(_)
             | Expr::MultilineString(_)
             | Expr::Null
-            | Expr::Key(_)
             | Expr::Void
             | Expr::Error
             | Expr::Jump(_)
@@ -17039,6 +17086,11 @@ impl<'src> Analyzer<'src> {
                 self.plan_expr(subject, false, resources, owned, plan);
                 self.plan_expr(index, false, resources, owned, plan);
             }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    self.plan_expr(operand, false, resources, owned, plan);
+                }
+            }
             Expr::Reference(operand, _) | Expr::Dereference(operand) => {
                 self.plan_expr(operand, false, resources, owned, plan);
             }
@@ -17246,7 +17298,6 @@ impl<'src> Analyzer<'src> {
             | Expr::MultilineString(_)
             | Expr::CallerLocation(_)
             | Expr::Null
-            | Expr::Key(_)
             | Expr::Void
             | Expr::Error
             | Expr::Jump(_)
@@ -18077,6 +18128,11 @@ impl<'src> Analyzer<'src> {
                 self.scan_move(subject, false, false, scan, flow, loop_depth, violations);
                 self.scan_move(index, false, false, scan, flow, loop_depth, violations);
             }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    self.scan_move(operand, false, false, scan, flow, loop_depth, violations);
+                }
+            }
             // R3: `&x` / `&mut x` is a loan; `*v` reads through a view — both loan
             // their operand's root, never move it.
             Expr::Reference(operand, _) | Expr::Dereference(operand) => {
@@ -18333,7 +18389,6 @@ impl<'src> Analyzer<'src> {
             | Expr::MultilineString(_)
             | Expr::CallerLocation(_)
             | Expr::Null
-            | Expr::Key(_)
             | Expr::Void
             | Expr::Error
             | Expr::Jump(_)
@@ -19513,6 +19568,11 @@ impl<'src> Analyzer<'src> {
             Expr::Index(subject, index) => {
                 recurse!(subject);
                 recurse!(index);
+            }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    recurse!(operand);
+                }
             }
             Expr::FunctionReturn(Some(value)) => recurse!(value),
             Expr::Call(call_id) => {
@@ -21807,6 +21867,11 @@ impl<'src> Analyzer<'src> {
                 recurse!(subject);
                 recurse!(index);
             }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    recurse!(operand);
+                }
+            }
             Expr::FunctionReturn(Some(value)) => recurse!(value),
             Expr::Block((statements, tail)) => {
                 for statement in &statements {
@@ -21878,7 +21943,6 @@ impl<'src> Analyzer<'src> {
             | Expr::MultilineString(_)
             | Expr::CallerLocation(_)
             | Expr::Null
-            | Expr::Key(_)
             | Expr::Void
             | Expr::Error
             | Expr::Jump(_)
@@ -58527,9 +58591,9 @@ impl<'src> Analyzer<'src> {
             if Some(*wanted) == self.key_struct_id && Some(*given) == self.maybe_key_struct_id {
                 return format!(
                     "Expected {expected}, but got {got} instead: this key's path has a step that \
-                     may find nothing (a variant step), so it is a `MaybeKey`, which reaches its \
-                     place with `get`, `view`, `change` or `put`; a `Key` names a place that is \
-                     always there"
+                     may find nothing (a variant step, a list's or an array's position, or a \
+                     map's entry), so it is a `MaybeKey`, which reaches its place with `get`, \
+                     `view`, `change` or `put`; a `Key` names a place that is always there"
                 );
             }
             if Some(*wanted) == self.maybe_key_struct_id && Some(*given) == self.key_struct_id {
@@ -67093,6 +67157,15 @@ impl<'src> Analyzer<'src> {
             return;
         }
         let always_loaded = self.always_loaded_std_files();
+        // B711 S3b: an entry step's `hash()` is the compiler's, not the author's.
+        let minted: HashSet<Id> = self
+            .key_entry_hashes
+            .keys()
+            .filter_map(|entity| match self.expr_id_to_expr_map.get(entity) {
+                Some(Expr::Call(call_id)) => Some(*call_id),
+                _ => None,
+            })
+            .collect();
         let mut sites: Vec<(SourceId, Span, ScopedMember, &'src str, Id)> = Vec::new();
         let calls: Vec<(Id, Id, Id)> = self
             .function_calls
@@ -67168,6 +67241,7 @@ impl<'src> Analyzer<'src> {
             // calls what its own expansion needs.
             if providing.iter().any(|file| files.contains(file))
                 || self.derived_origin_file(*call_id).is_some()
+                || minted.contains(call_id)
             {
                 continue;
             }
@@ -70836,7 +70910,7 @@ impl<'src> Analyzer<'src> {
                     _ => None,
                 }
             }
-            Some(Expr::Key(steps)) => Some((steps.first()?.owner(), steps.clone())),
+            Some(Expr::Key(steps)) => Some((steps.first()?.owner()?, steps.clone())),
             _ => None,
         }
     }
@@ -70887,11 +70961,14 @@ impl<'src> Analyzer<'src> {
         // (`Expr::Key` in `infer_type_path`) and otherwise settled as a `Key`
         // once the fixpoint ends ([`Self::settle_key_literal_types`]). A
         // generic root's is the expectation's (R8).
-        let root_is_generic = steps.first().is_some_and(|step| {
-            self.structs
-                .get(&step.owner())
-                .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty())
-        });
+        let root_is_generic = steps
+            .first()
+            .and_then(|step| step.owner())
+            .is_some_and(|root| {
+                self.structs
+                    .get(&root)
+                    .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty())
+            });
         let partial = key_steps_are_partial(&steps);
         let typed = (!root_is_generic && partial)
             .then(|| self.key_literal_type(&steps, &Type::Unknown, &HashMap::default()));
@@ -70964,9 +71041,36 @@ impl<'src> Analyzer<'src> {
                         }
                     }
                 }
+                // S3b: a value step as written, its operand by its source
+                // text where it is one line (`Doc.tags[i]`).
+                KeyLiteralStep::Position(operand) => {
+                    path.push('[');
+                    path.push_str(&self.key_operand_written(operand));
+                    path.push(']');
+                }
+                KeyLiteralStep::Entry(hash) => {
+                    let operand = self.key_entry_hashes.get(&hash).copied().unwrap_or(hash);
+                    path.push('[');
+                    path.push_str(&self.key_operand_written(operand));
+                    path.push(']');
+                }
             }
         }
         path
+    }
+
+    /// B711 S3b: a value step's bracket as its source writes it, for
+    /// diagnostics — `..` where it spans lines or has no text.
+    fn key_operand_written(&self, operand: Id) -> String {
+        self.source_of_id(operand)
+            .and_then(|source| self.source_text(source))
+            .and_then(|text| {
+                let span = **self.span_map.get(&operand)?;
+                text.get(span.into_range())
+            })
+            .filter(|text| !text.contains('\n') && !text.is_empty())
+            .unwrap_or("..")
+            .to_string()
     }
 
     /// B711 S3a (`proposal/struct-keys.md` §3.4, R4): `::Variant` and its
@@ -71175,6 +71279,292 @@ impl<'src> Analyzer<'src> {
         self.record_key_literal(id, steps, &path_so_far, &written_step)
     }
 
+    /// B711 S3b (`proposal/struct-keys.md` §3.4, R5): `[value]` after a key
+    /// literal — `Doc.tags[i]`, `Doc.scores[name]`, `Doc.grid[2]` — a step
+    /// that holds a value: a list's or a fixed array's POSITION (a `usize`),
+    /// or a map's ENTRY (the map's key type, held as its `Hash`). The bracket
+    /// is evaluated where the literal is written. Either step may miss, so
+    /// the literal is a `MaybeKey`. Only a `List`, a `[T; n]` and a `HashMap`
+    /// take one (R13: no library defines steps of its own).
+    ///
+    /// Asked only of a key literal's path (`key_literal_subject`); every other
+    /// subscript keeps its meaning.
+    fn resolve_key_value_step(
+        &mut self,
+        id: Id,
+        index_id: Id,
+        root: Id,
+        mut steps: Vec<KeyLiteralStep>,
+    ) -> Resolution {
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        let path_so_far = self.key_path_spelling(root, &steps);
+        let Some(reached) = self.key_path_type(root, &steps) else {
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Resolution::Failed;
+        };
+        let reached_name = self.pretty_print_type(&reached, &HashMap::default());
+        let bracket = self.key_operand_written(index_id);
+        let list_id = self.primitive_struct_ids.get("List").copied();
+        let map_id = self.primitive_struct_ids.get("HashMap").copied();
+        let position = |this: &mut Self| {
+            let usize_id = this.primitive_struct_ids.get("usize").copied()?;
+            Some(Type::Struct(usize_id, Vec::new()))
+        };
+        match &reached {
+            Type::Struct(list, arguments) if Some(*list) == list_id && arguments.len() == 1 => {
+                let Some(expected) = position(self) else {
+                    return Resolution::Failed;
+                };
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                steps.push(KeyLiteralStep::Position(index_id));
+            }
+            Type::Array(_, length) => {
+                let length = *length;
+                let Some(expected) = position(self) else {
+                    return Resolution::Failed;
+                };
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                // A position the TYPE proves is never there names no place:
+                // refused, as the array's own subscript refuses it.
+                let literal = match self.expr_id_to_expr_map.get(&index_id) {
+                    Some(Expr::Number(whole, None, _)) => whole.parse::<usize>().ok(),
+                    _ => None,
+                };
+                if let Some(literal) = literal
+                    && let Some(length) = self.type_id_to_type_map.array_length(length)
+                    && literal >= length
+                {
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is a `{reached_name}`, whose positions are 0 to {}: \
+                             `[{literal}]` is never there, so it names no place a key can reach",
+                            length.saturating_sub(1)
+                        ),
+                    );
+                }
+                steps.push(KeyLiteralStep::Position(index_id));
+            }
+            Type::Struct(map, arguments) if Some(*map) == map_id && arguments.len() == 2 => {
+                let entry_type = arguments[0];
+                // A generic root's map key is the ROOT's parameter here, which
+                // the literal's landing binds only later: the bracket cannot
+                // be checked against it, so the step is refused by name.
+                let root_is_generic = self
+                    .structs
+                    .get(&root)
+                    .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty());
+                if root_is_generic && {
+                    let mut generics = Vec::new();
+                    self.collect_generics(&entry_type.get_type(self), 0, &mut generics);
+                    !generics.is_empty()
+                } {
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is a `{reached_name}` whose key type is a parameter \
+                             of the generic `{}`, and a map entry step in a key literal needs the \
+                             key type where it is written: make the key, then step with \
+                             `.entry({bracket})` where its type is known",
+                            self.structs.get(&root).map_or("", |struct_| struct_.name)
+                        ),
+                    );
+                }
+                if self.type_is_resource(entry_type) {
+                    let key_name =
+                        self.pretty_print_type(&entry_type.get_type(self), &HashMap::default());
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is keyed by `{key_name}`, a resource, and a key \
+                             holds its entry's key by copy: a resource is moved, never copied"
+                        ),
+                    );
+                }
+                let expected = entry_type.get_type(self);
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                // A key type that is not `Hashable` makes the map type itself
+                // refused, where it is written; the step says nothing more.
+                if let Some(hashable) = self.hashable_trait_id
+                    && !matches!(expected, Type::Generic(_))
+                    && !self.type_implements_trait(&expected, hashable)
+                {
+                    self.expr_id_to_expr_map.insert(id, Expr::Error);
+                    return Resolution::Failed;
+                }
+                let hash_id = self.mint_key_entry_hash(index_id);
+                steps.push(KeyLiteralStep::Entry(hash_id));
+            }
+            _ => {
+                let what = match &reached {
+                    Type::Struct(set, _)
+                        if self.primitive_struct_ids.get("HashSet") == Some(set) =>
+                    {
+                        "a `HashSet`, which holds no place per member: test one with \
+                         `.contains(..)`"
+                            .to_string()
+                    }
+                    Type::Tuple(..) => {
+                        "a tuple, and a key does not step into a tuple's positions".to_string()
+                    }
+                    Type::Struct(struct_id, _)
+                        if self.primitive_struct_ids.values().any(|id| id == struct_id) =>
+                    {
+                        format!("a `{reached_name}`, which has no places a key can name")
+                    }
+                    Type::Struct(struct_id, _)
+                        if self
+                            .source_of_id(*struct_id)
+                            .is_some_and(|source| self.std_sources.contains(&source)) =>
+                    {
+                        format!(
+                            "std's own `{reached_name}`, whose inside a key does not reach: read \
+                             and write it through its own methods"
+                        )
+                    }
+                    Type::Struct(struct_id, _) => {
+                        let field = self
+                            .structs
+                            .get(struct_id)
+                            .and_then(|struct_| struct_.fields.first())
+                            .map_or("name", |field| field.name);
+                        format!(
+                            "a `{reached_name}`, a struct: a key reaches its fields with a field \
+                             step (`{path_so_far}.{field}`), and a type defines no steps of its own"
+                        )
+                    }
+                    Type::Enum(..) => {
+                        "an enum: a key reaches its payload with a variant step (`::Variant`)"
+                            .to_string()
+                    }
+                    Type::Generic(_) => {
+                        "a type parameter, whose places a key cannot name".to_string()
+                    }
+                    _ => format!("`{reached_name}`, which has no places a key can name"),
+                };
+                return self.refuse_key_step(
+                    id,
+                    span,
+                    format!(
+                        "a value step (`[..]`) in a key reaches a `List`'s or a fixed array's \
+                         position, or a `HashMap`'s entry, and nothing else: `{path_so_far}` is \
+                         {what}"
+                    ),
+                );
+            }
+        }
+        let written = format!("[{bracket}]");
+        self.record_key_literal(id, steps, &path_so_far, &written)
+    }
+
+    /// B711 S3b: a value step's bracket `index_id` typed against `expected` —
+    /// a position's `usize`, or a map's key type. `None` when it fits;
+    /// otherwise the step's resolution (deferred while the bracket's type is
+    /// not known, refused when it does not fit).
+    fn check_key_bracket(
+        &mut self,
+        id: Id,
+        index_id: Id,
+        expected: &Type,
+        path_so_far: &str,
+        reached_name: &str,
+    ) -> Option<Resolution> {
+        // A collection whose own type did not resolve (`HashMap<Missing, V>`)
+        // already has its diagnostic: the bracket has nothing to be checked
+        // against, and a second sentence naming `unknown` would say nothing.
+        if matches!(expected, Type::Unknown | Type::Any | Type::Never) {
+            return None;
+        }
+        let bracket_type = self.infer_type(index_id, expected, &HashMap::default());
+        match bracket_type {
+            Type::Unresolved => return Some(Resolution::Deferred),
+            Type::Unknown if self.is_unknown_closure_parameter(index_id) => {
+                return Some(Resolution::Deferred);
+            }
+            Type::Unknown | Type::Any | Type::Never => return None,
+            _ => {}
+        }
+        let expected_id = expected.clone().get_type_id(self);
+        let bracket_id = bracket_type.clone().get_type_id(self);
+        if bracket_type == *expected || self.same_type_structure(expected_id, bracket_id, 0) {
+            return None;
+        }
+        let bracket_name = self.pretty_print_type(&bracket_type, &HashMap::default());
+        let expected_name = self.pretty_print_type(expected, &HashMap::default());
+        let conversion = match self.numeric_conversion_target(expected, &bracket_type) {
+            Some(target) => format!("; convert it with `.as_{target}()`"),
+            None => String::new(),
+        };
+        let bracket = self.key_operand_written(index_id);
+        let rule = if reached_name.starts_with("HashMap") {
+            format!(
+                "`{path_so_far}` is a `{reached_name}`, so its entry step takes the map's key \
+                 type, `{expected_name}`"
+            )
+        } else {
+            format!(
+                "`{path_so_far}` is a `{reached_name}`, so its position step takes a \
+                 `{expected_name}`, the index `xs[i]` takes"
+            )
+        };
+        let span = **self.span_map.get(&index_id).unwrap_or(&&EMPTY_SPAN);
+        self.diagnostics.push(Error {
+            trace: Vec::new(),
+            note: None,
+            span,
+            msg: format!("{rule}, and `{bracket}` has type `{bracket_name}`{conversion}"),
+        });
+        self.expr_id_to_expr_map.insert(id, Expr::Error);
+        Some(Resolution::Failed)
+    }
+
+    /// B711 S3b: the `hash()` call an entry step holds — minted on the
+    /// bracket, under the bracket's span and scope, and resolved as any
+    /// method call is (so a struct key's own `Hashable` impl decides its
+    /// entry, as it decides the map's). The author wrote no call, so it is
+    /// exempt from the trait-scope rule and lists no reference.
+    fn mint_key_entry_hash(&mut self, index_id: Id) -> Id {
+        let hash_id = self.new_entity_id();
+        if let Some(span) = self.span_map.get(&index_id).copied() {
+            self.span_map.insert(hash_id, span);
+        }
+        if let Some(scope_id) = self.expr_id_to_scope_id_map.get(&index_id).copied() {
+            self.expr_id_to_scope_id_map.insert(hash_id, scope_id);
+        }
+        let end = self
+            .span_map
+            .get(&index_id)
+            .map_or(EMPTY_SPAN, |span| Span {
+                start: span.end,
+                end: span.end,
+            });
+        self.key_entry_hashes.insert(hash_id, index_id);
+        self.constraints.push(Constraint::MethodCall {
+            id: hash_id,
+            subject_id: index_id,
+            member_name: "hash",
+            generic_argument_ids: Vec::new(),
+            argument_ids: Vec::new(),
+            arguments_span: end,
+        });
+        hash_id
+    }
+
     /// B711: the step `member_name` from the type a key path has `reached` —
     /// the field it names and its struct — or the refusal a key literal gives
     /// there, under the rules a member access `s.x` of that struct follows.
@@ -71190,11 +71580,14 @@ impl<'src> Analyzer<'src> {
     ) -> Result<(Id, usize), String> {
         let reached_name = self.pretty_print_type(reached, &HashMap::default());
         let (owner, arguments) = match reached {
+            // S3b: a map is stepped into by an entry step (its own fields are
+            // std's internals).
             Type::Struct(owner, arguments)
                 if self
                     .structs
                     .get(owner)
-                    .is_some_and(|struct_| !struct_.external) =>
+                    .is_some_and(|struct_| !struct_.external)
+                    && self.primitive_struct_ids.get("HashMap") != Some(owner) =>
             {
                 (*owner, arguments.clone())
             }
@@ -71268,10 +71661,28 @@ impl<'src> Analyzer<'src> {
                     _ if steps_is_empty => {
                         "is an external type, which has no fields a key can name".to_string()
                     }
-                    _ => format!(
-                        "has type `{reached_name}`, which has no fields a key can name (a list \
-                         element or a map entry is a later stage)"
+                    // S3b: a collection is stepped into by a value step.
+                    Type::Array(..) => format!(
+                        "has type `{reached_name}`, whose elements a key reaches with a position \
+                         step, `{path_so_far}[i]`"
                     ),
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("List") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose elements a key reaches with a \
+                             position step, `{path_so_far}[i]`"
+                        )
+                    }
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("HashMap") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose values a key reaches with an entry \
+                             step, `{path_so_far}[key]`"
+                        )
+                    }
+                    _ => format!("has type `{reached_name}`, which has no fields a key can name"),
                 };
                 return Err(format!(
                     "a key reaches only struct fields: `{path_so_far}` {what}"
@@ -71377,6 +71788,26 @@ impl<'src> Analyzer<'src> {
                         *enum_.variants.get(variant)?.data_type_ids.get(slot)?,
                     )
                 }
+                // S3b: a position reaches the element, an entry the value. The
+                // collection's arguments are already in the root's terms.
+                (KeyLiteralStep::Position(_), Type::Array(element, _)) => {
+                    reached = element.get_type(self);
+                    continue;
+                }
+                (KeyLiteralStep::Position(_), Type::Struct(list, arguments))
+                    if self.primitive_struct_ids.get("List") == Some(list)
+                        && arguments.len() == 1 =>
+                {
+                    reached = arguments[0].get_type(self);
+                    continue;
+                }
+                (KeyLiteralStep::Entry(_), Type::Struct(map, arguments))
+                    if self.primitive_struct_ids.get("HashMap") == Some(map)
+                        && arguments.len() == 2 =>
+                {
+                    reached = arguments[1].get_type(self);
+                    continue;
+                }
                 _ => return None,
             };
             let declared = declared.get_type(self);
@@ -71412,7 +71843,7 @@ impl<'src> Analyzer<'src> {
         let (Some(key_struct_id), Some(maybe_key_struct_id), Some(root)) = (
             self.key_struct_id,
             self.maybe_key_struct_id,
-            steps.first().map(|step| step.owner()),
+            steps.first().and_then(|step| step.owner()),
         ) else {
             return Type::Unresolved;
         };
@@ -72001,6 +72432,12 @@ impl<'src> Analyzer<'src> {
         if !self.expr_id_to_expr_map.contains_key(&subject_id) {
             return Resolution::Deferred;
         }
+        // B711 S3b: `Doc.tags[i]` — a subscript on a key LITERAL's path is a
+        // value step of the literal. A key held in a value (or any other
+        // subject) keeps the subscript's meaning.
+        if let Some((root, steps)) = self.key_literal_subject(subject_id) {
+            return self.resolve_key_value_step(id, index_id, root, steps);
+        }
         let subject_type = self.infer_type(subject_id, &Type::Unknown, &HashMap::default());
         let list_id = self.primitive_struct_ids.get("List").copied();
         match subject_type {
@@ -72104,14 +72541,28 @@ impl<'src> Analyzer<'src> {
                     return resolution;
                 }
                 let subject_str = self.pretty_print_type(&subject_type, &HashMap::default());
+                // B711 S3b: a key held in a value takes its value steps as
+                // methods; `[..]` is a step only in a literal's path.
+                let held_key = matches!(&subject_type, Type::Struct(key, _)
+                    if Some(*key) == self.key_struct_id || Some(*key) == self.maybe_key_struct_id);
+                let msg = if held_key {
+                    format!(
+                        "cannot index {subject_str}: a value step (`[..]`) stands only in a key \
+                         literal's path (`Doc.tags[i]`), and this key is held in a value: extend \
+                         it with `.at(i)` for a list's or an array's position, or `.entry(key)` \
+                         for a map's entry"
+                    )
+                } else {
+                    format!(
+                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
+                        subject_str
+                    )
+                };
                 self.diagnostics.push(Error {
                     trace: Vec::new(),
                     note: None,
                     span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
-                    msg: format!(
-                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
-                        subject_str
-                    ),
+                    msg,
                 });
                 self.expr_id_to_expr_map.insert(id, Expr::Error);
                 Resolution::Failed
@@ -79759,6 +80210,15 @@ pub enum Intrinsic {
     // B711 S3a: `std::key::option_some<T>()` -> the key `::Some` rooted at an
     // `Option<T>` (what `k.some()` composes with).
     OptionSomeKey,
+    // B711 S3b: `std::key::list_at<E>(at)` / `array_at<E, N>(at)` -> the key
+    // `[at]` rooted at the collection (what `k.at(i)` composes with).
+    PositionKey,
+    // B711 S3b: `std::key::map_entry<K, V>(hash)` -> the key `[hash]` rooted
+    // at the map (what `k.entry(key)` composes with).
+    EntryKey,
+    // B711 S3b: `std::key::hash_spelling(hash)` -> an entry step's `Hash` as
+    // JSON text, how `name()` spells it.
+    HashSpelling,
 }
 
 /// Identifies a source file within a compiled `Program` — an index into
@@ -95902,6 +96362,17 @@ fn analyze_over_world<'src>(
     }
     if let Some(id) = module_member("key", "option_some") {
         intrinsics.insert(id, Intrinsic::OptionSomeKey);
+    }
+    for name in ["list_at", "array_at"] {
+        if let Some(id) = module_member("key", name) {
+            intrinsics.insert(id, Intrinsic::PositionKey);
+        }
+    }
+    if let Some(id) = module_member("key", "map_entry") {
+        intrinsics.insert(id, Intrinsic::EntryKey);
+    }
+    if let Some(id) = module_member("key", "hash_spelling") {
+        intrinsics.insert(id, Intrinsic::HashSpelling);
     }
     if let Some(args_id) = module_member("process", "args") {
         intrinsics.insert(args_id, Intrinsic::Args);

@@ -778,18 +778,24 @@ enum's payload: `::` and a variant's name, then optionally its payload
 position, `Doc.title::Some`, `Doc.shape::Rect.0`:
 
 ```text
-variant-step = "::" MEMBER [ "." NUMBER ] ;   (* only after a member or a variant step *)
+variant-step = "::" MEMBER [ "." NUMBER ] ;   (* only after a member, a variant step or a subscript *)
 ```
 
-It is admitted only directly after a member (`.name`, `.0`) or another
-variant step, so a `::` path stays the base's (`a::b::C`, written before any
-postfix) and `::` after any other postfix (`f()::x`) is still the parse
-error it was; no program changes meaning. The name must start on the `::`'s
+It is admitted only directly after a member (`.name`, `.0`), another
+variant step or a subscript (B711 S3b: `Doc.notes[i]::Some`, a variant step
+past a value step), so a `::` path stays the base's (`a::b::C`, written
+before any postfix) and `::` after any other postfix (`f()::x`) is still the
+parse error it was; no program changes meaning. The name must start on the `::`'s
 line (E142's rule). The position is an integer literal against its dot, with
 no fraction and no suffix, folded into the step. Name resolution decides the
 rest: on a key literal's path the step is a key step (types §5.13); on a
 value it is refused. A half-typed `Doc.title::` parses with an empty name, so
 the subject still analyzes and completion offers the variants.
+
+A key's VALUE step (B711 S3b), `Doc.tags[i]`, `Doc.scores["ada"]`, is the
+ordinary subscript postfix: no new syntax. Name resolution makes it a step
+when its subject is a key literal's path; any other subscript keeps its
+meaning.
 
 `Name<Args>` is read as a generic path head only when `::` immediately
 follows (`List<str>::new()`); otherwise `<` is a comparison. A fixed-array

@@ -10970,3 +10970,113 @@ fn b711_a_variant_step_s_meaning_is_in_the_enum_s_interface_fingerprint() {
     assert_ne!(interface(base), interface(&reshaped), "payload shape");
     assert_eq!(interface(base), interface(&body), "a body edit");
 }
+
+// --- B711 S3b: value steps seed `std::key` --------------------------------------
+
+const M211_VALUES: &str = "import std::hash_map::HashMap;\n\nstruct Doc {\n\ttags: List<str>,\n\tscores: HashMap<str, i32>,\n}\n\n\
+     fun doc(): Doc {\n\tmut scores: HashMap<str, i32> = HashMap::new();\n\tscores.insert(\"ada\", 3);\n\
+     \tDoc { tags = [\"a\", \"b\"], scores }\n}\n";
+
+/// A position and an entry literal load the module with no `Key` or
+/// `MaybeKey` written anywhere.
+#[test]
+fn m211_a_value_step_loads_std_key() {
+    let stdout = assert_loads_key(key_load_entry(&format!(
+        "{M211_VALUES}\nfun main() {{\n\tlet d = doc();\n\tprint(Doc.tags[1].get(&d));\n\
+         \tprint(Doc.scores[\"ada\"].get(&d));\n}}\n"
+    )));
+    assert_eq!(stdout, "Some(\"b\")\nSome(3)\n");
+}
+
+/// A value step only inside an interpolation's hole, and only inside a
+/// closure.
+#[test]
+fn m211_a_value_step_in_a_hole_or_a_closure_loads_std_key() {
+    let stdout = assert_loads_key(key_load_entry(&format!(
+        "{M211_VALUES}\nfun main() {{\n\tprint(i\"{{Doc.tags[0].name()}}\");\n}}\n"
+    )));
+    assert_eq!(stdout, "tags[0]\n");
+    let stdout = assert_loads_key(key_load_entry(&format!(
+        "{M211_VALUES}\nfun main() {{\n\tmut d = doc();\n\tlet put = || Doc.scores[\"ada\"].put(&mut d, 4);\n\
+         \tprint(put());\n\tprint(d.scores.get(\"ada\"));\n}}\n"
+    )));
+    assert_eq!(stdout, "true\nSome(4)\n");
+}
+
+/// A struct named in lower case roots a value step: its declaration seeds
+/// the module.
+#[test]
+fn m211_a_lower_case_root_s_value_step_loads_std_key() {
+    let stdout = assert_loads_key(key_load_entry(
+        "struct doc {\n\ttags: List<str>,\n}\n\nfun main() {\n\tlet d = doc { tags = [\"t\"] };\n\
+         \tprint(doc.tags[0].get(&d));\n}\n",
+    ));
+    assert_eq!(stdout, "Some(\"t\")\n");
+}
+
+/// A root written through its module roots a value step too.
+#[test]
+fn m211_a_value_step_under_a_module_path_root_loads_std_key() {
+    let load = key_load(
+        base_prelude(),
+        &[
+            (
+                "main.vl",
+                "import pkg::model;\n\
+                 fun main() {\n\tlet d = model::Doc { tags = [\"x\", \"y\"] };\n\
+                 \tprint(model::Doc.tags[1].get(&d));\n}\n",
+            ),
+            ("model.vl", "export struct Doc {\n\ttags: List<str>,\n}\n"),
+        ],
+        &[],
+        Platform::default(),
+        true,
+    );
+    assert_eq!(assert_loads_key(load), "Some(\"y\")\n");
+}
+
+/// What a value step means — a position or an entry, and the element's type
+/// — is the field's COLLECTION type, part of the struct's interface
+/// fingerprint: a list made a map, or its element retyped, moves it (an
+/// importer's key literal is re-analyzed); a body edit elsewhere does not.
+#[test]
+fn b711_a_value_step_s_meaning_is_in_the_struct_s_interface_fingerprint() {
+    let interface = |model: &str| {
+        let load = key_load(
+            base_prelude(),
+            &[
+                (
+                    "main.vl",
+                    "import pkg::model::Doc;\n\
+                     fun main() {\n\tprint(Doc.items[0].name());\n}\n",
+                ),
+                ("model.vl", model),
+            ],
+            &[],
+            Platform::default(),
+            false,
+        );
+        assert!(load.errors.is_empty(), "{:#?}", load.errors);
+        load.interface
+            .into_iter()
+            .find(|(item, _)| item.starts_with("struct ") && item.ends_with("::Doc"))
+            .map(|(_, hash)| hash)
+            .expect("the struct's interface item")
+    };
+    let base = "export struct Doc {\n\titems: List<str>,\n}\n\nfun helper(): i32 {\n\t1\n}\n";
+    let retyped = base.replace("List<str>", "List<i32>");
+    let arrayed = base.replace("List<str>", "[str; 2]");
+    let mapped = format!(
+        "import std::hash_map::HashMap;\n{}",
+        base.replace("List<str>", "HashMap<usize, str>")
+    );
+    let body = base.replace("\t1\n", "\t2\n");
+    assert_ne!(interface(base), interface(&retyped), "element type");
+    assert_ne!(interface(base), interface(&arrayed), "collection kind");
+    assert_ne!(
+        interface(base),
+        interface(&mapped),
+        "a position made an entry"
+    );
+    assert_eq!(interface(base), interface(&body), "a body edit");
+}

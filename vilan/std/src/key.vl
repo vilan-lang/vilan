@@ -7,8 +7,10 @@
 // `&mut s[k]`, or hand it back from a view return.
 //
 // A path through a place that may not be there — an `Option`'s payload
-// (`Doc.title::Some`) or a variant's payload slot (`Doc.shape::Rect.0`) — is a
-// `MaybeKey<S, F>` (S3a), reached by continuation: `get`, `view`, `change`, `put`.
+// (`Doc.title::Some`), a variant's payload slot (`Doc.shape::Rect.0`), a list's or
+// an array's position (`Doc.tags[i]`) or a map's entry (`Doc.scores[name]`) — is a
+// `MaybeKey<S, F>` (S3a, S3b), reached by continuation: `get`, `view`, `change`,
+// `put`.
 //
 // A key is an ordinary value — copied, stored, captured, passed, compared and
 // hashed — and it always names a real field: `S.x` is the only way to make one (the
@@ -36,24 +38,26 @@ export struct KeyPath {
 }
 
 /// One step of a path: a field of a struct, by its declaring struct and its
-/// position, or a variant's payload slot, by its declaring enum, the variant's
-/// position and the slot's. Two paths agree at a step when both name the same field
-/// (or slot) of the same declaration — `Left.x` and `Right.x` are different steps
-/// even when both are each struct's first field, and `Pair<i32>.left` and
-/// `Pair<str>.left` are the same step (the field of one declaration).
+/// position; a variant's payload slot, by its declaring enum, the variant's
+/// position and the slot's; a list's or an array's position, by the position; or a
+/// map's entry, by its key's `Hash`. Two paths agree at a step when both name the
+/// same field (or slot) of the same declaration, the same position, or the same
+/// entry — `Left.x` and `Right.x` are different steps even when both are each
+/// struct's first field, and `Pair<i32>.left` and `Pair<str>.left` are the same
+/// step (the field of one declaration). A position step and an entry step are never
+/// equal.
 export struct KeyStep {
 	[internal("the declaring struct or enum, by its file and name; read it through `owner()`")] owner: str,
-	[internal("the field's or the variant's position; read it through `index()`")] index: usize,
+	[internal("the field's, the variant's or the list position's position; read it through `index()`")] index: usize,
 	[internal("the field's or the variant's name; read it through `name()`")] name: str,
-	[internal("whether the step is a field or a variant's payload slot; read it through `position()`")] kind: StepKind,
+	[internal("what the step reaches; read it through `position()` and `may_miss()`")] kind: StepKind,
 }
 
 /// What a step reaches. The variant ORDER is the compiler's: a key literal writes
-/// it as `[0]` for a field and `[1, position, width]` for a variant's payload slot
-/// on JS, and the run-time walk reads it there. Room is left for a list position
-/// and a map entry (S3b), which will carry their value's `Hash`. Exported because
-/// `KeyStep` holds one; nothing outside std reads it (a step's kind is read through
-/// `position()` and `may_miss()`).
+/// it as `[0]` for a field, `[1, position, width]` for a variant's payload slot,
+/// `[2]` for a position and `[3, hash]` for an entry on JS, and the run-time walk
+/// reads it there. Exported because `KeyStep` holds one; nothing outside std reads
+/// it (a step's kind is read through `position()` and `may_miss()`).
 export enum StepKind {
 	/// A struct's field: always there.
 	Field,
@@ -61,6 +65,13 @@ export enum StepKind {
 	/// width only decides how `name()` spells the step). There only when the enum
 	/// holds that variant.
 	Variant(usize, usize),
+	/// A `List`'s or a fixed array's position (S3b), the step's `index`: there only
+	/// while the collection is longer. A position, never an item: `Doc.tags[2]`
+	/// names whatever sits at 2.
+	Position,
+	/// A `HashMap`'s entry (S3b), by its key's `Hash` (`key.hash()`, the map's own
+	/// lookup): there only while the map holds that key.
+	Entry(Hash),
 }
 
 /// A field of `S` (or a path of fields from `S`) whose type is `F`.
@@ -118,7 +129,8 @@ export impl KeyPath {
 	/// The steps as a key literal writes them after its root: field names
 	/// joined with `.`, a variant step as `::Variant` and, for a payload of
 	/// more than one slot, its position (`"shape::Rect.0"`, `"title::Some"`,
-	/// `"owner::Some.name"`).
+	/// `"owner::Some.name"`), a position as `[2]` (`"tags[2]"`), and an entry by
+	/// its key's `Hash` as JSON text (`"scores[\"ada\"]"`).
 	fun name(self): str {
 		mut name = "";
 		for step in self.parts {
@@ -139,8 +151,7 @@ export impl KeyPath {
 		}
 		mut at: usize = 0;
 		for step in prefix.parts {
-			let own = self.parts[at];
-			if step.index != own.index || step.owner != own.owner || slot_of(step) != slot_of(own) {
+			if !same_place(step, self.parts[at]) {
 				ret false;
 			}
 			at += 1;
@@ -174,13 +185,15 @@ export impl KeyPath with Hashable {
 }
 
 export impl KeyStep {
-	/// The field's name, or the variant's for a variant step.
+	/// The field's name, or the variant's for a variant step; `""` for a position
+	/// or an entry step, which name no declaration (`KeyPath::name` spells them
+	/// `[2]` and `["ada"]`).
 	fun name(self): str {
 		self.name
 	}
 
-	/// The field's position in its struct, or the variant's in its enum,
-	/// counting from 0.
+	/// The field's position in its struct, the variant's in its enum, or the list
+	/// position a position step reaches, counting from 0; `0` for an entry step.
 	fun index(self): usize {
 		self.index
 	}
@@ -188,24 +201,26 @@ export impl KeyStep {
 	/// The struct that declares the field (or the enum that declares the variant),
 	/// for display: its file, the items it sits inside and its name
 	/// (`src/model.vl::Task`, `src/app.vl::render::Row`). Not a storage format — it
-	/// moves with the file; stored data uses `name()`.
+	/// moves with the file; stored data uses `name()`. `""` for a position or an
+	/// entry step, which belongs to no declaration.
 	fun owner(self): str {
 		self.owner
 	}
 
-	/// The payload slot a variant step reaches, counting from 0; `None` for a field
-	/// step.
+	/// The payload slot a variant step reaches, counting from 0; `None` for every
+	/// other step (a position step's position is `index()`).
 	fun position(self): Option<usize> {
 		match self.kind {
-			StepKind::Field => None,
 			StepKind::Variant(let position, _) => Some(position),
+			_ => None,
 		}
 	}
 
 	/// Whether the place this step reaches may be missing at run time: a variant
-	/// step's, when the enum holds another variant.
+	/// step's, when the enum holds another variant; a position step's, past the
+	/// end; an entry step's, where the map holds no such key.
 	fun may_miss(self): bool {
-		self.kind is StepKind::Variant(_, _)
+		!(self.kind is StepKind::Field)
 	}
 }
 
@@ -259,36 +274,52 @@ fun owner_name(step: KeyStep): str {
 
 /// One step as a key literal spells it: `.name` for a field (no dot when it `leads`
 /// the name), `::Variant` for a variant step, then `.position` when its payload has
-/// more than one slot.
+/// more than one slot; `[2]` for a position, and an entry by its key's `Hash` as
+/// JSON text (`["ada"]`, `[3]`), since the key itself is not kept.
 fun spelled(step: KeyStep, leads: bool): str {
-	if step.kind is StepKind::Variant(let position, let width) {
-		ret if width > 1 { i"::{step.name}.{position}" } else { "::" + step.name };
-	}
-	if leads {
-		step.name
-	} else {
-		"." + step.name
+	match step.kind {
+		StepKind::Field => if leads { step.name } else { "." + step.name },
+		StepKind::Variant(let position, let width) => if width > 1 {
+			i"::{step.name}.{position}"
+		} else {
+			"::" + step.name
+		},
+		StepKind::Position => i"[{step.index}]",
+		StepKind::Entry(let hash) => i"[{hash_spelling(hash)}]",
 	}
 }
 
-/// A step's payload slot plus one, 0 for a field step: two steps of one declaration
-/// and position reach the same place exactly when these agree.
-fun slot_of(step: KeyStep): usize {
-	if step.kind is StepKind::Variant(let position, _) {
-		ret position + 1;
+/// Whether two steps reach the same place from the same parent: the same field or
+/// variant of one declaration (and payload slot), the same position, or the entry
+/// of one key's `Hash`.
+fun same_place(step: KeyStep, other: KeyStep): bool {
+	if step.index != other.index || step.owner != other.owner {
+		ret false;
 	}
-	0
+	match step.kind {
+		StepKind::Field => other.kind is StepKind::Field,
+		StepKind::Variant(let position, _) => match other.kind {
+			StepKind::Variant(let other_position, _) => position == other_position,
+			_ => false,
+		},
+		StepKind::Position => other.kind is StepKind::Position,
+		StepKind::Entry(let hash) => match other.kind {
+			StepKind::Entry(let other_hash) => hash == other_hash,
+			_ => false,
+		},
+	}
 }
 
 // B711 S3a: keys to a place that may not be there (`proposal/struct-keys.md` §3.4,
 // R2-R4).
 
 /// A path from `S` to a place of type `F` that may not be there at run time: at
-/// least one step reaches an `Option`'s payload or a variant's payload slot.
+/// least one step reaches an `Option`'s payload, a variant's payload slot, a list's
+/// or an array's position, or a map's entry.
 ///
 /// Written `S.x::Some`, `S.shape::Rect.0` (a payload of several slots is reached
-/// one slot at a time), or composed (`then`, `some()`); there is no other
-/// constructor. A `MaybeKey` has no `s[k]`: its place is reached by continuation,
+/// one slot at a time), `S.tags[i]`, `S.scores[name]`, or composed (`then`,
+/// `some()`, `at(i)`, `entry(key)`); there is no other constructor. A `MaybeKey` has no `s[k]`: its place is reached by continuation,
 /// which answers whether it was there.
 export struct MaybeKey<S, F> {
 	[internal("a key's erased path; read it through `path()`")] erased: KeyPath,
@@ -371,5 +402,74 @@ export impl MaybeKey<type S, type F> with Hashable {
 export impl MaybeKey<type S, type F> with Debug {
 	fun debug(self): str {
 		written(self.erased)
+	}
+}
+
+// B711 S3b: list and map steps (`proposal/struct-keys.md` §3.4, R5).
+
+/// The JSON text of an entry step's `Hash` (`"ada"`, `3`), how `name()` spells an
+/// entry: the key itself is not kept, only its hash.
+external fun hash_spelling(hash: Hash): str;
+
+/// The one step `[at]` from a `List<E>` to its element at position `at` — an
+/// intrinsic, a key rooted at the list itself, which no literal writes.
+external fun list_at<E>(at: usize): MaybeKey<List<E>, E>;
+
+/// The one step `[at]` from a fixed array to its element at position `at`.
+external fun array_at<E, const N>(at: usize): MaybeKey<[E; N], E>;
+
+export impl Key<type S, List<type E>> {
+	/// The list position `at` of the list this key reaches: `Doc.tags.at(i)` is
+	/// `Doc.tags[i]`, for generic code. A position, never an item.
+	fun at(self, at: usize): MaybeKey<S, E> {
+		self.maybe().then(list_at<E>(at))
+	}
+}
+
+export impl MaybeKey<type S, List<type E>> {
+	/// The list position `at` of the list this key reaches.
+	fun at(self, at: usize): MaybeKey<S, E> {
+		self.then(list_at<E>(at))
+	}
+}
+
+export impl Key<type S, [type E; const N]> {
+	/// The position `at` of the fixed array this key reaches: `Doc.grid.at(i)` is
+	/// `Doc.grid[i]`.
+	fun at(self, at: usize): MaybeKey<S, E> {
+		self.maybe().then(array_at<E, N>(at))
+	}
+}
+
+export impl MaybeKey<type S, [type E; const N]> {
+	/// The position `at` of the fixed array this key reaches.
+	fun at(self, at: usize): MaybeKey<S, E> {
+		self.then(array_at<E, N>(at))
+	}
+}
+
+// The map's own lookup is by `key.hash()`, so an entry step holds that hash, and
+// `entry` takes the map's key type. (Imported here, below the list steps, so the
+// lines above keep their positions; importing `std::hash_map` costs a program with
+// keys and no map nothing measurable.)
+
+import pkg::hash_map::HashMap;
+
+/// The one step `[hash]` from a `HashMap<K, V>` to the value under the key whose
+/// `Hash` is `hash` — an intrinsic, a key rooted at the map itself.
+external fun map_entry<K: Hashable, V>(hash: Hash): MaybeKey<HashMap<K, V>, V>;
+
+export impl Key<type S, HashMap<type K: Hashable, type V>> {
+	/// The entry under `key` of the map this key reaches: `Doc.scores.entry(name)`
+	/// is `Doc.scores[name]`, for generic code. It never creates the entry.
+	fun entry(self, key: K): MaybeKey<S, V> {
+		self.maybe().then(map_entry<K, V>(key.hash()))
+	}
+}
+
+export impl MaybeKey<type S, HashMap<type K: Hashable, type V>> {
+	/// The entry under `key` of the map this key reaches.
+	fun entry(self, key: K): MaybeKey<S, V> {
+		self.then(map_entry<K, V>(key.hash()))
 	}
 }

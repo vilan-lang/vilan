@@ -1,0 +1,137 @@
+// B711 S3b: list and map steps natively — positions and entries reached by
+// continuation over every subject the backend lowers its own way (a binding,
+// a view parameter, a generic subject, a key the subject holds, a captured
+// `mut` binding, a `Shared` cell, a module binding), misses included, and
+// nothing created by a miss.
+import std::hash_map::HashMap;
+import std::shared::Shared;
+
+struct Row {
+	name: str,
+	note: Option<str>,
+}
+
+struct Doc {
+	tags: List<str>,
+	scores: HashMap<str, i32>,
+	grid: [i32; 4],
+	rows: List<Row>,
+	matrix: List<List<i32>>,
+	maybe_tags: Option<List<str>>,
+	notes: List<Option<str>>,
+	held: MaybeKey<Doc, str>,
+}
+
+fun doc(): Doc {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	scores.insert("bo", 5);
+	Doc {
+		tags = ["a", "b", "c"],
+		scores,
+		grid = [1, 2, 3, 4],
+		rows = [Row { name = "r0", note = None }, Row { name = "r1", note = Some("n") }],
+		matrix = [[1, 2], [3, 4]],
+		maybe_tags = Some(["x"]),
+		notes = [None, Some("y")],
+		held = Doc.tags[2],
+	}
+}
+
+let shared_doc = doc();
+
+fun through_view(d: &mut Doc, at: usize): bool {
+	Doc.tags[at].put(d, "v")
+}
+
+fun generic_put<S>(key: MaybeKey<S, i32>, subject: &mut S, value: i32): bool {
+	key.put(subject, value)
+}
+
+fun bump<S>(key: Key<S, HashMap<str, i32>>, who: str, subject: &mut S): bool {
+	key.entry(who).change(subject, |s| {
+		s += 1;
+	})
+}
+
+fun main() {
+	mut d = doc();
+	let i: usize = 1;
+	// reads
+	print(Doc.tags[2].get(&d));
+	print(Doc.tags[i].get(&d));
+	print(Doc.tags[7].get(&d));
+	print(Doc.scores["ada"].get(&d));
+	print(Doc.scores["cy"].get(&d));
+	print(Doc.grid[3].get(&d));
+	print(Doc.rows[i].name.get(&d));
+	print(Doc.rows[1].note::Some.get(&d));
+	print(Doc.rows[0].note::Some.get(&d));
+	print(Doc.matrix[1][0].get(&d));
+	print(Doc.maybe_tags::Some[0].get(&d));
+	print(Doc.notes[i]::Some.get(&d));
+	print(Doc.rows[1].view(&d, |row| print(row.name)));
+	print(Doc.scores["bo"].view(&d, |s| print(*s)));
+	// writes, hits and misses
+	print(Doc.tags[0].put(&mut d, "z"));
+	print(Doc.tags[9].put(&mut d, "never"));
+	print(Doc.scores["ada"].change(&mut d, |s| {
+		s += 10;
+	}));
+	print(Doc.scores["cy"].put(&mut d, 1));
+	print(Doc.grid[2].change(&mut d, |cell| {
+		cell *= 10;
+	}));
+	print(Doc.matrix[0][1].put(&mut d, 20));
+	print(Doc.matrix[3][0].put(&mut d, 30));
+	print(Doc.rows[1].note::Some.put(&mut d, "m"));
+	print(d.tags);
+	print(d.scores.len());
+	print(d.scores.get("ada"));
+	print(d.grid);
+	print(d.matrix);
+	print(d.rows[1].note);
+	// a view parameter, a generic subject, a held key, a method's key
+	print(through_view(&mut d, 1));
+	print(through_view(&mut d, 5));
+	print(generic_put(Doc.scores["bo"], &mut d, 50));
+	print(generic_put(Doc.grid[3], &mut d, 40));
+	print(bump(Doc.scores, "bo", &mut d));
+	print(bump(Doc.scores, "cy", &mut d));
+	let key = d.held;
+	print(key.get(&d));
+	print(key.put(&mut d, "held"));
+	print(d.tags);
+	print(d.scores.get("bo"));
+	print(d.grid);
+	// a captured `mut` binding
+	mut captured = doc();
+	let write = |value: str| Doc.tags[1].put(&mut captured, value);
+	print(write("captured"));
+	print(captured.tags);
+	// a closure capturing a value step's operand
+	let slot: usize = 2;
+	let who_captured = "ada";
+	let read = || Doc.tags[slot].get(&captured);
+	let score = || Doc.scores[who_captured].get(&d);
+	print(read());
+	print(score());
+	// a `Shared` cell
+	let cell = Shared::new(doc());
+	print(Doc.scores["ada"].put(&mut cell.write(), 99));
+	print(Doc.scores["ada"].get(&cell.read()));
+	// a module binding
+	print(Doc.rows[0].name.get(&shared_doc));
+	// a binding read by a value step after a call that could take it: the
+	// step's read is its last use (found building S3b: it was not seen, and
+	// natively the call moved the binding)
+	let who = i"n{1}";
+	d.scores.insert(who, 77);
+	print(Doc.scores[who].get(&d));
+	// the bracket evaluated once
+	mut at: usize = 0;
+	let first = Doc.tags[at];
+	at = 2;
+	print(first.get(&d));
+	print(Doc.tags[at].get(&d));
+}

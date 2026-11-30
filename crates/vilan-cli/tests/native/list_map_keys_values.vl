@@ -1,0 +1,110 @@
+// B711 S3b: list and map steps natively — values: identity (a position by
+// its index, an entry by its key's hash), `starts_with`, names, `Debug`, the
+// steps' kinds, the methods `at` and `entry` on both key kinds, a struct map
+// key hashed by its own impl, keys in a table, and keys folded in a `const`.
+import std::hash::{ Hash, Hashable, canonical_hash };
+import std::hash_map::HashMap;
+
+struct Tag {
+	id: i32,
+	label: str,
+}
+
+impl Tag with Hashable {
+	fun hash(self): Hash {
+		canonical_hash(self.id)
+	}
+}
+
+struct Row {
+	name: str,
+}
+
+struct Doc {
+	tags: List<str>,
+	scores: HashMap<str, i32>,
+	by_n: HashMap<i32, Row>,
+	by_tag: HashMap<Tag, str>,
+	grid: [i32; 4],
+	rows: List<Row>,
+	maybe_tags: Option<List<str>>,
+}
+
+fun doc(): Doc {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	mut by_n: HashMap<i32, Row> = HashMap::new();
+	by_n.insert(7, Row { name = "seven" });
+	mut by_tag: HashMap<Tag, str> = HashMap::new();
+	by_tag.insert(Tag { id = 1, label = "one" }, "first");
+	Doc {
+		tags = ["a", "b", "c"],
+		scores,
+		by_n,
+		by_tag,
+		grid = [1, 2, 3, 4],
+		rows = [Row { name = "r0" }, Row { name = "r1" }],
+		maybe_tags = Some(["x"]),
+	}
+}
+
+fun nth<S>(key: Key<S, List<str>>, at: usize, subject: &S): Option<str> {
+	key.at(at).get(subject)
+}
+
+fun grown(): Doc {
+	mut d = doc();
+	Doc.tags[1].put(&mut d, "z");
+	Doc.scores["ada"].change(&mut d, |s| {
+		s += 4;
+	});
+	d
+}
+
+fun main() {
+	let d = doc();
+	let i: usize = 1;
+	print(Doc.tags[1] == Doc.tags[i]);
+	print(Doc.tags[1] == Doc.tags[2]);
+	print(Doc.scores["ada"] == Doc.scores["bo"]);
+	print(Doc.rows[1].name.starts_with(Doc.rows[1]));
+	print(Doc.rows[1].name.starts_with(Doc.rows));
+	print(Doc.rows[1].name.starts_with(Doc.rows[0]));
+	print(Doc.tags[2].name());
+	print(Doc.scores["ada"].name());
+	print(Doc.by_n[7].name.name());
+	print(Doc.by_tag[Tag { id = 1, label = "x" }].name());
+	print(Doc.rows[0].name.debug());
+	print(Doc.rows[1].path().debug());
+	let step = Doc.tags[2].path().steps()[1];
+	print(step.index());
+	print(step.owner() == "");
+	print(step.position());
+	print(step.may_miss());
+	print(Doc.by_n[2].path().steps()[1].index());
+	print(nth(Doc.tags, 1, &d));
+	print(nth(Doc.tags, 8, &d));
+	print(Doc.tags.at(2) == Doc.tags[2]);
+	print(Doc.scores.entry("ada") == Doc.scores["ada"]);
+	print(Doc.grid.at(1).get(&d));
+	print(Doc.maybe_tags.some().at(0).get(&d));
+	print(Doc.by_n[7].name.get(&d));
+	print(Doc.by_tag[Tag { id = 1, label = "other" }].get(&d));
+	print(Doc.by_tag[Tag { id = 2, label = "one" }].get(&d));
+	mut seen: HashMap<MaybeKey<Doc, str>, i32> = HashMap::new();
+	seen.insert(Doc.tags[1], 1);
+	print(seen.get(Doc.tags.at(i)));
+	print(seen.get(Doc.tags[2]));
+	let keys: List<MaybeKey<Doc, str>> = [Doc.tags[0], Doc.rows[1].name, Doc.maybe_tags::Some[0]];
+	for key in keys {
+		print(key.name());
+		print(key.get(&d));
+	}
+	print(const Doc.tags[1].get(&doc()));
+	print(const Doc.scores["ada"].name());
+	let folded = const Doc.scores["ada"];
+	print(folded.get(&d));
+	let g = const grown();
+	print(g.tags);
+	print(g.scores.get("ada"));
+}
