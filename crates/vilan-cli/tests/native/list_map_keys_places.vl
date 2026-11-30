@@ -115,6 +115,12 @@ fun main() {
 	print(Doc.scores["ada"].get(&cell.read()));
 	// a module binding
 	print(Doc.rows[0].name.get(&shared_doc));
+	// a binding read by a value step after a call that could take it: the
+	// step's read is its last use (found building S3b: it was not seen, and
+	// natively the call moved the binding)
+	let who = i"n{1}";
+	d.scores.insert(who, 77);
+	print(Doc.scores[who].get(&d));
 	// the bracket evaluated once
 	mut at: usize = 0;
 	let first = Doc.tags[at];

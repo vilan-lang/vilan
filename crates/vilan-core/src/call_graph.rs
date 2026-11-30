@@ -1046,6 +1046,13 @@ impl<'a, 'src> Collector<'a, 'src> {
                 self.walk(*subject_id);
                 self.walk(*index_id);
             }
+            // B711 S3b: a key literal evaluates its value steps' operands (an
+            // entry's is a `hash()` call).
+            Expr::Key(steps) => {
+                for operand in crate::analyzer::key_operands(steps) {
+                    self.walk(operand);
+                }
+            }
             Expr::TupleComprehension(bindings, body) => {
                 for (binder, source) in bindings {
                     self.walk(*binder);
@@ -1188,7 +1195,6 @@ impl<'a, 'src> Collector<'a, 'src> {
             | Expr::Jump(_)
             | Expr::Module(_)
             | Expr::Null
-            | Expr::Key(_)
             | Expr::Number(_, _, _)
             | Expr::LengthValue(_)
             | Expr::String(_)

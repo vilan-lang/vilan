@@ -620,6 +620,7 @@ fn own_body_children(program: &Program, id: Id, out: &mut Vec<Id>) {
         | Expr::Destructure(inner, _)
         | Expr::Is(inner, _) => out.push(*inner),
         Expr::Binary(_, left, right) | Expr::Index(left, right) => out.extend([*left, *right]),
+        Expr::Key(steps) => out.extend(crate::analyzer::key_operands(steps)),
         Expr::Block((statements, tail)) => {
             out.extend(statements.iter().copied());
             out.push(*tail);
@@ -697,7 +698,6 @@ fn own_body_children(program: &Program, id: Id, out: &mut Vec<Id>) {
         | Expr::String(_)
         | Expr::MultilineString(_)
         | Expr::Null
-        | Expr::Key(_)
         | Expr::Void
         | Expr::Error
         | Expr::Jump(_)
