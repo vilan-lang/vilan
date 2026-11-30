@@ -34,7 +34,7 @@ as `both(&mut s.a, &mut s.b)` does.
 | `k.starts_with(prefix)` | method | whether `prefix`'s path starts this key's (a key starts with itself) |
 | `KeyPath` | struct | an erased path: `name()`, `steps()`, `starts_with(p)`, `then(p)`; `PartialEq`, `Hashable` |
 | `KeyStep` | struct | one step: `name()`, `index()` (a field's, a variant's or a list position's), `owner()` (the declaring struct or enum, `src/model.vl::Task`, for display; `""` for a value step), `position()` (a variant step's payload slot), `may_miss()` |
-| `[field_syntax]` | attribute | on a handle's `fun at<U>(self, key: Key<T, U>)`: `handle.name` reads as `handle.at(T.name)` |
+| `[field_syntax]` | attribute | on a handle's `fun at<U>(self, key: Key<T, U>)`: `handle.name` reads as `handle.at(T.name)`; on its `fun maybe<U>(self, key: MaybeKey<T, U>)`, the partial door: `handle.name::Some` reads as `handle.maybe(T.name::Some)` |
 | `S.x::Some`, `S.x::V.0` | expression | a `MaybeKey<S, F>`: an `Option`'s payload, or one slot of a variant's payload |
 | `MaybeKey<S, F>` | struct | a path of `S` to a place of type `F` that may not be there; `PartialEq`, `Hashable`, `Debug`; no constructor |
 | `k.get(&s)` | method | the place copied out, `Option<F>` |
@@ -230,6 +230,108 @@ std's store handles read their fields through exactly this door: `Store`,
 through refuses a struct that misses the bound at the member, quoting the
 first paragraph of the bound trait's doc comment as the steer.
 
+### The partial door
+
+A handle may declare a second `[field_syntax]` method, its PARTIAL door,
+taking a `MaybeKey<T, U>` in place of the `Key<T, U>`. Field syntax then reads
+on past a partial step: the member before the step and the step itself are ONE
+key, handed to the partial door.
+
+```vilan
+import std::hash_map::HashMap;
+import std::shared::Shared;
+
+struct Device { label: str }
+enum Presence { Online(Device), Away(str, i32) }
+struct Profile { nick: Option<str>, presence: Presence, tags: List<str>, scores: HashMap<str, i32> }
+
+/// A cursor at a place that may not be there.
+struct Lens<S, T> { root: Shared<S>, key: MaybeKey<S, T> }
+
+impl Lens<type S, type T> {
+	fun get(self): Option<T> {
+		self.key.get(&self.root.read())
+	}
+
+	[field_syntax]
+	fun at<U>(self, key: Key<T, U>): Lens<S, U> {
+		Lens { root = self.root, key = self.key.then(key.maybe()) }
+	}
+
+	[field_syntax]
+	fun maybe<U>(self, key: MaybeKey<T, U>): Lens<S, U> {
+		Lens { root = self.root, key = self.key.then(key) }
+	}
+}
+
+/// The root of the state, whose doors start a cursor.
+struct Root<S> { state: Shared<S> }
+
+impl Root<type S> {
+	[field_syntax]
+	fun at<U>(self, key: Key<S, U>): Lens<S, U> {
+		Lens { root = self.state, key = key.maybe() }
+	}
+
+	[field_syntax]
+	fun maybe<U>(self, key: MaybeKey<S, U>): Lens<S, U> {
+		Lens { root = self.state, key }
+	}
+}
+
+fun main() {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	let root = Root { state = Shared::new(Profile {
+		nick = Some("al"),
+		presence = Presence::Online(Device { label = "phone" }),
+		tags = ["a", "b"],
+		scores,
+	}) };
+	print(root.nick::Some.get());                   // Some("al")   root.maybe(Profile.nick::Some)
+	print(root.presence::Online.label.get());       // Some("phone")
+	print(root.presence::Away.1.get());             // None: the variant is not live
+	print(root.tags[1].get());                      // Some("b")    root.maybe(Profile.tags[1])
+	print(root.scores["ada"].get());                // Some(3)
+	print(root.scores["bob"].get());                // None
+}
+```
+
+The rule, for a receiver whose type has a partial door over the struct `T` its
+total door reads (both doors' `T` the same struct at the receiver):
+
+- **A variant step after a member** (`h.nick::Some`, `h.presence::Away.1`,
+  `h.depth::Some::Some`) reads as the partial door's call with the member's
+  field and every variant step after it as one key literal:
+  `h.maybe(Profile.presence::Away.1)`. Members after the steps read through
+  the result's own doors (`h.presence::Online.label` is
+  `h.maybe(Profile.presence::Online).at(Device.label)`). R4's syntax exactly,
+  and the key literal's rules for the step: a variant of the field's enum that
+  holds a value, a position for a payload of several slots.
+- **A subscript after a member** (`h.tags[i]`, `h.scores["ada"]`) on such a
+  receiver is the door's value step: `h.maybe(Profile.tags[i])`. ONE rule
+  says when a subscript is a step: it is written directly on a field-syntax
+  read whose receiver has a partial door. On a handle with no partial door a
+  subscript indexes the total door's result, as it always did (a door that
+  answers a `List` is indexed).
+- **What the door steps through, its bound says.** Every partial step of a key
+  literal handed to a partial door — written, or minted by field syntax — is
+  held to the bounds the door's impl puts on its key's root `T`, at the type
+  the step LEAVES: the door steps through each partial step as field syntax
+  would. A step out of a type that misses the bound is refused where it is
+  written, quoting the bound trait's first doc paragraph as the steer. A door
+  with no bound takes every step.
+- **The receiver's own members win**, as for the total door: a field of the
+  handle itself is a value (a variant step after it is a step on a value), and
+  a method of the handle shadows a field it is named like.
+- A handle type has at most one partial door beside its one total door: a
+  second is refused by name. The shape is the total door's, with the key a
+  `MaybeKey<T, U>`.
+
+std's store handles have one, `reach` (the **Through a partial key** section
+of [std::store](store.md)): `app.owner::Some` is `app.reach(App.owner::Some)`,
+the handle `.some()` makes.
+
 ## Places that may not be there: `MaybeKey`
 
 A VARIANT STEP, `::Variant`, reaches into an `Option` or another enum's
@@ -326,9 +428,9 @@ shares one allocation as `Key`'s does. `view` and `change` take a closure,
 which costs what a closure costs. The continuations keep nothing they are
 handed, so the closure may capture a view.
 
-A `[field_syntax]` door takes a `Key`, not a `MaybeKey`: a variant step
-written through one (`handle.title::Some`) is a step on the read's VALUE, and
-refused as one.
+A handle's total `[field_syntax]` door takes a `Key`; a variant step written
+through a handle that has no PARTIAL door (`handle.title::Some`) is a step on
+the read's VALUE, and refused as one. A partial door is below.
 
 ## Steps that hold a value: lists and maps
 

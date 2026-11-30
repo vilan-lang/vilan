@@ -839,3 +839,8 @@ NEW	-	a value step (`[..]`) in a key reaches a `List`'s or a fixed array's posit
 NEW	-	cannot index {type}: a value step (`[..]`) stands only in a key literal's path (`Doc.tags[i]`), and this key is held in a value: extend it with `.at(i)` for a list's or an array's position, or `.entry(key)` for a map's entry
 NEW	-	has type `{type}`, whose elements a key reaches with a position step, `{path}[i]`
 NEW	-	has type `{type}`, whose values a key reaches with an entry step, `{path}[key]`
+NEW	-	{lead}, and its step `{step}` leaves a `{parent}`: `{method}` steps through each partial step of its key as field syntax would, and its impl needs `{parent}: {trait}`, which `{parent}` does not implement{steer}
+NEW	-	`{handle}` already has a partial `[field_syntax]` method, `{first}`: a handle type has one taking a `MaybeKey`, so that `handle.name::Some` means one call - read through `{name}` by calling it
+NEW	-	a store handle cannot follow the list position in `{key}`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`
+NEW	-	a remote store handle cannot follow the map entry in `{key}`: an entry on the wire is a demand boundary made from the key's value, which a key holds only as its hash; reach it with `.at(key)`
+NEW	-	a remote store handle cannot follow the list position in `{key}`: a position has no node of its own in a store

@@ -21,6 +21,7 @@ import std::reactive::store::{ Storable, Store, StoreSome, StoreFlag };
 | `StoreSome<P>` | struct | a handle *through* an `Option` (or an enum variant): a `Source<Option<P>>` plus `patch` |
 | `StoreFlag` | struct | a discriminant as a read-only `Source<bool>` (`is_some()`, `is_online()`) |
 | `app.user`, `.field(key)` | on a struct handle | the handle on a field (or a path of fields), through the handle's one `[field_syntax]` door |
+| `app.nick::Some`, `app.scores["ada"]`, `.reach(key)` | on a handle | the `StoreSome` on a place that may not be there, through the handle's partial door — the handle `.some()`, a variant's handle or `.at(k).some()` makes |
 | `[reactive(coarse)]` | field attribute | the field is one slot, compared whole |
 | `when_live(handle, body)` | `std::web::ui` | a variant as content: rebuilt only when the variant changes, the payload's `Store<P>` in hand |
 | `when_remote_live(handle, body)` | `std::web::remote` | `when_live` for a mirrored store's handle (`RemoteStoreSome<P>`), the payload's `RemoteStore<P>` in hand |
@@ -228,6 +229,77 @@ own handle. A subscription through the `Some` survives a write that only
 changes what the payload holds. `is_some()` is a `StoreFlag`, the
 discriminant: it wakes when the option comes or goes, and never on a write
 inside it.
+
+## Through a partial key
+
+Each handle type also has a PARTIAL door, `reach`, which takes a
+[`MaybeKey`](keys.md), and field syntax reads on through it past a variant
+step or a map's entry: the member and the step are one key.
+
+```vilan
+import std::hash_map::HashMap;
+import std::reactive::{ Signal, Source };
+import std::reactive::store::{ Storable, Store, StoreSome };
+
+[derive(PartialEq, Storable)]
+struct Device {
+	label: str,
+}
+
+[derive(PartialEq, Storable)]
+enum Presence {
+	Offline,
+	Online(Device),
+	Away(str, i32),
+}
+
+[derive(Storable)]
+struct Profile {
+	nick: Option<str>,
+	presence: Presence,
+	scores: HashMap<str, i32>,
+}
+
+fun main() {
+	let profile = Store::new(Profile {
+		nick = Some("al"),
+		presence = Presence::Away("lunch", 30),
+		scores = HashMap::new(),
+	});
+	let nick: StoreSome<str> = profile.nick::Some;            // profile.reach(Profile.nick::Some)
+	print(nick.identity() == profile.nick.some().identity());  // true: one handle
+	print(profile.presence::Away.1.get());                     // Some(30): one slot of the payload
+	print(profile.presence::Online.label.patch("phone"));      // false: not online
+	print(profile.scores["ada"].patch(3));                     // false: no such entry, none made
+	profile.scores.insert("ada", 1);
+	print(profile.scores["ada"].patch(3));                     // true
+	let key = Profile.nick::Some;
+	print(profile.reach(key).get().unwrap_or("-"));            // al: a held key, the written call
+}
+```
+
+The handle is a `StoreSome`, and it is the handle the old steps make, at the
+same node: `profile.nick::Some` is `profile.nick.some()`, `presence::Online` is
+`presence.online()`, `scores["ada"]` is `scores.at("ada").some()` — one
+identity, one slot, and a write through either wakes a watcher on the other
+once. Its read and write go through the key's own place, in place. Reaching
+one slot of a payload of several (`presence::Away.1`) is new: the slot is its
+own node, so a write to it wakes its watchers and the payload's, not the
+other slot's.
+
+- **It never creates a place.** `patch` through a variant that is not live, or
+  an entry the map does not hold, lands nothing and answers `false`; inserting
+  a key is `at(key).set(Some(v))` (or `insert`), which a partial key never does.
+- **A list's position is refused.** A store has no node for a position — it
+  shifts under a splice — so `profile.tags[2]` is refused where it is written
+  (the door is bounded by `StoreThrough`, which a `List` and a fixed array do not
+  implement); a keyed list's element is `.by_key(key)`. A position in a key HELD
+  in a value reaches `reach` at run time, which panics by name.
+- **On a remote handle** `reach` takes field and variant steps, and the wire is
+  byte-identical to the old steps' (the same paths, frame for frame). A map's
+  entry on the wire is a demand boundary made from the key's value, which a key
+  holds only as its hash, so `remote.scores["ada"]` is refused
+  (`RemoteThrough`); write `remote.scores.at("ada").some()`.
 
 ## Enums
 
