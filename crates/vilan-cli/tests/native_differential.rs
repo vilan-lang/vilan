@@ -13978,6 +13978,26 @@ fn a149_s4_field_syntax_reads_and_writes_the_same_on_both_backends() {
     );
 }
 
+/// B711 S3c: the store handles' partial door, `reach`, on both backends — field
+/// syntax past a variant step, a payload slot and a map entry reaches the node the
+/// old steps reach (one identity, one slot, the wakes both ways, the liveness), and
+/// a remote page read through the new steps puts the old steps' frames on the
+/// wire, both ways, byte for byte.
+#[test]
+fn b711_s3c_the_partial_door_reads_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_store_partial.vl"),
+        include_str!("native/store_partial.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_store_partial.vl"),
+        Verdict::Identical,
+        "the partial door must read, write, wake and mirror the same on both backends"
+    );
+}
+
 /// B711 S2b: the store handles' `[field_syntax]` door on both backends — a
 /// chain, a PATH key (one slot, one identity and the same wakes as the chain of
 /// its steps), a `StoreSome` through an enum payload and through an `Option`, a
