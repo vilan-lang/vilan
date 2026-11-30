@@ -457,7 +457,7 @@ import pkg::hash_map::HashMap;
 
 /// The one step `[hash]` from a `HashMap<K, V>` to the value under the key whose
 /// `Hash` is `hash` — an intrinsic, a key rooted at the map itself.
-external fun map_entry<K, V>(hash: Hash): MaybeKey<HashMap<K, V>, V>;
+external fun map_entry<K: Hashable, V>(hash: Hash): MaybeKey<HashMap<K, V>, V>;
 
 export impl Key<type S, HashMap<type K: Hashable, type V>> {
 	/// The entry under `key` of the map this key reaches: `Doc.scores.entry(name)`

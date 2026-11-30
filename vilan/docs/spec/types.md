@@ -2020,7 +2020,7 @@ fun main() {
   whose field is a `HashMap<K, V>`), which are the value steps for generic
   code.
 - **A position, never an item** (R5). `Doc.tags[2]` names whatever sits at
-  2. It misses past the end. An ENTRY misses where the map holds no such key
+  position 2, and misses past the end. An ENTRY misses where the map holds no such key
   (a `slot` left `None` holds none). No continuation creates a place: `put`
   past the end pushes nothing, and `put` under an absent key inserts nothing.
   Unlike `list[i]`, a miss never panics.
