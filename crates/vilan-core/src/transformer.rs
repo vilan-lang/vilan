@@ -4042,6 +4042,9 @@ struct Transformer<'src> {
     /// B711 S3a: one accessor function per partial key literal and the
     /// continuation it serves ([`Transformer::emit_maybe_key_accessor`]).
     maybe_key_accessors: HashMap<(Vec<KeyLiteralStep>, MaybeKeyAccess), String>,
+    /// B711 S4: the hoisted shape constant for each root type a
+    /// `shape_of<S>()` names, by the type's shape key.
+    key_shapes: HashMap<String, String>,
     // Per-type `__drop` helpers (destruction.md §7), keyed by `type_key`. `None`
     // records a type whose destruction is a complete no-op (no `Drop` impl, no
     // resource members) so callers skip it; `Some(name)` is the emitted helper.
@@ -4665,6 +4668,7 @@ impl<'src> Transformer<'src> {
             default_instances: HashMap::default(),
             vtables: HashMap::default(),
             key_literals: HashMap::default(),
+            key_shapes: HashMap::default(),
             maybe_key_accessors: HashMap::default(),
             vtables_by_slots: HashMap::default(),
             drop_helpers: HashMap::default(),
@@ -7785,6 +7789,81 @@ impl<'src> Transformer<'src> {
             js::Node::String(Cow::Owned(step_name.to_string())),
             js::Node::Array(kind),
         ])
+    }
+
+    /// B711 S4: the written type arguments of a `std::key::erased` intrinsic
+    /// call (`shape_of<S>()`, `node_of<S, F>()`), the first `count` of them,
+    /// as shape handles under this instance's substitution.
+    fn key_shape_root(&self, call_expr_id: Option<Id>, count: usize) -> Option<Vec<JsShapeType>> {
+        let Some(Expr::Call(call_id)) = self.program.entity_map.get(&call_expr_id?) else {
+            return None;
+        };
+        let call = self.program.function_calls.get(call_id)?;
+        let handles: Vec<JsShapeType> = call
+            .generic_argument_ids
+            .iter()
+            .take(count)
+            .map(|type_id| JsShapeType {
+                type_id: *type_id,
+                context: std::rc::Rc::new(JsShapeContext::Instance),
+            })
+            .collect();
+        (handles.len() == count).then_some(handles)
+    }
+
+    /// B711 S4: `shape_of<S>()` — every place a key rooted at `S` can name
+    /// (`crate::key_shape`), as std's `Shape { nodes }` layout, `[nodes]`, each
+    /// node `[form, owner, names, children, widths, extent]`: hoisted to one
+    /// module constant per root type, which nothing writes.
+    fn emit_key_shape(&mut self, root: &JsShapeType) -> String {
+        let mut types = JsShapeTypes { transformer: self };
+        let memo = crate::key_shape::ShapeTypes::key(&mut types, root);
+        if let Some(name) = self.key_shapes.get(&memo) {
+            let name = name.clone();
+            self.record_hit(|recorder| recorder.key_literals.get(&name).copied());
+            return name;
+        }
+        let shape = crate::key_shape::build(self.program, &mut types, root.clone());
+        let name = self.ng.next_name();
+        self.key_shapes.insert(memo, name.clone());
+        let emission = self.record_keyed(|recorder, id| {
+            recorder.key_literals.insert(name.clone(), id);
+        });
+        let frame = self.record_enter();
+        let number = |value: usize| js::Node::Number(value.to_string(), None);
+        let numbers =
+            |values: &[usize]| js::Node::Array(values.iter().map(|value| number(*value)).collect());
+        let nodes = shape
+            .nodes
+            .iter()
+            .map(|node| {
+                let owner = node
+                    .owner
+                    .map(|owner| self.program.key_step_owner(owner))
+                    .unwrap_or_default();
+                js::Node::Array(vec![
+                    number(node.form),
+                    js::Node::String(Cow::Owned(owner)),
+                    js::Node::Array(
+                        node.names
+                            .iter()
+                            .map(|name| js::Node::String(Cow::Owned(name.clone())))
+                            .collect(),
+                    ),
+                    numbers(&node.children),
+                    numbers(&node.widths),
+                    number(node.extent),
+                ])
+            })
+            .collect();
+        self.monomorphized
+            .push(js::Node::ConstVariable(js::Variable {
+                name: name.clone(),
+                value: Box::new(js::Node::Array(vec![js::Node::Array(nodes)])),
+            }));
+        self.record_leave(frame, emission);
+        self.record_landed(emission);
+        name
     }
 
     /// B711 S3b: a key literal holding a value step (`Doc.tags[i]`) as a
@@ -13186,6 +13265,27 @@ impl<'src> Transformer<'src> {
                 let hash = args.next().unwrap_or(js::Node::Void);
                 let part = self.key_part(KeyLiteralStep::Entry(Id(0)), Some(hash));
                 js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
+            }
+            // B711 S4: a root type's shape, a hoisted constant per type; the
+            // node of a type in it, a number; a checked path's key, the path.
+            Intrinsic::KeyShape => match self.key_shape_root(call_expr_id, 1) {
+                Some(handles) => js::Node::Local(self.emit_key_shape(&handles[0])),
+                None => js::Node::Void,
+            },
+            Intrinsic::KeyShapeNode => match self.key_shape_root(call_expr_id, 2) {
+                Some(handles) => {
+                    let mut types = JsShapeTypes { transformer: self };
+                    let shape =
+                        crate::key_shape::build(self.program, &mut types, handles[0].clone());
+                    let node = shape
+                        .node_of(&mut types, &handles[1])
+                        .unwrap_or(shape.nodes.len());
+                    js::Node::Number(node.to_string(), None)
+                }
+                None => js::Node::Void,
+            },
+            Intrinsic::ForgeKey | Intrinsic::ForgeMaybeKey => {
+                js::Node::Array(vec![args.next().unwrap_or(js::Node::Void)])
             }
             // B711 S3b: a `Hash` is a JS primitive; its JSON text.
             Intrinsic::HashSpelling => js::Node::Call(
@@ -19004,5 +19104,192 @@ mod tests {
         assert_eq!(padded.between("-", "-(2)"), " ");
         assert_eq!(padded.between("7", "-"), " ");
         assert_eq!(padded.between("", ""), " ");
+    }
+}
+
+/// B711 S4: a type as the JS emitter walks a key shape (`crate::key_shape`):
+/// a type id, and where its type parameters are bound — the instance being
+/// emitted, or the declaration whose field or payload slot it is. This
+/// emitter mints no types, so a declaration's parameters travel beside the
+/// id rather than substituted into it.
+#[derive(Clone)]
+struct JsShapeType {
+    type_id: TypeId,
+    context: std::rc::Rc<JsShapeContext>,
+}
+
+enum JsShapeContext {
+    /// The instance's own substitution.
+    Instance,
+    /// A declaration's parameters, bound to these types.
+    Declared(Vec<TypeId>, Vec<JsShapeType>),
+}
+
+struct JsShapeTypes<'a, 'src> {
+    transformer: &'a Transformer<'src>,
+}
+
+impl JsShapeTypes<'_, '_> {
+    /// `handle` with every type parameter at its head followed to what binds
+    /// it: the type id that names its type, and the context its arguments
+    /// read under.
+    fn settle(&self, handle: &JsShapeType) -> JsShapeType {
+        let mut current = handle.clone();
+        for _ in 0..64 {
+            let types = &self.transformer.program.type_id_to_type_map;
+            match current.context.as_ref() {
+                JsShapeContext::Declared(generics, arguments) => {
+                    // A declaration's parameter arrives as the constraint id
+                    // itself (an enum payload) or as a `Generic` over it (a
+                    // struct field).
+                    let parameter = match types.get(&current.type_id) {
+                        Some(Type::Generic(constraint_id)) => *constraint_id,
+                        _ => current.type_id,
+                    };
+                    match generics.iter().position(|generic| *generic == parameter) {
+                        Some(position) => current = arguments[position].clone(),
+                        None => return current,
+                    }
+                }
+                JsShapeContext::Instance => {
+                    let direct = self.transformer.current_substitution.get(&current.type_id);
+                    let resolved = match direct {
+                        Some(bound) if *bound != current.type_id => *bound,
+                        _ => self.transformer.resolve_type_id(current.type_id),
+                    };
+                    if resolved == current.type_id {
+                        return current;
+                    }
+                    current.type_id = resolved;
+                }
+            }
+        }
+        current
+    }
+
+    fn write_key(&mut self, handle: &JsShapeType, out: &mut String) {
+        use std::fmt::Write as _;
+        let Some(_guard) = crate::util::RecursionGuard::enter() else {
+            out.push_str("...");
+            return;
+        };
+        let settled = self.settle(handle);
+        let arguments = |out: &mut String, this: &mut Self, arguments: &[TypeId]| {
+            out.push('<');
+            for argument in arguments {
+                this.write_key(
+                    &JsShapeType {
+                        type_id: *argument,
+                        context: settled.context.clone(),
+                    },
+                    out,
+                );
+                out.push(',');
+            }
+            out.push('>');
+        };
+        match self
+            .transformer
+            .program
+            .type_id_to_type_map
+            .get(&settled.type_id)
+        {
+            Some(Type::Struct(id, list)) => {
+                let list = list.clone();
+                let _ = write!(out, "S{}", id.0);
+                arguments(out, self, &list);
+            }
+            Some(Type::Enum(id, list)) => {
+                let list = list.clone();
+                let _ = write!(out, "E{}", id.0);
+                arguments(out, self, &list);
+            }
+            Some(Type::Tuple(list, _)) => {
+                let list = list.clone();
+                out.push('T');
+                arguments(out, self, &list);
+            }
+            Some(Type::Array(element, length)) => {
+                let (element, length) = (*element, *length);
+                out.push('A');
+                arguments(out, self, &[element]);
+                match self.length(&JsShapeType {
+                    type_id: length,
+                    context: settled.context.clone(),
+                }) {
+                    Some(length) => {
+                        let _ = write!(out, "{length}");
+                    }
+                    None => out.push('?'),
+                }
+            }
+            _ => {
+                let _ = write!(out, "?{}", settled.type_id.0);
+            }
+        }
+    }
+
+    /// An array length, read through its context.
+    fn length(&self, handle: &JsShapeType) -> Option<usize> {
+        let settled = self.settle(handle);
+        self.transformer
+            .program
+            .type_id_to_type_map
+            .array_length(self.transformer.resolve_type_id(settled.type_id))
+    }
+}
+
+impl crate::key_shape::ShapeTypes for JsShapeTypes<'_, '_> {
+    type Handle = JsShapeType;
+
+    fn head(&mut self, handle: &JsShapeType) -> crate::key_shape::Head<JsShapeType> {
+        use crate::key_shape::Head;
+        let settled = self.settle(handle);
+        let wrap = |type_id: TypeId| JsShapeType {
+            type_id,
+            context: settled.context.clone(),
+        };
+        match self
+            .transformer
+            .program
+            .type_id_to_type_map
+            .get(&settled.type_id)
+        {
+            Some(Type::Struct(id, arguments)) => Head::Struct(
+                *id,
+                arguments.iter().map(|argument| wrap(*argument)).collect(),
+            ),
+            Some(Type::Enum(id, arguments)) => Head::Enum(
+                *id,
+                arguments.iter().map(|argument| wrap(*argument)).collect(),
+            ),
+            Some(Type::Array(element, length)) => {
+                let length = self.length(&wrap(*length));
+                Head::Array(wrap(*element), length)
+            }
+            Some(Type::Tuple(..)) => Head::Tuple,
+            _ => Head::Other,
+        }
+    }
+
+    fn declared(
+        &mut self,
+        generics: &[TypeId],
+        arguments: &[JsShapeType],
+        declared: TypeId,
+    ) -> JsShapeType {
+        JsShapeType {
+            type_id: declared,
+            context: std::rc::Rc::new(JsShapeContext::Declared(
+                generics.to_vec(),
+                arguments.to_vec(),
+            )),
+        }
+    }
+
+    fn key(&mut self, handle: &JsShapeType) -> String {
+        let mut out = String::new();
+        self.write_key(handle, &mut out);
+        out
     }
 }

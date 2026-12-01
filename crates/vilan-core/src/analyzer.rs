@@ -10222,6 +10222,7 @@ impl<'src> Analyzer<'src> {
                                 .or_else(
                                     || self.argument_bound_steer(&value_type, *required_trait_id)
                                 )
+                                .or_else(|| self.key_wire_steer(&value_type, *required_trait_id))
                                 .unwrap_or_default()
                         )
                     };
@@ -11728,6 +11729,12 @@ impl<'src> Analyzer<'src> {
                 );
                 if !self.resolved_type_is_wire(under_binders) {
                     let rendered = render_type_quoted(type_node);
+                    let steer = self
+                        .wire_trait_id
+                        .and_then(|wire| {
+                            self.key_wire_steer(&self.borrow_type_by_type_id(under_binders), wire)
+                        })
+                        .unwrap_or_default();
                     self.push_anchored(
                         Error {
                             trace: Vec::new(),
@@ -11737,7 +11744,7 @@ impl<'src> Analyzer<'src> {
                                 "{label} of `[derive(Wire)]` type `{type_name}` is `{rendered}`, \
                              which is not Wire: every field of a Wire type must itself be Wire \
                              (a scalar, `str`, `bool`, `List`/`Option`/`HashMap` of Wire, another \
-                             `[derive(Wire)]` type, or a type with an `impl .. with Wire`)"
+                             `[derive(Wire)]` type, or a type with an `impl .. with Wire`){steer}"
                             ),
                         },
                         *declaration_id,
@@ -40497,6 +40504,26 @@ impl<'src> Analyzer<'src> {
     /// trait over the declaration has every BOUNDED binder met by a
     /// parameter argument and at least one of those parameters lacks the
     /// bound.
+    /// B711 S4: a key's `Wire` impls (`Key`, `MaybeKey`) live in
+    /// `std::key::erased`, which loads only where it is imported, so a key on
+    /// the wire in a program that never imports it is refused as not `Wire` —
+    /// and told the one line that makes it one.
+    fn key_wire_steer(&self, value_type: &Type, required_trait_id: Id) -> Option<String> {
+        // With the module loaded both keys ARE `Wire`, so a refusal names a
+        // program that does not import it.
+        if self.wire_trait_id != Some(required_trait_id) {
+            return None;
+        }
+        let Type::Struct(id, _) = value_type else {
+            return None;
+        };
+        (self.key_struct_id == Some(*id) || self.maybe_key_struct_id == Some(*id)).then(|| {
+            "; a key is `Wire` (by its steps' positions) through `std::key::erased`, which \
+             loads only where it is imported: add `import std::key::erased;`"
+                .to_string()
+        })
+    }
+
     fn argument_bound_steer(&self, value_type: &Type, required_trait_id: Id) -> Option<String> {
         let (declaration_id, arguments) = match value_type {
             Type::Struct(id, arguments) | Type::Enum(id, arguments) if !arguments.is_empty() => {
@@ -80555,8 +80582,20 @@ pub enum Intrinsic {
     // at the map (what `k.entry(key)` composes with).
     EntryKey,
     // B711 S3b: `std::key::hash_spelling(hash)` -> an entry step's `Hash` as
-    // JSON text, how `name()` spells it.
+    // JSON text, how `name()` spells it (and S4's `std::key::erased::spelling`).
     HashSpelling,
+    // B711 S4: `std::key::erased::shape_of<S>()` -> every place a key rooted at
+    // `S` can name (`crate::key_shape`), built at the instance.
+    KeyShape,
+    // B711 S4: `std::key::erased::node_of<S, F>()` -> the node of `S`'s shape
+    // whose type is `F`, or the shape's length.
+    KeyShapeNode,
+    // B711 S4: `std::key::erased::forge_key<S, F>(path, nodes)` /
+    // `forge_maybe_key` -> the key over a path std has checked against `S`'s
+    // shape: the path itself on JS, the path and an access that walks the
+    // shape natively (R11).
+    ForgeKey,
+    ForgeMaybeKey,
 }
 
 /// Identifies a source file within a compiled `Program` — an index into
@@ -81221,6 +81260,10 @@ pub struct Program<'src> {
     pub maybe_key_struct_id: Option<Id>,
     /// B711 S3a: std's `Option`, the root of `option_some`'s key.
     pub option_enum_id: Option<Id>,
+    /// B711 S4: std's `List` and `HashMap`, the collections a key steps into
+    /// by a position and by an entry (`crate::key_shape`).
+    pub list_struct_id: Option<Id>,
+    pub hash_map_struct_id: Option<Id>,
     pub bitwise_u32: HashSet<Id>,
     pub bitwise_generic_lhs: HashMap<Id, TypeId>,
     pub integer_division: HashSet<Id>,
@@ -96713,6 +96756,18 @@ fn analyze_over_world<'src>(
     if let Some(id) = module_member("key", "hash_spelling") {
         intrinsics.insert(id, Intrinsic::HashSpelling);
     }
+    // B711 S4: `std::key::erased`, loaded only for a program that imports it.
+    for (name, intrinsic) in [
+        ("shape_of", Intrinsic::KeyShape),
+        ("node_of", Intrinsic::KeyShapeNode),
+        ("forge_key", Intrinsic::ForgeKey),
+        ("forge_maybe_key", Intrinsic::ForgeMaybeKey),
+        ("spelling", Intrinsic::HashSpelling),
+    ] {
+        if let Some(id) = module_member("key::erased", name) {
+            intrinsics.insert(id, intrinsic);
+        }
+    }
     if let Some(args_id) = module_member("process", "args") {
         intrinsics.insert(args_id, Intrinsic::Args);
     }
@@ -97928,6 +97983,8 @@ fn analyze_over_world<'src>(
         key_struct_id: analyzer.key_struct_id,
         maybe_key_struct_id: analyzer.maybe_key_struct_id,
         option_enum_id: analyzer.option_enum_id,
+        list_struct_id: analyzer.primitive_struct_ids.get("List").copied(),
+        hash_map_struct_id: analyzer.primitive_struct_ids.get("HashMap").copied(),
         bitwise_u32: analyzer.bitwise_u32,
         integer_division: analyzer.integer_division,
         division_generic_lhs: analyzer.division_generic_lhs,

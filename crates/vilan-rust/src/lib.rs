@@ -596,6 +596,14 @@ struct Emitter<'a, 'src> {
     /// B711 S1b: each distinct key literal's value, to the function that
     /// copies it out of its `thread_local!` ([`Emitter::key_literal`]).
     key_literals: HashMap<String, String>,
+    /// B711 S4: each root type's shape (`shape_of<S>()`), by the type's key, to
+    /// the function that copies it out of its `thread_local!`
+    /// ([`Emitter::emit_key_shape`]).
+    key_shapes: HashMap<String, String>,
+    /// B711 S4: each root type's walk functions (a key's access from run-time
+    /// data), by the type's key, to their stem: `{stem}_read`, `{stem}_write`
+    /// ([`Emitter::emit_key_walk`]).
+    key_walks: HashMap<String, String>,
     /// B711 S2b: the KEY parameter of every `[field_syntax]` method — a value
     /// in vilan that this backend receives by reference, as it does a bare
     /// `self` ([`Emitter::receiving_form`]): the door only reads its key, and
@@ -1051,6 +1059,8 @@ impl<'a, 'src> Emitter<'a, 'src> {
             dispatched_bindings: HashMap::default(),
             types: BTreeMap::new(),
             key_literals: HashMap::default(),
+            key_shapes: HashMap::default(),
+            key_walks: HashMap::default(),
             door_keys: door_keys(program),
             type_instances: HashMap::default(),
             next_function_slot: 0,
@@ -19523,6 +19533,16 @@ impl<'a, 'src> Emitter<'a, 'src> {
         if matches!(intrinsic, Intrinsic::ListToArray) {
             return self.list_to_array(argument_ids, call, depth, span);
         }
+        // B711 S4: `std::key::erased`'s four.
+        if matches!(
+            intrinsic,
+            Intrinsic::KeyShape
+                | Intrinsic::KeyShapeNode
+                | Intrinsic::ForgeKey
+                | Intrinsic::ForgeMaybeKey
+        ) {
+            return self.key_shape_intrinsic(intrinsic, argument_ids, call, depth, span);
+        }
         // B711 S3a: a `MaybeKey`'s continuations and `option_some`'s key.
         if matches!(
             intrinsic,
@@ -19833,6 +19853,438 @@ impl<'a, 'src> Emitter<'a, 'src> {
             return Ok(call_text);
         }
         Ok(format!("{{ {prelude}{call_text} }}"))
+    }
+
+    /// B711 S4: `shape_of<S>()`, `node_of<S, F>()`, and `forge_key<S, F>(path,
+    /// nodes)` / `forge_maybe_key`: a root type's shape, the node of a type in
+    /// it, and the key over a path std checked against the shape — its access
+    /// a walk over the shape (R11), the same table the check read.
+    fn key_shape_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic,
+        argument_ids: &[Id],
+        call: Option<Id>,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let call = call.ok_or_else(|| unsupported("a key shape intrinsic outside a call", span))?;
+        let count = if matches!(intrinsic, Intrinsic::KeyShape) {
+            1
+        } else {
+            2
+        };
+        let call_id = match self.program.entity_map.get(&call) {
+            Some(Expr::Call(call_id)) => *call_id,
+            _ => call,
+        };
+        let written = self
+            .program
+            .function_calls
+            .get(&call_id)
+            .map(|function_call| function_call.generic_argument_ids.clone())
+            .unwrap_or_default();
+        if written.len() < count {
+            return Err(unsupported(
+                "a key shape intrinsic without its written type arguments",
+                span,
+            ));
+        }
+        let roots: Vec<TypeId> = written
+            .iter()
+            .take(count)
+            .map(|type_id| self.deeply_resolved(*type_id))
+            .collect();
+        match intrinsic {
+            Intrinsic::KeyShape => self.emit_key_shape(roots[0], call, span),
+            Intrinsic::KeyShapeNode => {
+                let mut types = NativeShapeTypes { emitter: self };
+                let shape =
+                    vilan_core::key_shape::build(types.emitter.program, &mut types, roots[0]);
+                let node = shape
+                    .node_of(&mut types, &roots[1])
+                    .unwrap_or(shape.nodes.len());
+                Ok(format!("{node}usize"))
+            }
+            _ => {
+                let [path, nodes] = argument_ids else {
+                    return Err(unsupported("a key forge without its path and nodes", span));
+                };
+                let partial = matches!(intrinsic, Intrinsic::ForgeMaybeKey);
+                self.forge_key(roots[0], roots[1], *path, *nodes, partial, depth, span)
+            }
+        }
+    }
+
+    /// B711 S4: `shape_of<S>()` as std's `Shape { nodes }`, built once per
+    /// thread per root type and copied out where it is called.
+    fn emit_key_shape(&mut self, root: TypeId, call: Id, span: Span) -> Result<String, Error> {
+        let memo = self.type_key(root);
+        if let Some(name) = self.key_shapes.get(&memo) {
+            return Ok(format!("{name}()"));
+        }
+        let refused = || unsupported("a key shape whose layout this backend cannot read", span);
+        let shape_type = self.settled_value_type(call).ok_or_else(refused)?;
+        let shape_type = self.deeply_resolved(shape_type);
+        let Some(Type::Struct(shape_id, _)) = self.resolve(shape_type).cloned() else {
+            return Err(refused());
+        };
+        let shape_declaration = self
+            .program
+            .structs
+            .get(&shape_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let node_id = shape_declaration
+            .fields
+            .first()
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(_, element)) => element.first().copied(),
+                _ => None,
+            })
+            .and_then(|element| match self.resolve(element) {
+                Some(Type::Struct(node_id, _)) => Some(*node_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let node_declaration = self
+            .program
+            .structs
+            .get(&node_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let field_names: Vec<String> = node_declaration
+            .fields
+            .iter()
+            .map(|field| sanitize(field.name))
+            .collect();
+        let [form, owner, names, children, widths, extent] = field_names.as_slice() else {
+            return Err(refused());
+        };
+        let shape_name = self.ensure_struct(shape_id, &[], span)?.name;
+        let node_name = self.ensure_struct(node_id, &[], span)?.name;
+        let mut types = NativeShapeTypes { emitter: self };
+        let shape = vilan_core::key_shape::build(types.emitter.program, &mut types, root);
+        let numbers = |values: &[usize]| {
+            values
+                .iter()
+                .map(|value| format!("{value}usize"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nodes: Vec<String> = shape
+            .nodes
+            .iter()
+            .map(|node| {
+                let owner_text = node
+                    .owner
+                    .map(|owner| self.program.key_step_owner(owner))
+                    .unwrap_or_default();
+                let names_text = node
+                    .names
+                    .iter()
+                    .map(|name| format!("vilan_rt::str_new({})", rust_literal(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{node_name} {{ {form}: {}usize, {owner}: vilan_rt::str_new({}), {names}: vec![{names_text}], \
+                     {children}: vec![{}], {widths}: vec![{}], {extent}: {}usize }}",
+                    node.form,
+                    rust_literal(&owner_text),
+                    numbers(&node.children),
+                    numbers(&node.widths),
+                    node.extent,
+                )
+            })
+            .collect();
+        let field = shape_declaration
+            .fields
+            .first()
+            .map(|field| sanitize(field.name))
+            .ok_or_else(refused)?;
+        let value = format!("{shape_name} {{ {field}: vec![{}] }}", nodes.join(", "));
+        let name = format!("__key_shape{}", self.key_shapes.len());
+        let slot = self.next_type_slot;
+        self.next_type_slot += 1;
+        let mut out = String::new();
+        let _ = writeln!(out, "fn {name}() -> {shape_name} {{");
+        let _ = writeln!(
+            out,
+            "    thread_local! {{ static SHAPE: {shape_name} = {value}; }}"
+        );
+        let _ = writeln!(out, "    SHAPE.with(|shape| shape.clone())");
+        let _ = writeln!(out, "}}");
+        self.types.insert(slot, out);
+        self.key_shapes.insert(memo, name.clone());
+        Ok(format!("{name}()"))
+    }
+
+    /// B711 S4: the walk functions of `root`'s shape — `{stem}_read` and
+    /// `{stem}_write`, each a `match` over `(node, index, slot)` whose arm for
+    /// every step the shape has downcasts the place to its node's type and
+    /// lends the place the step reaches (`vilan_rt::WalkRead`).
+    fn emit_key_walk(&mut self, root: TypeId, span: Span) -> Result<String, Error> {
+        let memo = self.type_key(root);
+        if let Some(stem) = self.key_walks.get(&memo) {
+            return Ok(stem.clone());
+        }
+        let mut types = NativeShapeTypes { emitter: self };
+        let shape = vilan_core::key_shape::build(types.emitter.program, &mut types, root);
+        let mut read_arms = String::new();
+        let mut write_arms = String::new();
+        for (index, node) in shape.nodes.iter().enumerate() {
+            let rust = self.rust_type(node.handle, span)?;
+            let arm = |arms: &mut String, pattern: &str, body: String| {
+                let _ = writeln!(arms, "        ({index}, {pattern}) => {body},");
+            };
+            match node.form {
+                vilan_core::key_shape::FORM_STRUCT => {
+                    let owner = node
+                        .owner
+                        .ok_or_else(|| unsupported("a struct node with no struct", span))?;
+                    let fields: Vec<String> = self
+                        .program
+                        .structs
+                        .get(&owner)
+                        .map(|declaration| {
+                            declaration
+                                .fields
+                                .iter()
+                                .map(|field| sanitize(field.name))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (at, (field, name)) in fields.iter().zip(&node.names).enumerate() {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        arm(
+                            &mut read_arms,
+                            &format!("{at}, 0"),
+                            format!(
+                                "Some(&subject.downcast_ref::<{rust}>()?.{field} as &dyn ::std::any::Any)"
+                            ),
+                        );
+                        arm(
+                            &mut write_arms,
+                            &format!("{at}, 0"),
+                            format!(
+                                "Some(&mut subject.downcast_mut::<{rust}>()?.{field} as &mut dyn ::std::any::Any)"
+                            ),
+                        );
+                    }
+                }
+                vilan_core::key_shape::FORM_ENUM => {
+                    let owner = node
+                        .owner
+                        .ok_or_else(|| unsupported("an enum node with no enum", span))?;
+                    let arguments = match self.resolve(node.handle) {
+                        Some(Type::Enum(_, arguments)) => arguments.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (variant, (name, width)) in node.names.iter().zip(&node.widths).enumerate()
+                    {
+                        if name.is_empty() || *width == 0 {
+                            continue;
+                        }
+                        let path = self.variant_path(owner, variant, &arguments, span)?;
+                        for slot in 0..*width {
+                            let mut slots: Vec<String> =
+                                (0..slot).map(|_| "_".to_string()).collect();
+                            slots.push("__slot".to_string());
+                            if slot + 1 < *width {
+                                slots.push("..".to_string());
+                            }
+                            let pattern = format!("{path}({})", slots.join(", "));
+                            arm(
+                                &mut read_arms,
+                                &format!("{variant}, {slot}"),
+                                format!(
+                                    "match subject.downcast_ref::<{rust}>()? {{ {pattern} => Some(__slot as &dyn ::std::any::Any), _ => None }}"
+                                ),
+                            );
+                            arm(
+                                &mut write_arms,
+                                &format!("{variant}, {slot}"),
+                                format!(
+                                    "match subject.downcast_mut::<{rust}>()? {{ {pattern} => Some(__slot as &mut dyn ::std::any::Any), _ => None }}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                vilan_core::key_shape::FORM_LIST | vilan_core::key_shape::FORM_ARRAY => {
+                    arm(
+                        &mut read_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_ref::<{rust}>()?.get(value.position()?).map(|place| place as &dyn ::std::any::Any)"
+                        ),
+                    );
+                    arm(
+                        &mut write_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_mut::<{rust}>()?.get_mut(value.position()?).map(|place| place as &mut dyn ::std::any::Any)"
+                        ),
+                    );
+                }
+                vilan_core::key_shape::FORM_MAP => {
+                    let table = self
+                        .program
+                        .hash_map_struct_id
+                        .and_then(|map| self.program.structs.get(&map))
+                        .and_then(|declaration| declaration.fields.first())
+                        .map(|field| sanitize(field.name))
+                        .ok_or_else(|| unsupported("a map step into no map", span))?;
+                    arm(
+                        &mut read_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_ref::<{rust}>()?.{table}.get(value.hash()?).map(|place| place as &dyn ::std::any::Any)"
+                        ),
+                    );
+                    arm(
+                        &mut write_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_mut::<{rust}>()?.{table}.get_mut(value.hash()?).map(|place| place as &mut dyn ::std::any::Any)"
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let stem = format!("__key_walk{}", self.key_walks.len());
+        let slot = self.next_type_slot;
+        self.next_type_slot += 1;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "fn {stem}_read<'a>(node: usize, index: usize, slot: usize, subject: &'a dyn ::std::any::Any, value: &vilan_rt::StepValue) -> Option<&'a dyn ::std::any::Any> {{"
+        );
+        let _ = writeln!(out, "    match (node, index, slot) {{");
+        out.push_str(&read_arms);
+        let _ = writeln!(out, "        _ => None,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(
+            out,
+            "fn {stem}_write<'a>(node: usize, index: usize, slot: usize, subject: &'a mut dyn ::std::any::Any, value: &vilan_rt::StepValue) -> Option<&'a mut dyn ::std::any::Any> {{"
+        );
+        let _ = writeln!(out, "    match (node, index, slot) {{");
+        out.push_str(&write_arms);
+        let _ = writeln!(out, "        _ => None,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        self.types.insert(slot, out);
+        self.key_walks.insert(memo, stem.clone());
+        Ok(stem)
+    }
+
+    /// B711 S4: `forge_key<S, F>(path, nodes)` (`forge_maybe_key` when
+    /// `partial`): `Key { erased: path, __access }`, the access a walk over
+    /// `S`'s shape whose steps are the path's, each leaving from the node
+    /// `nodes` names (a missing one names no node, and misses).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the intrinsic's two types, two operands and emission state"
+    )]
+    fn forge_key(
+        &mut self,
+        root: TypeId,
+        field: TypeId,
+        path: Id,
+        nodes: Id,
+        partial: bool,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let refused = || unsupported("a key forge whose layout this backend cannot read", span);
+        let kind = if partial {
+            self.program.maybe_key_struct_id
+        } else {
+            self.program.key_struct_id
+        }
+        .ok_or_else(refused)?;
+        let key = self.ensure_struct(kind, &[root, field], span)?.name;
+        let path_id = self
+            .program
+            .structs
+            .get(&kind)
+            .and_then(|declaration| declaration.fields.first())
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(path_id, _)) => Some(*path_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let path_declaration = self
+            .program
+            .structs
+            .get(&path_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let parts = path_declaration
+            .fields
+            .first()
+            .map(|field| sanitize(field.name))
+            .ok_or_else(refused)?;
+        let step_id = path_declaration
+            .fields
+            .first()
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(_, element)) => element.first().copied(),
+                _ => None,
+            })
+            .and_then(|element| match self.resolve(element) {
+                Some(Type::Struct(step_id, _)) => Some(*step_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let step_declaration = self
+            .program
+            .structs
+            .get(&step_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let step_fields: Vec<String> = step_declaration
+            .fields
+            .iter()
+            .map(|field| sanitize(field.name))
+            .collect();
+        let [_, index, _, kind_field] = step_fields.as_slice() else {
+            return Err(refused());
+        };
+        let step_kind_id = step_declaration
+            .fields
+            .get(3)
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Enum(kind_id, _)) => Some(*kind_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let field_variant = self.variant_path(step_kind_id, 0, &[], span)?;
+        let variant_variant = self.variant_path(step_kind_id, 1, &[], span)?;
+        let position_variant = self.variant_path(step_kind_id, 2, &[], span)?;
+        let entry_variant = self.variant_path(step_kind_id, 3, &[], span)?;
+        let path_type = self.ensure_struct(path_id, &[], span)?.name;
+        let stem = self.emit_key_walk(root, span)?;
+        let root_type = self.rust_type(root, span)?;
+        let field_type = self.rust_type(field, span)?;
+        let path_text = self.expecting_nothing(|emitter| emitter.value_of(path, depth))?;
+        let nodes_text = self.expecting_nothing(|emitter| emitter.value_of(nodes, depth))?;
+        let access = if partial { "MaybeAccess" } else { "KeyAccess" };
+        Ok(format!(
+            "{{ let __path: {path_type} = {path_text}; let __nodes: Vec<usize> = {nodes_text}; \
+             let __steps: Vec<vilan_rt::WalkStep> = __path.{parts}.iter().enumerate().map(|(__at, __step)| {{ \
+             let __node = __nodes.get(__at).copied().unwrap_or(usize::MAX); \
+             match &__step.{kind_field} {{ \
+             {field_variant} => vilan_rt::WalkStep::new(__node, __step.{index}, 0, vilan_rt::StepValue::Nothing), \
+             {variant_variant}(__slot, _) => vilan_rt::WalkStep::new(__node, __step.{index}, *__slot, vilan_rt::StepValue::Nothing), \
+             {position_variant} => vilan_rt::WalkStep::new(__node, 0, 0, vilan_rt::StepValue::Position(__step.{index})), \
+             {entry_variant}(__hash) => vilan_rt::WalkStep::new(__node, 0, 0, vilan_rt::StepValue::Entry(__hash.clone())) \
+             }} }}).collect(); \
+             {key} {{ erased: __path, {KEY_ACCESS}: vilan_rt::{access}::<{root_type}, {field_type}>::walk({stem}_read, {stem}_write, __steps) }} }}"
+        ))
     }
 
     /// B711 S3b: a `MaybeKey` continuation through a key LITERAL that holds a
@@ -20893,4 +21345,38 @@ struct AccessLog {
     /// The `for` loops being walked: where each began, and the tracked
     /// bindings declared before it that its body touched.
     loops: Vec<(usize, HashSet<Id>)>,
+}
+
+/// B711 S4: this emitter's type arithmetic for a key shape
+/// (`vilan_core::key_shape`): concrete type ids, resolved under the instance's
+/// substitution, a declaration's fields and payload slots read under its
+/// arguments, and two types one when their keys are.
+struct NativeShapeTypes<'e, 'a, 'src> {
+    emitter: &'e mut Emitter<'a, 'src>,
+}
+
+impl vilan_core::key_shape::ShapeTypes for NativeShapeTypes<'_, '_, '_> {
+    type Handle = TypeId;
+
+    fn head(&mut self, handle: &TypeId) -> vilan_core::key_shape::Head<TypeId> {
+        use vilan_core::key_shape::Head;
+        let resolved = self.emitter.deeply_resolved(*handle);
+        match self.emitter.resolve(resolved).cloned() {
+            Some(Type::Struct(id, arguments)) => Head::Struct(id, arguments),
+            Some(Type::Enum(id, arguments)) => Head::Enum(id, arguments),
+            Some(Type::Array(element, length)) => {
+                Head::Array(element, self.emitter.array_length(length))
+            }
+            Some(Type::Tuple(..)) => Head::Tuple,
+            _ => Head::Other,
+        }
+    }
+
+    fn declared(&mut self, generics: &[TypeId], arguments: &[TypeId], declared: TypeId) -> TypeId {
+        self.emitter.declared_under(generics, arguments, declared)
+    }
+
+    fn key(&mut self, handle: &TypeId) -> String {
+        self.emitter.type_key(*handle)
+    }
 }

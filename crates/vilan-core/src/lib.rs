@@ -40,6 +40,7 @@ pub mod impl_select;
 pub mod incremental;
 pub mod init_order;
 pub mod interpreter;
+pub mod key_shape;
 pub mod keyword_table;
 pub mod labels;
 pub mod leak_tally;
