@@ -495,6 +495,7 @@ std/keys.md h2 places-that-may-not-be-there-maybekey
 std/keys.md h2 steps-that-hold-a-value-lists-and-maps
 std/keys.md h2 keys-from-run-time-data-anykey
 std/keys.md h2 keys-on-the-wire-and-in-stored-data
+std/keys.md h2 a-structs-fields-as-a-family-keyfieldss
 std/keys.md h2 what-a-key-does-not-reach
 std/lens.md h1 stdreactivelens-reference
 std/lens.md h2 at-a-glance

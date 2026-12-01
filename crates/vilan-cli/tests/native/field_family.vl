@@ -1,0 +1,194 @@
+// B711 S5's native twin: `Key::fields<S>()` and generic code over a family, run on
+// both backends and compared line for line. Each family key is a literal (natively
+// a literal's field projections, R11), at arity 0, 1, 2 and more, at generic
+// structs' instances, through `&mut`, a `[field_syntax]` door and a store handle.
+import std::compare::PartialEq;
+import std::debug::Debug;
+import std::display::Display;
+import std::key::KeyPath;
+import std::key::erased::AnyKey;
+import std::reactive::store::Store;
+import std::shared::Shared;
+
+[derive(Debug, PartialEq)]
+struct Meta {
+	owner: str,
+}
+
+[derive(Debug, PartialEq)]
+struct Task {
+	title: str,
+	done: bool,
+	meta: Meta,
+}
+
+[derive(Debug, PartialEq)]
+struct One {
+	only: i32,
+}
+
+[derive(Debug, PartialEq)]
+struct Empty {}
+
+[derive(Debug, PartialEq)]
+struct Pair<A> {
+	left: A,
+	right: A,
+}
+
+struct Shape {
+	at: (f64, f64),
+	name: str,
+	on_click: |i32| i32,
+}
+
+struct Node {
+	label: str,
+	children: List<Node>,
+}
+
+[derive(Storable)]
+struct Address {
+	city: str,
+	zip: str,
+}
+
+[derive(Storable)]
+struct User {
+	name: str,
+	address: Address,
+}
+
+struct Cursor<S, T> {
+	root: Shared<S>,
+	key: Key<S, T>,
+}
+
+impl Cursor<type S, type T> {
+	fun set(self, value: T) {
+		self.root.write()[self.key] = value;
+	}
+
+	[field_syntax]
+	fun at<U>(self, key: Key<T, U>): Cursor<S, U> {
+		Cursor { root = self.root, key = self.key.then(key) }
+	}
+}
+
+impl Pair<type A> {
+	fun family(): (Key<Pair<A>, A>, Key<Pair<A>, A>) {
+		Key::fields<Self>()
+	}
+}
+
+fun keys_of<A>(): (Key<Pair<A>, A>, Key<Pair<A>, A>) {
+	Key::fields<Pair<A>>()
+}
+
+fun fields_equal<S, T: (..: PartialEq)>(a: S, b: S, fields: (U in T: Key<S, U>)): bool {
+	mut same = true;
+	for key in fields {
+		if a[key] != b[key] {
+			same = false;
+		}
+	}
+	same
+}
+
+fun debug_fields<S, T: (..: Debug)>(name: str, s: S, fields: (U in T: Key<S, U>)): str {
+	mut parts: List<str> = [];
+	for key in fields {
+		parts.push(i"{key.name()}: {s[key].debug()}");
+	}
+	let joined = parts.join(", ");
+	name + " { " + joined + " }"
+}
+
+fun names<S, T: (..)>(fields: (U in T: Key<S, U>)): str {
+	mut parts: List<str> = [];
+	for key in fields {
+		parts.push(key.name());
+	}
+	parts.join(",")
+}
+
+fun erased_in_order<S, T: (..)>(sample: S, fields: (U in T: Key<S, U>)): bool {
+	let all = AnyKey<S>::all();
+	mut index: usize = 0;
+	mut same = true;
+	for key in fields {
+		if AnyKey<S>::of(key) != all[index] {
+			same = false;
+		}
+		index += 1;
+	}
+	same && index == all.len()
+}
+
+fun task(title: str, owner: str): Task {
+	Task { title, done = false, meta = Meta { owner } }
+}
+
+fun main() {
+	let fields = Key::fields<Task>();
+	print(fields.0 == Task.title);
+	print(fields.2 == Task.meta);
+	mut t = task("a", "ada");
+	t[fields.1] = true;
+	print(t.done);
+	let owner = &mut t[fields.2];
+	owner.owner = "bo";
+	print(t.meta.owner);
+	print(t[fields.2.then(Meta.owner)]);
+
+	print(fields_equal(task("a", "x"), task("a", "x"), Key::fields<Task>()));
+	print(fields_equal(task("a", "x"), task("a", "y"), Key::fields<Task>()));
+	print(fields_equal(One { only = 1 }, One { only = 2 }, Key::fields<One>()));
+	print(fields_equal(Empty {}, Empty {}, Key::fields<Empty>()));
+	print(debug_fields("Task", task("a", "x"), Key::fields<Task>()));
+	print(debug_fields("One", One { only = 3 }, Key::fields<One>()));
+	print(debug_fields("Empty", Empty {}, Key::fields<Empty>()));
+
+	let p = Pair { left = 1, right = 2 };
+	print(p[Pair<i32>::family().1]);
+	print(p[keys_of<i32>().0]);
+	print(keys_of<str>().0 == Pair.left);
+	print(
+		fields_equal(
+			Pair { left = "a", right = "b" },
+			Pair { left = "a", right = "c" },
+			Key::fields<Pair<str>>(),
+		),
+	);
+	print(debug_fields("Pair", p, Key::fields<Pair<i32>>()));
+
+	mut s = Shape { at = (1.0, 2.0), name = "s", on_click = |x| x + 1 };
+	let shape = Key::fields<Shape>();
+	s[shape.0] = (3.0, 4.0);
+	print(s.at.0);
+	print((s[shape.2])(4));
+	print(names(shape));
+	let n = Node { label = "r", children = [Node { label = "c", children = [] }] };
+	print(n[Key::fields<Node>().1].len());
+
+	print(erased_in_order(task("a", "x"), Key::fields<Task>()));
+	print(erased_in_order(One { only = 1 }, Key::fields<One>()));
+	print(erased_in_order(Empty {}, Key::fields<Empty>()));
+	print(names<KeyPath>(Key::fields<KeyPath>()) == "");
+
+	let user = Key::fields<User>();
+	let address = Key::fields<Address>();
+	let state = Shared::new(User {
+		name = "ada",
+		address = Address { city = "london", zip = "1" },
+	});
+	Cursor { root = state, key = user.1 }.at(address.0).set("paris");
+	print(state.read().address.city);
+	let store = Store::new(User {
+		name = "Alice",
+		address = Address { city = "Oslo", zip = "0150" },
+	});
+	print(store.field(user.0).get());
+	store.field(user.1).field(address.1).set("9");
+	print(store.address.zip.get());
+}

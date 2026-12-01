@@ -1,0 +1,62 @@
+// B711 S5 — a struct's fields as a typed family (proposal/struct-keys.md §3.8):
+// `Key::fields<S>()` is the tuple of `S`'s keys, each element the key literal of
+// its field. What this pins is the emission: a family is a tuple of the SAME
+// hoisted constants its literals are (`Key::fields<Task>()` beside `Task.title`
+// emits `$a` once); a `for` over a family is emitted per instance, one arm per
+// position, each reading its place through the held key (`__key_at`).
+import std::compare::PartialEq;
+import std::debug::Debug;
+import std::io::assert;
+
+[derive(Debug, PartialEq)]
+struct Meta {
+	owner: str,
+}
+
+[derive(Debug, PartialEq)]
+struct Task {
+	title: str,
+	done: bool,
+	meta: Meta,
+}
+
+[derive(Debug, PartialEq)]
+struct One {
+	only: i32,
+}
+
+[derive(PartialEq)]
+struct Empty {}
+
+fun fields_equal<S, T: (..: PartialEq)>(a: S, b: S, fields: (U in T: Key<S, U>)): bool {
+	mut same = true;
+	for key in fields {
+		if a[key] != b[key] {
+			same = false;
+		}
+	}
+	same
+}
+
+fun debug_fields<S, T: (..: Debug)>(s: S, fields: (U in T: Key<S, U>)): str {
+	mut out = "";
+	for key in fields {
+		out = out + i"{key.name()}={s[key].debug()};";
+	}
+	out
+}
+
+fun main() {
+	let fields = Key::fields<Task>();
+	assert(fields.0 == Task.title, "the family's first key is the literal");
+	mut task = Task { title = "t", done = false, meta = Meta { owner = "ada" } };
+	task[fields.1] = true;
+	print(task.done);
+	let other = Task { title = "t", done = true, meta = Meta { owner = "bo" } };
+	print(fields_equal(task, task, fields));
+	print(fields_equal(task, other, Key::fields<Task>()));
+	print(fields_equal(One { only = 1 }, One { only = 1 }, Key::fields<One>()));
+	print(fields_equal(Empty {}, Empty {}, Key::fields<Empty>()));
+	print(debug_fields(task, fields));
+	print(debug_fields(One { only = 2 }, Key::fields<One>()));
+}

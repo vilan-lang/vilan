@@ -2129,3 +2129,19 @@ module is imported, and refuse it, naming the import, where it is not.*
   positions mean the same at both ends because the contract hash covers a
   non-std struct's fields in order with their types (B525). The three are also
   `Json`, by `name()`, read back through `parse`.
+- **A struct's fields as a family (B711 S5, §3.8).** `Key::fields<S>()`, for
+  `S` a struct type written with its arguments, is the tuple of `S`'s keys in
+  declaration order, `(Key<S, F1>, .., Key<S, Fn>)`; its element at position
+  `i` IS the literal `S.f_i` (equal to it, K3, and emitted as it is). An empty
+  struct's family is the empty tuple and a one-field struct's the one-slot
+  tuple. A field `[internal]` hides is left out where it is no member, so,
+  erased in order, the family is `AnyKey<S>::all()`. Nothing declares it: the
+  compiler answers the call on the bare `Key` head, where nothing else answers
+  `Key::fields`, so it adds no member to any struct and no program that does
+  not write it changes. Generic code walks a family it is handed, typed `(U in
+  T: Key<S, U>)` with `T: (..)` (§5.9), the pack's element bound as the
+  per-field bound, and `s[key]` at each `Key<S, U>`. Refused by name: a type
+  parameter `S` (a generic body cannot type its family; it takes the family as
+  a parameter), an enum, a resource or a type holding one, an external type, a
+  tuple, a value argument, other than one type argument, and `Key::fields`
+  used as a value.

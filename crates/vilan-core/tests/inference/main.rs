@@ -32,6 +32,7 @@ mod contexts;
 mod contextual_keywords;
 mod debugging;
 mod dyn_objects;
+mod field_family;
 mod field_syntax_keys;
 mod generics;
 mod hmr;

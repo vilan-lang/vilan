@@ -14038,6 +14038,35 @@ fn b711_s4_any_keys_read_the_same_on_both_backends() {
     }
 }
 
+/// B711 S5: `Key::fields<S>()`, a struct's field family, on both backends —
+/// each element the literal of its field (natively a literal's projections,
+/// R11), field-wise equality and a debug printer written once over a family at
+/// arity 0, 1, 2 and more and at generic structs' instances, tuple, closure and
+/// recursive fields, the family erased against `AnyKey<S>::all()`, and family
+/// keys through `&mut`, a `[field_syntax]` door and a store handle
+/// (`field_family.vl`); and the corpus program `field-family.vl`.
+#[test]
+fn b711_s5_field_families_read_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_field_family.vl"),
+        include_str!("native/field_family.vl"),
+    )
+    .expect("write the probe program");
+    let programs = vec!["native_probe_field_family.vl", "field-family.vl"];
+    let verdicts = legs_in_parallel("field-family", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: a struct's field family and generic code over it must read the same \
+             on both backends"
+        );
+    }
+}
+
 /// B711 S2b: the store handles' `[field_syntax]` door on both backends — a
 /// chain, a PATH key (one slot, one identity and the same wakes as the chain of
 /// its steps), a `StoreSome` through an enum payload and through an `Option`, a

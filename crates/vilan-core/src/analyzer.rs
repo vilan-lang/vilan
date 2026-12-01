@@ -6901,6 +6901,10 @@ pub struct Analyzer<'src> {
     /// by its entity, to the bracket it hashes. Generated code: the call is
     /// exempt from the trait-scope rule, since the author wrote no `hash()`.
     key_entry_hashes: HashMap<Id, Id>,
+    /// B711 S5: the static accessors `Key::fields` that name a struct's field
+    /// family — the call they subject becomes the tuple of the struct's keys
+    /// ([`Analyzer::resolve_key_family_call`]).
+    key_family_accessors: HashSet<Id>,
     /// The std `Callable` marker (B340), resolved by identity from
     /// `std::operators` after loading. `x(args)` on a receiver whose type
     /// implements it resolves as the method `call`; keyed on the real std
@@ -8926,6 +8930,7 @@ impl<'src> Analyzer<'src> {
             maybe_key_struct_id: None,
             unsettled_key_literals: Vec::new(),
             key_entry_hashes: HashMap::default(),
+            key_family_accessors: HashSet::default(),
             lift_trait_id: None,
             callable_trait_id: None,
             hmr_stash_fn_id: None,
@@ -60404,6 +60409,10 @@ impl<'src> Analyzer<'src> {
         if !self.expr_id_to_expr_map.contains_key(&subject_id) {
             return Resolution::Deferred;
         }
+        // B711 S5: `Key::fields<S>()` is the tuple of `S`'s keys.
+        if self.key_family_accessors.contains(&subject_id) {
+            return self.resolve_key_family_call(constraint);
+        }
         // `Trait::member(receiver, ..)` (B57 §3.1): the accessor holds the
         // TRAIT's declaration; which implementation actually runs is the
         // receiver's to decide, so re-point before the subject is typed.
@@ -72187,6 +72196,162 @@ impl<'src> Analyzer<'src> {
         Type::Struct(kind, vec![root_type, field_type])
     }
 
+    /// B711 S5: `Key::fields<S>()` — the struct `S`'s FIELD FAMILY, the
+    /// tuple of its keys in declaration order, `(Key<S, F1>, .., Key<S, Fn>)`
+    /// (`proposal/struct-keys.md` §3.8). Each element IS the literal `S.f`:
+    /// the call's entity becomes an `Expr::Tuple` of minted key literals, so
+    /// every emitter builds them as it builds a written one (one hoisted
+    /// constant per path on JS, a literal's access natively, R11) and a
+    /// program that never asks pays nothing. A field std labels `[internal]`
+    /// is left out where it is no member, as `S.x` refuses it there.
+    ///
+    /// `S` is written with its arguments, as any type argument is: the
+    /// family of `Pair<i32>`. A type parameter, an enum, an external type and
+    /// a resource are refused by name — the first because the family's TYPE
+    /// is not known while a generic body is checked: generic code takes the
+    /// family as a parameter, `fields: (U in T: Key<S, U>)`.
+    fn resolve_key_family_call(&mut self, constraint: &CallSubjectConstraint) -> Resolution {
+        let call_id = constraint.call_id;
+        let span = **self.span_map.get(&call_id).unwrap_or(&&EMPTY_SPAN);
+        let refuse = |this: &mut Self, msg: String| {
+            this.diagnostics.push(Error {
+                trace: Vec::new(),
+                note: None,
+                span,
+                msg,
+            });
+            this.expr_id_to_expr_map.insert(call_id, Expr::Error);
+            Resolution::Failed
+        };
+        let [root_type_id] = constraint.generic_argument_ids.as_slice() else {
+            return refuse(
+                self,
+                format!(
+                    "`Key::fields` takes one type argument, the struct whose fields it lists, \
+                     and was given {}: write `Key::fields<Task>()`",
+                    constraint.generic_argument_ids.len()
+                ),
+            );
+        };
+        let root_type_id = *root_type_id;
+        if !constraint.argument_ids.is_empty() {
+            return refuse(
+                self,
+                "`Key::fields<S>()` takes no arguments: the struct is its type argument"
+                    .to_string(),
+            );
+        }
+        let Some(key_struct_id) = self.key_struct_id else {
+            return Resolution::Failed;
+        };
+        let root_type = root_type_id.get_type(self);
+        let root_name = self.pretty_print_type(&root_type, &HashMap::default());
+        let (root, arguments) = match &root_type {
+            Type::Unresolved => return Resolution::Deferred,
+            // Reported where the argument was written.
+            Type::Unknown => {
+                self.expr_id_to_expr_map.insert(call_id, Expr::Error);
+                return Resolution::Failed;
+            }
+            Type::Struct(root, arguments)
+                if self
+                    .structs
+                    .get(root)
+                    .is_some_and(|struct_| !struct_.external)
+                    && self.primitive_struct_ids.get("HashMap") != Some(root) =>
+            {
+                (*root, arguments.clone())
+            }
+            Type::Generic(_) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` is a type parameter, and the \
+                         type of its field family is not known while a generic body is checked. \
+                         Take the family as a parameter, `fields: (U in T: Key<{root_name}, U>)` \
+                         with `T: (..)`, and pass `Key::fields<Task>()` where the struct is known"
+                    ),
+                );
+            }
+            Type::Enum(..) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` is an enum, and a field \
+                         family lists a struct's fields; a key reaches a variant's payload with \
+                         a variant step (`S.x::Variant`)"
+                    ),
+                );
+            }
+            _ => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` has no fields a key can \
+                         name; a field family lists the fields of a struct the program or a \
+                         library declares"
+                    ),
+                );
+            }
+        };
+        let (generics, field_count, resource) = {
+            let struct_ = &self.structs[&root];
+            (
+                struct_.generic_parameter_constraint_ids.len(),
+                struct_.fields.len(),
+                struct_.resource,
+            )
+        };
+        // A generic struct written without its arguments is refused where
+        // the type argument is written (`Pair` takes 1 type argument).
+        if generics != arguments.len() {
+            self.expr_id_to_expr_map.insert(call_id, Expr::Error);
+            return Resolution::Failed;
+        }
+        if resource || self.type_is_resource(root_type_id) {
+            return refuse(
+                self,
+                format!(
+                    "`Key::fields<{root_name}>()`: `{root_name}` is a resource, and a key cannot \
+                     reach into a resource's fields: a resource is moved, never copied, and a \
+                     key's place reads by copy"
+                ),
+            );
+        }
+        let expected = Type::Struct(key_struct_id, vec![root_type_id, root_type_id]);
+        let scope_id = self.expr_id_to_scope_id_map.get(&call_id).copied();
+        let mut element_ids = Vec::with_capacity(field_count);
+        let mut element_types = Vec::with_capacity(field_count);
+        for index in 0..field_count {
+            if self.internal_field_hidden(root, index, call_id).is_some() {
+                continue;
+            }
+            let steps = vec![KeyLiteralStep::Field(root, index)];
+            let key_type = self.key_literal_type(&steps, &expected, &HashMap::default());
+            if matches!(key_type, Type::Unresolved) {
+                return Resolution::Deferred;
+            }
+            let key_type = key_type.get_type_id(self);
+            let element_id = self.new_entity_id();
+            self.span_map.insert(element_id, self.span_map[&call_id]);
+            if let Some(scope_id) = scope_id {
+                self.expr_id_to_scope_id_map.insert(element_id, scope_id);
+            }
+            self.expr_id_to_expr_map
+                .insert(element_id, Expr::Key(steps));
+            self.expr_id_to_type_id_map.insert(element_id, key_type);
+            self.resolved_types.insert(element_id, key_type);
+            element_ids.push(element_id);
+            element_types.push(key_type);
+        }
+        let family_type = Type::Tuple(element_types, TupleLabels::NONE).get_type_id(self);
+        self.expr_id_to_expr_map
+            .insert(call_id, Expr::Tuple(element_ids));
+        self.expr_id_to_type_id_map.insert(call_id, family_type);
+        self.resolved_types.insert(call_id, family_type);
+        Resolution::Resolved
+    }
+
     /// B711: `subject[key]` — a struct field reached through a `Key<S, F>`
     /// (`proposal/struct-keys.md` §3.2). The subject is any value of the key's
     /// struct type `S` (a view of one too, and a type parameter `S` the key is
@@ -75533,6 +75698,33 @@ impl<'src> Analyzer<'src> {
                                 },
                                 id,
                             );
+                        }
+                        // B711 S5: `Key::fields<S>()`, a struct's field
+                        // family. Nothing declares it: it is answered at the
+                        // call, which becomes the tuple of `S`'s keys
+                        // ([`Self::resolve_key_family_call`]). Reached only
+                        // where nothing else answers `Key::fields`.
+                        None if member_name == "fields"
+                            && matches!(&subject_type, Type::Struct(key, arguments)
+                                if Some(*key) == self.key_struct_id && arguments.is_empty()) =>
+                        {
+                            self.expr_id_to_expr_map.insert(id, Expr::Error);
+                            if self.call_subject_ids.contains(&id) {
+                                self.key_family_accessors.insert(id);
+                            } else {
+                                self.push_anchored(
+                                    Error {
+                                        trace: Vec::new(),
+                                        note: None,
+                                        span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
+                                        msg: "`Key::fields` is no function value: a struct's \
+                                              field family is answered where it is called, \
+                                              `Key::fields<Task>()`"
+                                            .to_string(),
+                                    },
+                                    id,
+                                );
+                            }
                         }
                         None => {
                             let subject_str =
