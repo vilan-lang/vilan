@@ -2086,8 +2086,8 @@ one calls one accessor per literal SHAPE (`Doc.tags[1]` and `Doc.tags[i]`
 share it) with the step values as arguments, testing a list's length or
 looking the hash up in the map's table before it descends; natively such a
 literal carries one shared allocation holding its two projections, which
-capture the position or the hash. Keys parsed from run-time data are a later
-stage.*
+capture the position or the hash. Keys from run-time data are `AnyKey`,
+below.*
 
 *`Debug`: `Key`, `KeyPath`, `KeyStep` and `TupleKey` implement it, so
 `[derive(Debug)]` takes a struct holding one. A key debugs as it is written,
@@ -2097,5 +2097,35 @@ stage.*
 natively reaches its element through `Any` (`t.tuple_ref::<U>(k)` /
 `tuple_mut`): one match on the position and one type-id comparison, since a key
 minted for `T` also indexes every tuple mapped from `T` and no single typed
-accessor fits it. `[derive(Json)]` and `[derive(Wire)]` refuse a struct with a
-key field (a key's encoding is a later stage).*
+accessor fits it. A key's encodings are `std::key::erased`'s (below):
+`[derive(Json)]` and `[derive(Wire)]` take a struct with a key field where that
+module is imported, and refuse it, naming the import, where it is not.*
+
+- **Keys from run-time data (B711 S4, §3.6).** `AnyKey<S>`
+  (`std::key::erased`, imported by name) is a path known to name a place of `S`,
+  with no static field type. `AnyKey<S>::parse(text)` reads exactly the text
+  `KeyPath::name` writes and answers `None` for any other, so its result's
+  `name()` is `text`; an entry step reads back from the JSON text of its key's
+  `Hash` (R5: the step IS the hash) under every key type, a hand-written
+  `Hashable`'s number as a derived one's JSON text; the one spelling two
+  hashes share (`null`, a `NaN`'s and an infinity's) is refused.
+  `AnyKey<S>::all()` lists the fields of `S` in declaration order (none for a
+  root that is not a struct); `of(key)` erases a typed key. `any.typed<F>()` is
+  the `Key<S, F>` of a TOTAL path ending at an `F`, and `maybe_typed<F>()` the
+  `MaybeKey<S, F>` of any path ending at an `F`; each equals the literal of its
+  path (K3) and is usable wherever a key is. A step `[internal]` hides, a
+  resource, an external type and a tuple are no places of `S` here as they are
+  none of a literal's. The root and field types are read at each instance, so
+  generic code over `T` and `F` builds on both backends.
+- **On the wire, by index; in stored data, by name (§4).** With the module
+  imported, `Key`, `MaybeKey` and `AnyKey` are `Wire`: a key narrates as a list
+  of steps, each a list led by its kind (`[0, field]`, `[1, variant, slot]`,
+  `[2, position]`, `[3, "hash as JSON"]`), and no owner or name rides. A decode
+  is untrusted input: each step is checked against `S` (the owners and names are
+  read back from `S`'s declarations), a `Key<S, F>` must be total and end at an
+  `F`, a `MaybeKey<S, F>` end at an `F`; anything else is a decode error. A
+  position rides the `i32` lane, so one at or past 2^31 - 1 is written as `-1`
+  and fails its decode rather than wrapping into another position. The
+  positions mean the same at both ends because the contract hash covers a
+  non-std struct's fields in order with their types (B525). The three are also
+  `Json`, by `name()`, read back through `parse`.

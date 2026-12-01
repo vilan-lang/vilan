@@ -20,6 +20,8 @@
 //! emitter writes the plain field chain (`s.meta.owner`), as the JS emitter
 //! does.
 
+use std::any::Any;
+use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -168,6 +170,152 @@ impl<S: 'static, M: 'static, F: 'static> Reach<S, F> for Then<KeyAccess<S, M>, K
 
     fn reach_mut<'a>(&self, subject: &'a mut S) -> &'a mut F {
         self.next.reach_mut(self.first.reach_mut(subject))
+    }
+}
+
+// --- B711 S4: a key's access from run-time data -------------------------------
+
+/// The value a step of a key read from run-time data holds (B711 S4,
+/// `std::key::erased`): a position's index, an entry's `Hash`, or nothing for
+/// a field or a variant step, whose place the step's own numbers name.
+#[derive(Clone, Debug)]
+pub enum StepValue {
+    Nothing,
+    Position(usize),
+    Entry(crate::Hash),
+}
+
+impl StepValue {
+    /// A position step's index.
+    pub fn position(&self) -> Option<usize> {
+        match self {
+            StepValue::Position(at) => Some(*at),
+            _ => None,
+        }
+    }
+
+    /// An entry step's `Hash`.
+    pub fn hash(&self) -> Option<&crate::Hash> {
+        match self {
+            StepValue::Entry(hash) => Some(hash),
+            _ => None,
+        }
+    }
+}
+
+/// One step of a key's walk over a root type's SHAPE: the shape node it
+/// leaves from, the step's numbers there (a field's index; a variant's index
+/// and payload slot), and the value it holds.
+#[derive(Clone, Debug)]
+pub struct WalkStep {
+    node: usize,
+    index: usize,
+    slot: usize,
+    value: StepValue,
+}
+
+impl WalkStep {
+    pub fn new(node: usize, index: usize, slot: usize, value: StepValue) -> Self {
+        WalkStep {
+            node,
+            index,
+            slot,
+            value,
+        }
+    }
+}
+
+/// A root type's steps, read: the emitter writes one per root type a program
+/// reads keys of from run-time data, a `match` over `(node, index, slot)`
+/// whose every arm downcasts the place it leaves from to that node's type and
+/// lends the place the step reaches, or misses. A step the shape does not
+/// have misses too.
+pub type WalkRead = for<'a> fn(usize, usize, usize, &'a dyn Any, &StepValue) -> Option<&'a dyn Any>;
+
+/// [`WalkRead`]'s `&mut` twin.
+pub type WalkWrite =
+    for<'a> fn(usize, usize, usize, &'a mut dyn Any, &StepValue) -> Option<&'a mut dyn Any>;
+
+/// The access of a key read from run-time data (`AnyKey::typed`,
+/// `MaybeKey`'s and `Key`'s `Wire` decode), ruling R11: the key carries it
+/// as it carries a composition's. Its steps go place by place through the
+/// root type's shape as `&dyn Any`, and the place reached is downcast to
+/// `F`. std checked the path against the shape and its end against `F`
+/// before it built one, so a total key's walk reaches its place; the
+/// downcasts are the type check safe Rust asks for, not a second judgement.
+struct Walk<S, F> {
+    read: WalkRead,
+    write: WalkWrite,
+    steps: Vec<WalkStep>,
+    marker: PhantomData<fn(&S) -> &F>,
+}
+
+impl<S: 'static, F: 'static> Walk<S, F> {
+    fn new(read: WalkRead, write: WalkWrite, steps: Vec<WalkStep>) -> Self {
+        COMPOSITIONS_MINTED.fetch_add(1, Ordering::Relaxed);
+        Walk {
+            read,
+            write,
+            steps,
+            marker: PhantomData,
+        }
+    }
+}
+
+/// Released as a composition is, for the leak gate.
+impl<S, F> Drop for Walk<S, F> {
+    fn drop(&mut self) {
+        COMPOSITIONS_RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<S: 'static, F: 'static> Probe<S, F> for Walk<S, F> {
+    fn probe<'a>(&self, subject: &'a S) -> Option<&'a F> {
+        let mut place: &'a dyn Any = subject;
+        for step in &self.steps {
+            place = (self.read)(step.node, step.index, step.slot, place, &step.value)?;
+        }
+        place.downcast_ref::<F>()
+    }
+
+    fn probe_mut<'a>(&self, subject: &'a mut S) -> Option<&'a mut F> {
+        let mut place: &'a mut dyn Any = subject;
+        for step in &self.steps {
+            place = (self.write)(step.node, step.index, step.slot, place, &step.value)?;
+        }
+        place.downcast_mut::<F>()
+    }
+}
+
+/// A TOTAL key's walk: every step a field step std checked, so it always
+/// reaches its place. A key a failed decode answered in place of one
+/// (`std::key::erased`'s `refused()`, which the decode discards) is the one
+/// that does not, and says so.
+impl<S: 'static, F: 'static> Reach<S, F> for Walk<S, F> {
+    fn reach<'a>(&self, subject: &'a S) -> &'a F {
+        self.probe(subject)
+            .expect("a key a failed decode answered was used: its decode reported the failure")
+    }
+
+    fn reach_mut<'a>(&self, subject: &'a mut S) -> &'a mut F {
+        self.probe_mut(subject)
+            .expect("a key a failed decode answered was used: its decode reported the failure")
+    }
+}
+
+impl<S: 'static, F: 'static> KeyAccess<S, F> {
+    /// B711 S4: the access of a total key read from run-time data, walking
+    /// the root type's shape. One shared allocation, counted with the
+    /// compositions for the leak gate.
+    pub fn walk(read: WalkRead, write: WalkWrite, steps: Vec<WalkStep>) -> Self {
+        KeyAccess::Composed(Rc::new(Walk::<S, F>::new(read, write, steps)))
+    }
+}
+
+impl<S: 'static, F: 'static> MaybeAccess<S, F> {
+    /// B711 S4: [`KeyAccess::walk`]'s partial twin.
+    pub fn walk(read: WalkRead, write: WalkWrite, steps: Vec<WalkStep>) -> Self {
+        MaybeAccess::Composed(Rc::new(Walk::<S, F>::new(read, write, steps)))
     }
 }
 

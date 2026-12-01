@@ -50,8 +50,8 @@ pub mod url;
 pub mod ws;
 
 pub use key::{
-    KeyAccess, KeyHeld, MaybeAccess, MaybeKeyHeld, key_mut, key_ref, maybe_change, maybe_get,
-    maybe_put, maybe_view,
+    KeyAccess, KeyHeld, MaybeAccess, MaybeKeyHeld, StepValue, WalkRead, WalkStep, WalkWrite,
+    key_mut, key_ref, maybe_change, maybe_get, maybe_put, maybe_view,
 };
 
 // ---------------------------------------------------------------- strings ---

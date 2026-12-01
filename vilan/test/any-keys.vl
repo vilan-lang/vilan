@@ -1,0 +1,38 @@
+// B711 S4 — keys from run-time data and keys on the wire (proposal/struct-keys.md
+// §3.6, §4): `AnyKey<S>` read back from the text `name()` writes, turned back into
+// the typed key of its path, and put on the wire by step index. What this pins is
+// the emission: `shape_of<Task>()` is ONE hoisted constant per root type (the shape
+// `AnyKey<Task>::parse` and the decode walk), `node_of<Task, str>()` is a number, and
+// the key `typed` answers is the checked path itself (`[path]`), with no accessor of
+// its own — a subscript through it walks the path as any held key's does.
+import std::io::assert;
+import std::json::{ decode_json, encode_json };
+import std::key::erased::AnyKey;
+
+struct Meta {
+	owner: str,
+	stars: i32,
+}
+
+struct Task {
+	title: str,
+	meta: Meta,
+	tags: List<str>,
+}
+
+fun main() {
+	mut task = Task { title = "t", meta = Meta { owner = "ada", stars = 1 }, tags = ["a", "b"] };
+	let owner = AnyKey<Task>::parse("meta.owner").unwrap().typed<str>().unwrap();
+	assert(owner == Task.meta.owner, "the typed key is the literal");
+	task[owner] = "bo";
+	print(task.meta.owner);
+	print(AnyKey<Task>::parse("meta.stars").unwrap().typed<str>() is None);
+	print(AnyKey<Task>::parse("tags[1]").unwrap().maybe_typed<str>().unwrap().get(&task));
+	print(AnyKey<Task>::all().map(|key| key.name()));
+	print(encode_json(Task.meta.stars));
+	let back: Key<Task, i32> = decode_json("[[0,1],[0,1]]").unwrap();
+	task[back] += 1;
+	print(task.meta.stars);
+	let refused: Result<Key<Task, i32>, str> = decode_json("[[0,1],[0,0]]");
+	print(refused);
+}

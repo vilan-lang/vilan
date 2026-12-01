@@ -1,0 +1,106 @@
+// B711 S4 — the native twin of two `any_keys.rs` pins: an entry under a key type
+// the program declares reads back whatever kind of `Hash` its `Hashable` answers,
+// and a position the wire's `i32` lane cannot carry fails its decode rather than
+// arriving as a key to another position.
+import std::binary::{ decode_binary, encode_binary };
+import std::hash::{ Hash, Hashable };
+import std::hash_map::HashMap;
+import std::json::{ decode_json, encode_json };
+import std::key::erased::AnyKey;
+
+struct Id {
+	n: i32,
+}
+
+impl Id with Hashable {
+	fun hash(self): Hash {
+		self.n.hash()
+	}
+}
+
+[derive(Hashable)]
+enum Color {
+	Red,
+	Green,
+	Mix(i32, str),
+}
+
+struct Maps {
+	by_id: HashMap<Id, str>,
+	by_color: HashMap<Color, str>,
+	by_opt: HashMap<Option<i32>, str>,
+	tags: List<str>,
+}
+
+fun read(maps: &Maps, text: str): str {
+	match AnyKey<Maps>::parse(text) {
+		Some(let key) => match key.maybe_typed<str>() {
+			Some(let typed) => {
+				let wire: MaybeKey<Maps, str> = decode_json(encode_json(typed)).unwrap();
+				match wire.get(maps) {
+					Some(let value) => value,
+					None => "nothing there",
+				}
+			},
+			None => "not a str",
+		},
+		None => "refused",
+	}
+}
+
+fun decoded(text: str): str {
+	let key: Result<MaybeKey<Maps, str>, str> = decode_json(text);
+	match key {
+		Ok(let key) => key.name(),
+		Err(let reason) => reason,
+	}
+}
+
+fun main() {
+	mut by_id: HashMap<Id, str> = HashMap::new();
+	by_id.insert(Id { n = 7 }, "seven");
+	mut by_color: HashMap<Color, str> = HashMap::new();
+	by_color.insert(Color::Green, "green");
+	by_color.insert(Color::Mix(1, "x"), "mix");
+	mut by_opt: HashMap<Option<i32>, str> = HashMap::new();
+	by_opt.insert(Some(1), "one");
+	by_opt.insert(None, "none");
+	let maps = Maps { by_id, by_color, by_opt, tags = ["a", "b"] };
+	let names = [
+		Maps.by_id[Id { n = 7 }].name(),
+		Maps.by_color[Color::Green].name(),
+		Maps.by_color[Color::Mix(1, "x")].name(),
+		Maps.by_opt[Some(1)].name(),
+	];
+	for text in names {
+		print(i"{text} -> {read(&maps, text)}");
+	}
+	for text in [
+		"by_opt[\"[1]\"]",
+		"by_id[8]",
+		"by_id[\"7\"]",
+		"by_color[0]",
+		"by_id[null]",
+		"by_color[null]",
+		"by_opt[null]",
+	] {
+		print(i"{text} -> {read(&maps, text)}");
+	}
+
+	// A position past the wire's lane.
+	let far: usize = 4294967297;
+	let edge: usize = 2147483647;
+	let last: usize = 2147483646;
+	print(Maps.tags[far].name());
+	print(encode_json(Maps.tags[far]));
+	print(encode_json(Maps.tags[edge]));
+	print(encode_json(Maps.tags[last]));
+	print(decoded(encode_json(Maps.tags[far])));
+	print(decoded(encode_json(Maps.tags[last])));
+	let bytes: Result<MaybeKey<Maps, str>, str> = decode_binary(encode_binary(Maps.tags[far]));
+	print(bytes is Err(_));
+	print(decoded("[[0,3],[2,2147483647]]"));
+	print(decoded("[[0,3],[2,4294967297]]"));
+	print(decoded("[[0,3],[2,1]]"));
+	print(AnyKey<Maps>::parse("tags[4294967297]") is Some(_));
+}

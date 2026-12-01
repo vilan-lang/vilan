@@ -66,6 +66,7 @@ macro_rules! corpus_manifest {
     ($tests:ident) => {
         $tests! {
             adapt => "adapt.vl",
+            any_keys => "any-keys.vl",
             arena => "arena.vl",
             asset_bundle => "asset_bundle.vl",
             async_await => "async-await.vl",

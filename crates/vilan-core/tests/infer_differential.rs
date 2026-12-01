@@ -166,6 +166,7 @@ fn compare(program: &str) -> Compared {
 /// check is free, and it names the program that moved instead of reporting a
 /// number that got smaller.
 const FOLDS: &[&str] = &[
+    "any-keys.vl",
     "arena.vl",
     "b735.vl",
     "backed-enum-keys.vl",
