@@ -226,15 +226,15 @@ function open(self, opener) {
 }
 function close(self, closer) {
 	self[0] = self[0] + closer;
-	const $T = __list_pop(self[2]);
-	let $U = null;
-	if ($T[0] === 0) {
-		const saved = $T[1];
-		$U = saved;
+	const $U = __list_pop(self[2]);
+	let $V = null;
+	if ($U[0] === 0) {
+		const saved = $U[1];
+		$V = saved;
 	} else {
-		$U = false;
+		$V = false;
 	}
-	self[1] = $U;
+	self[1] = $V;
 }
 function result(self) {
 	return self[0];
@@ -257,42 +257,42 @@ function new3(root) {
 	return [ stack, [ 1 ], [  ] ];
 }
 function ok(self) {
-	const $Z = self[1];
-	let $aa = null;
-	if ($Z[0] === 0) {
-		const _reason = $Z[1];
-		$aa = false;
+	const $aa = self[1];
+	let $ab = null;
+	if ($aa[0] === 0) {
+		const _reason = $aa[1];
+		$ab = false;
 	} else {
-		$aa = true;
+		$ab = true;
 	}
-	return $aa;
+	return $ab;
 }
 function report(self, reason) {
-	const $X = self[1];
-	let $Y = null;
-	if ($X[0] === 0) {
-		const _first = $X[1];
-		$Y = undefined;
+	const $Y = self[1];
+	let $Z = null;
+	if ($Y[0] === 0) {
+		const _first = $Y[1];
+		$Z = undefined;
 	} else {
 		self[1] = [ 0, reason ];
-		$Y = undefined;
+		$Z = undefined;
 	}
-	return $Y;
+	return $Z;
 }
 function take(self) {
 	if (!(ok(self))) {
 		return JSON.parse("null");
 	}
-	const $ab = __list_pop(self[0]);
-	let $ac = null;
-	if ($ab[0] === 0) {
-		const value2 = $ab[1];
-		$ac = value2;
+	const $ac = __list_pop(self[0]);
+	let $ad = null;
+	if ($ac[0] === 0) {
+		const value2 = $ac[1];
+		$ad = value2;
 	} else {
 		report(self, "unexpected end of document");
-		$ac = JSON.parse("null");
+		$ad = JSON.parse("null");
 	}
-	return $ac;
+	return $ad;
 }
 function expect(self, value2, wanted, name3) {
 	if (!(ok(self))) {
@@ -308,16 +308,16 @@ function expect_integer(self, value2, signed) {
 	if (!(expect(self, value2, "number", "a number"))) {
 		return false;
 	}
-	const $ah = integer_lane_failure(value2, signed);
-	let $ai = null;
-	if ($ah[0] === 0) {
-		const reason = $ah[1];
+	const $ai = integer_lane_failure(value2, signed);
+	let $aj = null;
+	if ($ai[0] === 0) {
+		const reason = $ai[1];
 		report(self, reason);
-		$ai = false;
+		$aj = false;
 	} else {
-		$ai = true;
+		$aj = true;
 	}
-	return $ai;
+	return $aj;
 }
 function integer_lane_failure(value2, signed) {
 	const number = Number(value2);
@@ -330,26 +330,26 @@ function integer_lane_failure(value2, signed) {
 	return [ 1 ];
 }
 function found_kind(value2) {
-	const $ad = __json_kind(value2);
-	let $ae = null;
-	if ($ad === "null") {
-		$ae = "null";
-	} else if ($ad === "boolean") {
-		$ae = "a boolean";
-	} else if ($ad === "number") {
-		$ae = "a number";
-	} else if ($ad === "string") {
-		$ae = "a string";
-	} else if ($ad === "array") {
-		$ae = "an array";
+	const $ae = __json_kind(value2);
+	let $af = null;
+	if ($ae === "null") {
+		$af = "null";
+	} else if ($ae === "boolean") {
+		$af = "a boolean";
+	} else if ($ae === "number") {
+		$af = "a number";
+	} else if ($ae === "string") {
+		$af = "a string";
+	} else if ($ae === "array") {
+		$af = "an array";
 	} else {
-		$ae = "an object";
+		$af = "an object";
 	}
-	return $ae;
+	return $af;
 }
 function begin_list2(self) {
 	const subject = take(self);
-	let $af = null;
+	let $ag = null;
 	if (expect(self, subject, "array", "an array")) {
 		const elements = subject;
 		self[2].push(self[0].length);
@@ -358,46 +358,46 @@ function begin_list2(self) {
 			index = index - 1;
 			self[0].push(__clone(__at(elements, index, "std/src/json.vl:669:21")));
 		}
-		$af = as_i32(elements.length);
+		$ag = as_i32(elements.length);
 	} else {
-		$af = 0;
+		$ag = 0;
 	}
-	return $af;
+	return $ag;
 }
 function end_list2(self) {
-	const $am = __list_pop(self[2]);
-	let $an = null;
-	if ($am[0] === 0) {
-		const mark = $am[1];
+	const $an = __list_pop(self[2]);
+	let $ao = null;
+	if ($an[0] === 0) {
+		const mark = $an[1];
 		if (ok(self) && self[0].length > mark) {
 			const unread = self[0].length - mark;
 			report(self, "a list had " + unread + " element(s) left unread");
 		}
-		$an = undefined;
+		$ao = undefined;
 	} else {
-		$an = undefined;
+		$ao = undefined;
 	}
-	return $an;
+	return $ao;
 }
 function str_value2(self) {
 	const value2 = take(self);
-	let $al = null;
+	let $am = null;
 	if (expect(self, value2, "string", "a string")) {
-		$al = String(value2);
+		$am = String(value2);
 	} else {
-		$al = "";
+		$am = "";
 	}
-	return $al;
+	return $am;
 }
 function i32_value2(self) {
 	const value2 = take(self);
-	let $aj = null;
+	let $ak = null;
 	if (expect_integer(self, value2, true)) {
-		$aj = Number(value2);
+		$ak = Number(value2);
 	} else {
-		$aj = 0;
+		$ak = 0;
 	}
-	return $aj;
+	return $ak;
 }
 function fail(self, reason) {
 	report(self, reason);
@@ -406,17 +406,17 @@ function failed(self) {
 	return __clone(self[1]);
 }
 function opened_reader(text) {
-	const $V = __try_parse_json(text);
-	let $W = null;
-	if ($V[0] === 0) {
-		const root = $V[1];
-		$W = new3(root);
+	const $W = __try_parse_json(text);
+	let $X = null;
+	if ($W[0] === 0) {
+		const root = $W[1];
+		$X = new3(root);
 	} else {
 		let reader = new3(JSON.parse("null"));
 		report(reader, "malformed JSON");
-		$W = reader;
+		$X = reader;
 	}
-	return $W;
+	return $X;
 }
 function name(self) {
 	let name3 = "";
@@ -770,6 +770,15 @@ function hash_of_text(text) {
 	}
 	return $h;
 }
+function wire_position(index) {
+	let $T = null;
+	if (index < WIRE_POSITIONS) {
+		$T = as_i32(index);
+	} else {
+		$T = -(1);
+	}
+	return $T;
+}
 function refused() {
 	return [ [ [ "", 4294967295, "", [ 2 ] ] ] ];
 }
@@ -786,13 +795,13 @@ function fold_unsigned(value2, modulus) {
 }
 function saturate_unsigned(value2) {
 	const truncated = Math.trunc(value2);
-	let $aq = null;
+	let $ar = null;
 	if (truncated > 0) {
-		$aq = truncated;
+		$ar = truncated;
 	} else {
-		$aq = 0;
+		$ar = 0;
 	}
-	return $aq;
+	return $ar;
 }
 function fold_signed(value2, modulus, half) {
 	const wrapped = fold_unsigned(value2, modulus);
@@ -934,7 +943,7 @@ function describe_path(path2, serializer) {
 		} else if ($R[0] === 2) {
 			begin_list(serializer, 2);
 			i32_value(serializer, 2);
-			describe(step[1], serializer);
+			i32_value(serializer, wire_position(step[1]));
 			$S = undefined;
 		} else {
 			const hash = $R[1];
@@ -959,52 +968,53 @@ function encode_json(value2) {
 function rebuild_step(node, deserializer) {
 	const length = begin_list2(deserializer);
 	const kind = i32_value2(deserializer);
-	let $ak = null;
+	let $al = null;
 	if (kind === 1) {
-		$ak = 3;
+		$al = 3;
 	} else {
-		$ak = 2;
+		$al = 2;
 	}
-	const expected = $ak;
+	const expected = $al;
 	if (length !== expected || kind < 0 || kind > 3) {
 		return [ 1 ];
 	}
 	if (kind === 3) {
 		const text = str_value2(deserializer);
 		end_list2(deserializer);
-		const $ao = hash_of_text(text);
-		if ($ao[0] === 1) {
-			return $ao;
+		const $ap = hash_of_text(text);
+		if ($ap[0] === 1) {
+			return $ap;
 		}
-		const hash = $ao[1];
+		const hash = $ap[1];
 		if (node[0] !== FORM_MAP || !(hash_fits(node[5], hash)) || JSON.stringify(hash) !== text) {
 			return [ 1 ];
 		}
 		return [ 0, [ "", 0, "", [ 3, hash ] ] ];
 	}
 	const first = i32_value2(deserializer);
-	let $ap = null;
+	let $aq = null;
 	if (kind === 1) {
-		$ap = i32_value2(deserializer);
+		$aq = i32_value2(deserializer);
 	} else {
-		$ap = 0;
+		$aq = 0;
 	}
-	const second = $ap;
+	const second = $aq;
 	end_list2(deserializer);
 	if (first < 0 || second < 0) {
 		return [ 1 ];
 	}
 	const index = as_usize(first);
 	if (kind === 2) {
-		if (node[0] === FORM_LIST || node[0] === FORM_ARRAY && index < node[5]) {
+		const held = node[0] === FORM_LIST || node[0] === FORM_ARRAY && index < node[5];
+		if (held && index < WIRE_POSITIONS) {
 			return [ 0, [ "", index, "", [ 2 ] ] ];
 		}
 		return [ 1 ];
 	}
-	if (index >= node[2].length || __at(node[2], index, "std/src/key/erased.vl:653:34") === "") {
+	if (index >= node[2].length || __at(node[2], index, "std/src/key/erased.vl:672:34") === "") {
 		return [ 1 ];
 	}
-	const name3 = __at(node[2], index, "std/src/key/erased.vl:656:13");
+	const name3 = __at(node[2], index, "std/src/key/erased.vl:675:13");
 	if (kind === 0) {
 		if (node[0] !== FORM_STRUCT) {
 			return [ 1 ];
@@ -1012,10 +1022,10 @@ function rebuild_step(node, deserializer) {
 		return [ 0, [ node[1], index, name3, [ 0 ] ] ];
 	}
 	const slot = as_usize(second);
-	if (node[0] !== FORM_ENUM || slot >= __at(node[4], index, "std/src/key/erased.vl:664:39")) {
+	if (node[0] !== FORM_ENUM || slot >= __at(node[4], index, "std/src/key/erased.vl:683:39")) {
 		return [ 1 ];
 	}
-	return [ 0, [ node[1], index, name3, [ 1, slot, __at(node[4], index, "std/src/key/erased.vl:671:34") ] ] ];
+	return [ 0, [ node[1], index, name3, [ 1, slot, __at(node[4], index, "std/src/key/erased.vl:690:34") ] ] ];
 }
 function rebuild_path(shape, deserializer) {
 	const count = begin_list2(deserializer);
@@ -1029,90 +1039,98 @@ function rebuild_path(shape, deserializer) {
 	let at = 0;
 	let read = 0;
 	while (read < count) {
-		const $ag = failed(deserializer);
-		if ($ag[0] === 0) {
+		const $ah = failed(deserializer);
+		if ($ah[0] === 0) {
 			return [ 1 ];
 		}
-		const node = __at(shape[0], at, "std/src/key/erased.vl:591:14");
-		const $ar = rebuild_step(node, deserializer);
-		let $as = null;
-		if ($ar[0] === 0) {
-			const step = $ar[1];
+		const node = __at(shape[0], at, "std/src/key/erased.vl:609:14");
+		const $as = rebuild_step(node, deserializer);
+		let $at = null;
+		if ($as[0] === 0) {
+			const step = $as[1];
 			nodes.push(at);
-			const $at = next_node(node, step);
-			let $au = null;
-			if ($at[0] === 0) {
-				const next = $at[1];
-				$au = at = next;
+			const $au = next_node(node, step);
+			let $av = null;
+			if ($au[0] === 0) {
+				const next = $au[1];
+				$av = at = next;
 			} else {
 				fail(deserializer, "a key\'s step " + read + " names no place of its root");
 				return [ 1 ];
-				$au = undefined;
+				$av = undefined;
 			}
-			$au;
+			$av;
 			if (may_miss(step)) {
 				total = false;
 			}
 			parts.push(step);
-			$as = undefined;
+			$at = undefined;
 		} else {
 			fail(deserializer, "a key\'s step " + read + " names no place of its root");
 			return [ 1 ];
-			$as = undefined;
+			$at = undefined;
 		}
-		$as;
+		$at;
 		read = read + 1;
 	}
 	end_list2(deserializer);
-	const $av = failed(deserializer);
-	if ($av[0] === 0) {
+	const $aw = failed(deserializer);
+	if ($aw[0] === 0) {
 		return [ 1 ];
 	}
 	nodes.push(at);
 	return [ 0, [ [ parts ], [ nodes, total ] ] ];
 }
 function rebuild(deserializer) {
-	const $aw = rebuild_path($a, deserializer);
-	let $ax = null;
-	if ($aw[0] === 0) {
-		const read = $aw[1];
+	const $ax = rebuild_path($a, deserializer);
+	let $ay = null;
+	if ($ax[0] === 0) {
+		const read = $ax[1];
 		const found = read[1];
-		if (found[1] && __at(found[0], found[0].length - 1, "std/src/key/erased.vl:696:23") === 4) {
+		const ends_at_field = __at(found[0], found[0].length - 1, "std/src/key/erased.vl:716:25") === 4;
+		if (found[1] && ends_at_field) {
 			return [ read[0] ];
 		}
-		fail(deserializer, "the key `" + name(read[0]) + "` is not a field of the key\'s type");
-		$ax = undefined;
+		const $aA = deserializer;
+		let $az = null;
+		if (ends_at_field) {
+			$az = "the key `" + name(read[0]) + "` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`";
+		} else {
+			$az = "the key `" + name(read[0]) + "` reaches a place of another type";
+		}
+		fail($aA, $az);
+		$ay = undefined;
 	} else {
-		$ax = undefined;
+		$ay = undefined;
 	}
-	$ax;
+	$ay;
 	return [ refused() ];
 }
 function decode_json(text) {
 	let reader = opened_reader(text);
 	const value2 = rebuild(reader);
-	const $ay = reader[1];
-	let $az = null;
-	if ($ay[0] === 1) {
-		$az = [ 0, value2 ];
+	const $aB = reader[1];
+	let $aC = null;
+	if ($aB[0] === 1) {
+		$aC = [ 0, value2 ];
 	} else {
-		const reason = $ay[1];
-		$az = [ 1, reason ];
+		const reason = $aB[1];
+		$aC = [ 1, reason ];
 	}
-	return $az;
+	return $aC;
 }
 function unwrap2(self, caller) {
-	const $aA = self;
-	let $aB = null;
-	if ($aA[0] === 0) {
-		const x = __clone($aA[1]);
-		$aB = x;
+	const $aD = self;
+	let $aE = null;
+	if ($aD[0] === 0) {
+		const x = __clone($aD[1]);
+		$aE = x;
 	} else {
-		$aB = (() => {
+		$aE = (() => {
 			throw __panic("called `unwrap` on an `Err` value", caller);
 		})();
 	}
-	return $aB;
+	return $aE;
 }
 function __show_str(value2) {
 	return __dbg_str(value2);
@@ -1167,6 +1185,7 @@ const FORM_ENUM = 2;
 const FORM_LIST = 3;
 const FORM_ARRAY = 4;
 const FORM_MAP = 5;
+const WIRE_POSITIONS = 2147483647;
 let task = [ "t", [ "ada", 1 ], [ "a", "b" ] ];
 const owner = unwrap(typed(unwrap(parse("meta.owner"), "any-keys.vl:25:48")), "any-keys.vl:25:70");
 assert(eq3(owner, $G), "the typed key is the literal", "any-keys.vl:26:2");

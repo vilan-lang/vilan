@@ -847,9 +847,9 @@ NEW	-	a remote store handle cannot follow the list position in `{key}`: a positi
 NEW	-	{refusal}; a key is `Wire` (by its steps' positions) through `std::key::erased`, which loads only where it is imported: add `import std::key::erased;`
 NEW	-	a key has at least one step
 NEW	-	a key's step {read} names no place of its root
-NEW	-	the key `{name}` is not a field of the key's type
+NEW	-	the key `{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`
 NEW	-	the key `{name}` reaches a place of another type
 NEW	-	`{name}` names no place of the key's root
-NEW	-	`{name}` is not a field of the key's type
+NEW	-	`{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`
 NEW	-	`{name}` reaches a place of another type
 NEW	-	a key a failed decode answered was used: its decode reported the failure

@@ -14004,7 +14004,9 @@ fn b711_s3c_the_partial_door_reads_the_same_on_both_backends() {
 /// access walks the root's shape); keys on the wire by step index through both
 /// codecs, the bytes and the hostile decodes the same; stored data by name; a
 /// recursive root, generic code, a `[field_syntax]` door and a store handle;
-/// and the corpus program `any-keys.vl`.
+/// entries under key types the program declares (a hand-written `Hashable`,
+/// an enum, an `Option`) and a position past the wire's `i32` lane
+/// (`any_keys_entries.vl`); and the corpus program `any-keys.vl`.
 #[test]
 fn b711_s4_any_keys_read_the_same_on_both_backends() {
     let staged = stage();
@@ -14013,7 +14015,16 @@ fn b711_s4_any_keys_read_the_same_on_both_backends() {
         include_str!("native/any_keys.vl"),
     )
     .expect("write the probe program");
-    let programs = vec!["native_probe_any_keys.vl", "any-keys.vl"];
+    std::fs::write(
+        staged.join("native_probe_any_keys_entries.vl"),
+        include_str!("native/any_keys_entries.vl"),
+    )
+    .expect("write the entries probe program");
+    let programs = vec![
+        "native_probe_any_keys.vl",
+        "native_probe_any_keys_entries.vl",
+        "any-keys.vl",
+    ];
     let verdicts = legs_in_parallel("any-keys", programs.clone(), |program, target| {
         compare_in(&staged, program, target)
     });

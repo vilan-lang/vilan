@@ -181,7 +181,7 @@ struct ShapeNode {
 	/// An enum's payload width per variant.
 	widths: List<usize>,
 	/// An array's length; a map's key type's `Hash` kinds (1 a string, 2 a number,
-	/// 4 a boolean).
+	/// 4 a boolean; a type the program declares may answer any, so it has all three).
 	extent: usize,
 }
 
@@ -534,7 +534,25 @@ fun hash_of_text(text: str): Option<Hash> {
 // `[0, field]`, `[1, variant, slot]`, `[2, position]`, and `[3, hash]` with the
 // entry's `Hash` as its JSON text (a `str`). No owner and no name rides: both are
 // the root's, and a decode reads them back from `S`'s shape, checking every step on
-// the way (`rebuild_path`). `Task.meta.owner` is `[[0,2],[0,0]]` in JSON.
+// the way (`rebuild_path`). `Task.meta.owner` is `[[0,1],[0,0]]` in JSON, for a `Task`
+// whose `meta` is its second field.
+
+/// One past the last position a step carries on the wire. A position rides the `i32`
+/// lane, where a larger index would wrap and name ANOTHER position, and the lane's
+/// last value is where the native JSON reader lands every larger number, so it is no
+/// position either: such a step is written as `-1`, which no decode accepts, and
+/// refused when read. A key that cannot ride the wire fails its decode; it never
+/// arrives as a key to another place.
+let WIRE_POSITIONS: usize = 2147483647;
+
+/// A position as it rides the wire: itself, or `-1` for one the lane cannot carry.
+fun wire_position(index: usize): i32 {
+	if index < WIRE_POSITIONS {
+		index.as_i32()
+	} else {
+		-1
+	}
+}
 
 /// `path`'s steps, by index.
 fun describe_path<Z: Serialize>(path: KeyPath, serializer: &mut Z) {
@@ -556,7 +574,7 @@ fun describe_path<Z: Serialize>(path: KeyPath, serializer: &mut Z) {
 			StepKind::Position => {
 				serializer.begin_list(2);
 				serializer.i32_value(2);
-				step.index.describe(serializer);
+				serializer.i32_value(wire_position(step.index));
 			},
 			StepKind::Entry(let hash) => {
 				serializer.begin_list(2);
@@ -645,7 +663,8 @@ fun rebuild_step<D: Deserialize>(node: ShapeNode, deserializer: &mut D): Option<
 	}
 	let index = first.as_usize();
 	if kind == 2 {
-		if node.form == FORM_LIST || node.form == FORM_ARRAY && index < node.extent {
+		let held = node.form == FORM_LIST || node.form == FORM_ARRAY && index < node.extent;
+		if held && index < WIRE_POSITIONS {
 			ret Some(KeyStep { owner = "", index, name = "", kind = StepKind::Position });
 		}
 		ret None;
@@ -683,7 +702,8 @@ fun refused(): KeyPath {
 }
 
 /// A typed key on the wire, by step index. A decode checks every step against `S`,
-/// and refuses a path that may miss or ends at a type other than `F`.
+/// and refuses a path that may miss (naming `MaybeKey`) or ends at a type other
+/// than `F`.
 export impl Key<type S, type F> with Wire {
 	fun describe<Z: Serialize>(self, serializer: &mut Z) {
 		describe_path(self.path(), serializer);
@@ -693,10 +713,15 @@ export impl Key<type S, type F> with Wire {
 		match rebuild_path(shape_of<S>(), deserializer) {
 			Some(let read) => {
 				let found = read.1;
-				if found.total && found.nodes[found.nodes.len() - 1] == node_of<S, F>() {
+				let ends_at_field = found.nodes[found.nodes.len() - 1] == node_of<S, F>();
+				if found.total && ends_at_field {
 					ret forge_key<S, F>(read.0, found.nodes);
 				}
-				deserializer.fail(i"the key `{read.0.name()}` is not a field of the key's type");
+				deserializer.fail(if ends_at_field {
+					i"the key `{read.0.name()}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`"
+				} else {
+					i"the key `{read.0.name()}` reaches a place of another type"
+				});
 			},
 			None => {},
 		}
@@ -774,8 +799,8 @@ export impl Key<type S, type F> with Json {
 	}
 }
 
-/// Read back through `parse` and `typed`: a name that names no field of `S` of type
-/// `F` is an error.
+/// Read back through `parse` and `typed`: a name that names no place of `S`, a place
+/// of another type than `F`, or a place a key may miss (a `MaybeKey`'s) is an error.
 export impl Key<type S, type F> with FromJson {
 	fun from_json(text: str): Result<Key<S, F>, str> {
 		match str::from_json(text) {
@@ -829,7 +854,11 @@ fun typed_named<S, F>(name: str): Result<Key<S, F>, str> {
 	match named<S>(name) {
 		Ok(let key) => match key.typed<F>() {
 			Some(let typed) => Ok(typed),
-			None => Err(i"`{name}` is not a field of the key's type"),
+			None => if key.maybe_typed<F>() is Some(_) {
+				Err(i"`{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`")
+			} else {
+				Err(i"`{name}` reaches a place of another type")
+			},
 		},
 		Err(let reason) => Err(reason),
 	}

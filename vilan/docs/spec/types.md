@@ -2106,8 +2106,9 @@ module is imported, and refuse it, naming the import, where it is not.*
   with no static field type. `AnyKey<S>::parse(text)` reads exactly the text
   `KeyPath::name` writes and answers `None` for any other, so its result's
   `name()` is `text`; an entry step reads back from the JSON text of its key's
-  `Hash` (R5: the step IS the hash), and an entry under a key type whose hash
-  does not read back (an enum, an `Option`, a non-finite float) is refused.
+  `Hash` (R5: the step IS the hash) under every key type, a hand-written
+  `Hashable`'s number as a derived one's JSON text; the one spelling two
+  hashes share (`null`, a `NaN`'s and an infinity's) is refused.
   `AnyKey<S>::all()` lists the fields of `S` in declaration order (none for a
   root that is not a struct); `of(key)` erases a typed key. `any.typed<F>()` is
   the `Key<S, F>` of a TOTAL path ending at an `F`, and `maybe_typed<F>()` the
@@ -2122,7 +2123,9 @@ module is imported, and refuse it, naming the import, where it is not.*
   `[2, position]`, `[3, "hash as JSON"]`), and no owner or name rides. A decode
   is untrusted input: each step is checked against `S` (the owners and names are
   read back from `S`'s declarations), a `Key<S, F>` must be total and end at an
-  `F`, a `MaybeKey<S, F>` end at an `F`; anything else is a decode error. The
+  `F`, a `MaybeKey<S, F>` end at an `F`; anything else is a decode error. A
+  position rides the `i32` lane, so one at or past 2^31 - 1 is written as `-1`
+  and fails its decode rather than wrapping into another position. The
   positions mean the same at both ends because the contract hash covers a
   non-std struct's fields in order with their types (B525). The three are also
   `Json`, by `name()`, read back through `parse`.

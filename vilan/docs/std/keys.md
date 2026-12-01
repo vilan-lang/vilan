@@ -578,9 +578,11 @@ fun main() {
   whose `name()` is `text`.
 - **What it refuses.** A name that is no field, a variant with no payload or a
   slot past the payload, a position past a fixed array's length, an `[internal]`
-  std field, any step into a resource, an external type or a tuple, and an entry
-  under a map whose key type's `Hash` does not read back: an enum or an `Option`
-  key, and a `NaN` or infinite float key (whose `Hash` spells `null`).
+  std field, any step into a resource, an external type or a tuple, an entry of
+  a kind the map's key type never makes (a number under a `str` map; a type the
+  program declares may hash to any kind, so its map takes each), and the entry
+  `null`: a `NaN` and an infinite float key both spell it, so it names no one
+  entry.
 - **Partial paths.** `typed<F>()` answers only for a TOTAL path (field steps);
   `maybe_typed<F>()` answers for any path ending at an `F`, a total one
   included.
@@ -596,7 +598,9 @@ steps, each a list led by its kind — `[0, field]`, `[1, variant, slot]`,
 `Task.meta.owner` is `[[0,1],[0,0]]` in JSON. A decode is untrusted input: every
 step is checked against `S`, a `Key<S, F>` must be total and end at an `F`, a
 `MaybeKey<S, F>` must end at an `F`, and anything else is a decode error, never a
-key to another place. The positions mean the same thing at both ends because
+key to another place. A position rides the wire's `i32` lane: one at or past
+2^31 - 1 (which no list holds) is written as `-1` and fails its decode, where
+wrapping would have named another position. The positions mean the same thing at both ends because
 the contract hash covers each struct's fields in order with their types.
 
 In STORED DATA — a JSON file, a database row, a URL — a key is its `name()`, and

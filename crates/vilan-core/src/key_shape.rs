@@ -64,6 +64,9 @@ pub const HASH_TEXT: usize = 1;
 pub const HASH_NUMBER: usize = 2;
 /// A map key type whose `Hash` is a JS boolean.
 pub const HASH_BOOL: usize = 4;
+/// A map key type whose `Hash` may be of any kind: a struct or an enum, whose
+/// `Hashable` impl a program may write by hand.
+pub const HASH_ANY: usize = HASH_TEXT | HASH_NUMBER | HASH_BOOL;
 
 /// The head of a type, as an emitter resolves it: what [`build`] needs to
 /// decide a node's form.
@@ -298,9 +301,17 @@ fn intern<T: ShapeTypes>(
 
 /// The kinds of `Hash` a map key type makes (`HASH_*`), for an entry step read
 /// back from text or the wire: `str` a string, every number type a number,
-/// `bool` a boolean, and an aggregate the JSON text of its value. `0` for a
-/// key type whose hash this table does not know (an enum, an `Option`, a
-/// `Hash` itself): an entry step under it is refused when read back.
+/// `bool` a boolean, a list, an array and a tuple the JSON text of their
+/// value. A struct or an enum the program (or std) declares has all three:
+/// its derived `Hashable` answers the JSON text of its value, and a
+/// hand-written one may answer any `Hash` (`self.id.hash()`, a number). The
+/// kinds only refuse an entry no key of the map's type could be — a number
+/// under a `str` map — as a literal's types do; an entry of a kind the type
+/// never makes reaches nothing, and the one spelling that could stand for two
+/// hashes (`null`, a non-finite float's) is refused whatever the kinds
+/// (`std::key::erased`'s `hash_fits`). `0` for a key type that is no value a
+/// key's subscript reads back (a type parameter left open, a closure, a map,
+/// an external type other than the scalars — `Hash` itself among them).
 fn hash_kinds<T: ShapeTypes>(program: &Program<'_>, types: &mut T, key: &T::Handle) -> usize {
     match types.head(key) {
         Head::Struct(id, _) if program.list_struct_id == Some(id) => HASH_TEXT,
@@ -320,11 +331,12 @@ fn hash_kinds<T: ShapeTypes>(program: &Program<'_>, types: &mut T, key: &T::Hand
                     _ => 0,
                 }
             }
-            Some(_) if program.hash_map_struct_id != Some(id) => HASH_TEXT,
+            Some(_) if program.hash_map_struct_id != Some(id) => HASH_ANY,
             _ => 0,
         },
         Head::Enum(id, _) if program.bool_enum_id == Some(id) => HASH_BOOL,
+        Head::Enum(..) => HASH_ANY,
         Head::Array(..) | Head::Tuple => HASH_TEXT,
-        Head::Enum(..) | Head::Other => 0,
+        Head::Other => 0,
     }
 }

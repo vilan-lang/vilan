@@ -133,7 +133,7 @@ fun main() {
 		"title::None", "title::Some.0", "shape::Rect", "shape::Rect.2", "shape::Circle.0",
 		"shape::Empty", "shape::Rect.01", "tags[02]", "tags[]", "tags[-1]", "tags[1",
 		"grid[3]", "scores[ada]", "scores[1]", "scores[\"\\u0061da\"]", "by_n[7.0]",
-		"by_n[\"7\"]", "by_f[null]", "by_color[0]", "by_color[\"[0]\"]", "meta[0]",
+		"by_n[\"7\"]", "by_f[null]", "by_color[null]", "by_flag[0]", "meta[0]",
 		"tags.length", "owner.name", "title::Some::Some",
 	] {
 		print(i"{text} -> {parsed(text)}");
@@ -148,7 +148,7 @@ fun main() {
          tags[-1] -> refused\ntags[1 -> refused\ngrid[3] -> refused\n\
          scores[ada] -> refused\nscores[1] -> refused\nscores[\"\\u0061da\"] -> refused\n\
          by_n[7.0] -> refused\nby_n[\"7\"] -> refused\nby_f[null] -> refused\n\
-         by_color[0] -> refused\nby_color[\"[0]\"] -> refused\nmeta[0] -> refused\n\
+         by_color[null] -> refused\nby_flag[0] -> refused\nmeta[0] -> refused\n\
          tags.length -> refused\nowner.name -> refused\ntitle::Some::Some -> refused\n",
     );
 }
@@ -480,24 +480,27 @@ fun main() {
 	print(partial("[[0,7],[3,\"\\\"7\\\"\"]]"));
 	print(partial("[[0,9],[3,\"null\"]]"));
 	print(partial("[[0,11],[3,\"0\"]]"));
+	print(partial("[[0,10],[3,\"0\"]]"));
 	print(partial("[[0,1],[0,1]]"));
 	print(partial("[[0,1000000],[0,1]]"));
 }
 "#,
         "Ok(meta.owner)\na key has at least one step\na key's step 0 names no place of its root\n\
          a key's step 0 names no place of its root\n\
-         the key `meta` is not a field of the key's type\n\
-         the key `meta.stars` is not a field of the key's type\n\
-         the key `tags[0]` is not a field of the key's type\n\
+         the key `meta` reaches a place of another type\n\
+         the key `meta.stars` reaches a place of another type\n\
+         the key `tags[0]` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`\n\
          a key's step 0 names no place of its root\na key's step 0 names no place of its root\n\
          a key's step 1 names no place of its root\n\
-         the key `title::Some` is not a field of the key's type\n\
+         the key `title::Some` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`\n\
          a key's step 1 names no place of its root\na key's step 2 names no place of its root\n\
          malformed JSON\nmalformed JSON\nmalformed JSON\nOk(scores[\"ada\"])\n\
          a key's step 1 names no place of its root\na key's step 1 names no place of its root\n\
          a key's step 1 names no place of its root\na key's step 1 names no place of its root\n\
          a key's step 1 names no place of its root\na key's step 1 names no place of its root\n\
-         a key's step 1 names no place of its root\na key's step 1 names no place of its root\n\
+         a key's step 1 names no place of its root\n\
+         the key `by_color[0]` reaches a place of another type\n\
+         a key's step 1 names no place of its root\n\
          Ok(meta.stars)\na key's step 0 names no place of its root\n",
     );
 }
@@ -548,17 +551,63 @@ fun main() {
 	print(again == saved);
 	print(again.key == Doc.meta.owner);
 	print(Saved::from_json("{\"key\":\"meta.stars\",\"partial\":\"title::Some\",\"any\":\"title\"}"));
+	print(Saved::from_json("{\"key\":\"title::Some\",\"partial\":\"title::Some\",\"any\":\"title\"}"));
 	print(Saved::from_json("{\"key\":\"meta.owner\",\"partial\":\"shape::Rect.0\",\"any\":\"title\"}"));
 	print(Saved::from_json("{\"key\":\"meta.owner\",\"partial\":\"title::Some\",\"any\":\"nobody\"}"));
 	print(Saved::from_json("{\"key\":\"meta.owner\",\"partial\":\"title::Some\",\"any\":3}"));
 }
 "#,
         "{\"key\":\"meta.owner\",\"partial\":\"owner::Some.name\",\"any\":\"scores[\\\"ada\\\"]\"}\n\
-         true\ntrue\nErr(\"`meta.stars` is not a field of the key's type\")\n\
+         true\ntrue\nErr(\"`meta.stars` reaches a place of another type\")\n\
+         Err(\"`title::Some` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`\")\n\
          Err(\"`shape::Rect.0` reaches a place of another type\")\n\
          Err(\"`nobody` names no place of the key's root\")\nErr(\"expected a string\")\n",
     );
 }
+
+/// An entry under a key type the program declares reads back whatever kind of
+/// `Hash` its `Hashable` answers — a derived one (the JSON text of the value,
+/// an enum's and an `Option`'s too) and a hand-written one (a number here) —
+/// and reaches the entry on the far side of the wire. An entry of a kind the
+/// type never makes is a place nothing is at; `null`, the one spelling two
+/// hashes share (a `NaN`'s and an infinity's), is refused under every key
+/// type. And a POSITION the wire's `i32` lane cannot carry — at or past
+/// 2^31 - 1, where a larger index would wrap into another position and where
+/// the native JSON reader lands every larger number — is written as `-1` and
+/// refused when read: the decode fails, and never answers a key to another
+/// position. `parse` reads such a position by its text, which no lane bounds.
+/// The program is `native_differential`'s twin, so both backends print this.
+#[test]
+fn b711_s4_declared_key_types_read_back_and_a_position_past_the_wire_lane_is_refused() {
+    assert_compiles_and_runs(
+        include_str!("../../../vilan-cli/tests/native/any_keys_entries.vl"),
+        EXPECTED_ENTRIES,
+    );
+}
+
+const EXPECTED_ENTRIES: &str = r#"by_id[7] -> seven
+by_color["[1]"] -> green
+by_color["[2,1,\"x\"]"] -> mix
+by_opt["[0,1]"] -> one
+by_opt["[1]"] -> none
+by_id[8] -> nothing there
+by_id["7"] -> nothing there
+by_color[0] -> nothing there
+by_id[null] -> refused
+by_color[null] -> refused
+by_opt[null] -> refused
+tags[4294967297]
+[[0,3],[2,-1]]
+[[0,3],[2,-1]]
+[[0,3],[2,2147483646]]
+a key's step 1 names no place of its root
+tags[2147483646]
+true
+a key's step 1 names no place of its root
+a key's step 1 names no place of its root
+tags[1]
+true
+"#;
 
 // --- the module loads only where it is imported -----------------------------
 
