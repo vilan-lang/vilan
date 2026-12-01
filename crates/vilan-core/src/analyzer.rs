@@ -11732,7 +11732,7 @@ impl<'src> Analyzer<'src> {
                     let steer = self
                         .wire_trait_id
                         .and_then(|wire| {
-                            self.key_wire_steer(&self.borrow_type_by_type_id(under_binders), wire)
+                            self.key_wire_steer(self.borrow_type_by_type_id(under_binders), wire)
                         })
                         .unwrap_or_default();
                     self.push_anchored(
