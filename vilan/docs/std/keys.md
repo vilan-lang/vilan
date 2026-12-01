@@ -46,6 +46,12 @@ as `both(&mut s.a, &mut s.b)` does.
 | `S.xs[i]`, `S.m[key]` | expression | a `MaybeKey<S, F>`: a `List`'s or a `[T; n]`'s position, or a `HashMap`'s entry, holding the value |
 | `k.at(i)` | method | on a key (either kind) whose field is a `List<E>` or a `[E; n]`: the key of position `i` |
 | `k.entry(key)` | method | on a key (either kind) whose field is a `HashMap<K, V>`: the key of the entry under `key` |
+| `AnyKey<S>` | struct (`std::key::erased`) | a path known to name a place of `S`, made from run-time data; `PartialEq`, `Hashable`, `Debug`, `Wire`, `Json`; no constructor |
+| `AnyKey<S>::parse(text)` | function | the key `name()` spells, or `None` for text that names no place of `S` |
+| `AnyKey<S>::all()` | function | the fields of `S`, one key each, in declaration order |
+| `AnyKey<S>::of(key)`, `of_maybe(key)` | function | a typed key's path, erased |
+| `any.typed<F>()` | method | the `Key<S, F>` of a total path ending at an `F`, equal to the literal; else `None` |
+| `any.maybe_typed<F>()` | method | the `MaybeKey<S, F>` of a path ending at an `F`, equal to the literal; else `None` |
 
 ## Reading and writing through a key
 
@@ -127,7 +133,7 @@ items it sits inside, and the struct (`src/model.vl::Task`,
 `src/app.vl::render::Row`, a `#2` where one function declares two of a name).
 It is for display and debugging, NOT a stable storage format: it moves when the
 file is renamed or its declarations move. Data that outlives a build stores a
-key by `name()` (`"meta.owner"`), which a later stage reads back.
+key by `name()` (`"meta.owner"`), which `AnyKey<S>::parse` reads back (below).
 
 ## Debug
 
@@ -135,8 +141,10 @@ key by `name()` (`"meta.owner"`), which a later stage reads back.
 struct holding one. A key debugs as it is written — `Task.meta.owner`, its root
 struct's name and its fields' — a path as `KeyPath(Task.meta.owner)` and a step
 as `KeyStep(Meta.owner)`. `print` and `dbg` show a key's layout instead.
-`[derive(Json)]` and `[derive(Wire)]` refuse a struct with a key field: a key's
-encoding (by index on the wire, by name in stored data) is a later stage.
+A key's encodings — by step index on the wire, by name in stored data — are
+`std::key::erased`'s, so `[derive(Json)]` and `[derive(Wire)]` take a struct
+with a key field where that module is imported (below), and refuse it, naming
+the import, where it is not.
 
 ## Field syntax on a handle
 
@@ -525,6 +533,106 @@ literal SHAPE with the step values as arguments — `Doc.tags[1].get(&d)` and
 up in the map's table, before it descends; no key value is read. Natively the
 literal's access is one shared allocation holding its two projections, which
 capture the position or the hash.
+
+## Keys from run-time data: `AnyKey`
+
+A key from a string, the wire or a URL has no static field type. `AnyKey<S>`
+is a path known to name a place of `S`: `parse` reads the text `name()` writes,
+`all()` lists the fields, and `typed<F>()` turns it back into the typed key of
+its path, which is the key the literal of that path is — it compares equal to
+it and reaches the same place, through `s[k]`, `&mut s[k]`, a `[field_syntax]`
+door or a store handle. It lives in `std::key::erased`, imported by name:
+
+```vilan
+import std::key::erased::AnyKey;
+
+struct Meta { owner: str, stars: i32 }
+struct Task { title: str, meta: Meta, tags: List<str> }
+
+fun main() {
+	mut task = Task { title = "a", meta = Meta { owner = "ada", stars = 1 }, tags = ["x", "y"] };
+	let key = AnyKey<Task>::parse("meta.owner").unwrap();
+	match key.typed<str>() {
+		Some(let owner) => task[owner] = "bo",
+		None => {},
+	}
+	print(task.meta.owner);                                      // bo
+	print(key.typed<i32>() is None);                             // true: not an `i32`
+	print(AnyKey<Task>::parse("meta.nobody") is None);           // true
+	for field in AnyKey<Task>::all() {
+		print(field.name());                                     // title, meta, tags
+	}
+	let tag = AnyKey<Task>::parse("tags[1]").unwrap().maybe_typed<str>().unwrap();
+	print(tag.get(&task));                                       // Some("y")
+	print(tag == Task.tags[1]);                                  // true
+}
+```
+
+- **What `parse` reads.** Exactly the spellings `name()` writes: fields joined
+  with `.`, `::Variant` (with `.slot` for a payload of more than one slot),
+  `[2]` for a position, and `["ada"]` for an entry — the JSON text of the
+  entry's key `Hash`, which is what the step holds and what the map is looked up
+  by. So an entry under a struct key (`by_id["[1,\"x\"]"]`) reads back too, as
+  the same step. Any other text is `None`, including a place under another
+  spelling (`tags[02]`, `by_n[7.0]`), so `AnyKey<S>::parse(text)` answers a key
+  whose `name()` is `text`.
+- **What it refuses.** A name that is no field, a variant with no payload or a
+  slot past the payload, a position past a fixed array's length, an `[internal]`
+  std field, any step into a resource, an external type or a tuple, and an entry
+  under a map whose key type's `Hash` does not read back: an enum or an `Option`
+  key, and a `NaN` or infinite float key (whose `Hash` spells `null`).
+- **Partial paths.** `typed<F>()` answers only for a TOTAL path (field steps);
+  `maybe_typed<F>()` answers for any path ending at an `F`, a total one
+  included.
+- **Generic code.** `AnyKey<T>` and `typed<F>` read the root and field types at
+  each instance, on both backends.
+
+## Keys on the wire and in stored data
+
+With `std::key::erased` imported, `Key<S, F>`, `MaybeKey<S, F>` and `AnyKey<S>`
+are `Wire` and `Json`. On the WIRE a key goes by its steps' positions: a list of
+steps, each a list led by its kind — `[0, field]`, `[1, variant, slot]`,
+`[2, position]`, `[3, "hash as JSON"]` — and no owner or name rides, so
+`Task.meta.owner` is `[[0,1],[0,0]]` in JSON. A decode is untrusted input: every
+step is checked against `S`, a `Key<S, F>` must be total and end at an `F`, a
+`MaybeKey<S, F>` must end at an `F`, and anything else is a decode error, never a
+key to another place. The positions mean the same thing at both ends because
+the contract hash covers each struct's fields in order with their types.
+
+In STORED DATA — a JSON file, a database row, a URL — a key is its `name()`, and
+reading it back is `parse` (then `typed`), so a renamed field fails loudly rather
+than reaching another one:
+
+```vilan
+import std::json::{ FromJson, Json, decode_json, encode_json };
+import std::key::erased::AnyKey;
+
+struct Meta { owner: str }
+struct Task { title: str, meta: Meta }
+
+[derive(Json)]
+struct View { sort: Key<Task, str> }
+
+fun main() {
+	print(encode_json(Task.meta.owner));                         // [[0,1],[0,0]]
+	let back: Key<Task, str> = decode_json("[[0,1],[0,0]]").unwrap();
+	print(back == Task.meta.owner);                              // true
+	let wrong: Result<Key<Task, str>, str> = decode_json("[[0,1]]");
+	print(wrong is Err(_));                                      // true: a `Meta`, not a `str`
+	print(View { sort = Task.title }.to_json());                 // {"sort":"title"}
+	print(View::from_json("{\"sort\":\"nobody\"}") is Err(_));  // true
+}
+```
+
+A program that puts a key on the wire without importing the module is told the
+one line it needs: `import std::key::erased;`.
+
+**Cost.** Nothing for a program that does not import `std::key::erased`: the
+module loads only where it is imported. Where it is, each root type a program
+reads keys of from run-time data gets one table of its places (a constant on
+JS); natively the key `typed` answers carries an access that walks that table
+(one shared allocation per key), so a read through it costs a few dynamic steps
+where a literal's is the field access itself.
 
 ## What a key does not reach
 
