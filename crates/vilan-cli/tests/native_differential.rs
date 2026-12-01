@@ -13998,6 +13998,35 @@ fn b711_s3c_the_partial_door_reads_the_same_on_both_backends() {
     );
 }
 
+/// B711 S4: `AnyKey<S>` on both backends — `parse` reads back every name a
+/// literal writes and refuses text that names no place; the keys `typed` and
+/// `maybe_typed` answer equal the literals and reach their places (natively the
+/// access walks the root's shape); keys on the wire by step index through both
+/// codecs, the bytes and the hostile decodes the same; stored data by name; a
+/// recursive root, generic code, a `[field_syntax]` door and a store handle;
+/// and the corpus program `any-keys.vl`.
+#[test]
+fn b711_s4_any_keys_read_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_any_keys.vl"),
+        include_str!("native/any_keys.vl"),
+    )
+    .expect("write the probe program");
+    let programs = vec!["native_probe_any_keys.vl", "any-keys.vl"];
+    let verdicts = legs_in_parallel("any-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: `AnyKey`, its typed keys and keys on the wire must read the same on \
+             both backends"
+        );
+    }
+}
+
 /// B711 S2b: the store handles' `[field_syntax]` door on both backends — a
 /// chain, a PATH key (one slot, one identity and the same wakes as the chain of
 /// its steps), a `StoreSome` through an enum payload and through an `Option`, a

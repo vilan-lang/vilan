@@ -8,10 +8,10 @@
 // are refused; nothing here builds a key that reaches another place.
 //
 // A key on the WIRE goes by its steps' positions (§4, "On the wire: by index"):
-// `Key<S, F>`, `MaybeKey<S, F>` and `AnyKey<S>` are `Wire`, and a decode checks every
-// step against `S` and the place it ends at against `F`. Stored data — a JSON file, a
-// database row, a URL — goes by NAME (§4, "Stored data: by name"): `Json` writes
-// `name()`, `FromJson` reads it back through `parse`.
+// `Key<S, F>`, `MaybeKey<S, F>` and `AnyKey<S>` are `Wire`, and a decode checks
+// every step against `S` and the place it ends at against `F`. Stored data — a JSON
+// file, a database row, a URL — goes by NAME (§4, "Stored data: by name"): `Json`
+// writes `name()`, `FromJson` reads it back through `parse`.
 //
 // The module loads only for a program that imports it, so a program without
 // `AnyKey` and without a key on the wire pays nothing for it.
@@ -20,8 +20,9 @@
 // `shape_of<S>()` (every place a key rooted at `S` can name, `key_shape.rs` in the
 // compiler), `node_of<S, F>()` (where `F` sits in that table), and `forge_key` and
 // `forge_maybe_key` (a key over a path this module has already checked: on JS the
-// path is the key; natively the key's access walks the table, ruling R11). The field
-// ORDER of `Shape` and `ShapeNode`, and the `FORM_*` numbers, are the compiler's.
+// path is the key; natively the key's access walks the table, ruling R11). The
+// field ORDER of `Shape` and `ShapeNode`, and the `FORM_*` numbers, are the
+// compiler's.
 
 import pkg::compare::PartialEq;
 import pkg::debug::Debug;
@@ -54,8 +55,8 @@ export impl AnyKey<type S> {
 		}
 	}
 
-	/// The fields of `S`, one key each, in declaration order: empty when `S` is not a
-	/// struct.
+	/// The fields of `S`, one key each, in declaration order: empty when `S` is not
+	/// a struct.
 	fun all(): List<AnyKey<S>> {
 		let shape = shape_of<S>();
 		let root = shape.nodes[0];
@@ -99,9 +100,9 @@ export impl AnyKey<type S> {
 		self.erased.starts_with(prefix.erased)
 	}
 
-	/// The typed key to this place when its path is TOTAL (field steps only) and ends
-	/// at an `F`; `None` otherwise. It equals the key literal of the same path and
-	/// reaches the same place.
+	/// The typed key to this place when its path is TOTAL (field steps only) and
+	/// ends at an `F`; `None` otherwise. It equals the key literal of the same path
+	/// and reaches the same place.
 	fun typed<F>(self): Option<Key<S, F>> {
 		match locate(shape_of<S>(), self.erased) {
 			Some(let found) => if found.total && found.nodes[found.nodes.len() - 1] == node_of<S, F>() {
@@ -134,8 +135,8 @@ export impl AnyKey<type S> with PartialEq {
 	}
 }
 
-/// An erased key hashes as its path, so it hashes equal to the typed key of the same
-/// path.
+/// An erased key hashes as its path, so it hashes equal to the typed key of the
+/// same path.
 export impl AnyKey<type S> with Hashable {
 	fun hash(self): Hash {
 		self.erased.hash()
@@ -187,8 +188,8 @@ struct ShapeNode {
 /// The shape of `S`.
 external fun shape_of<S>(): Shape;
 
-/// The node of `S`'s shape whose type is `F`, or the shape's length when `S` reaches
-/// no `F`.
+/// The node of `S`'s shape whose type is `F`, or the shape's length when `S`
+/// reaches no `F`.
 external fun node_of<S, F>(): usize;
 
 /// The key over `path`, which `locate` has checked against `S`'s shape and found to
@@ -256,8 +257,7 @@ fun next_node(node: ShapeNode, step: KeyStep): Option<usize> {
 				|| name != step.name
 				|| node.owner != step.owner
 				|| node.widths[step.index] != width
-				|| slot >= width
-			{
+				|| slot >= width {
 				ret None;
 			}
 			let start = payload_start(node, step.index);
@@ -275,8 +275,7 @@ fun next_node(node: ShapeNode, step: KeyStep): Option<usize> {
 				|| !hash_fits(node.extent, hash)
 				|| step.index != 0
 				|| step.owner != ""
-				|| step.name != ""
-			{
+				|| step.name != "" {
 				ret None;
 			}
 			Some(node.children[0])
@@ -369,7 +368,12 @@ fun parse_path(shape: Shape, text: str): Option<KeyPath> {
 				}
 				cursor = digits;
 			}
-			parts.push(KeyStep { owner = node.owner, index = variant, name, kind = StepKind::Variant(slot, width) });
+			parts.push(KeyStep {
+				owner = node.owner,
+				index = variant,
+				name,
+				kind = StepKind::Variant(slot, width),
+			});
 			let start = payload_start(node, variant);
 			at = node.children[start + slot];
 		} else if node.form == FORM_LIST || node.form == FORM_ARRAY || node.form == FORM_MAP {
@@ -383,7 +387,12 @@ fun parse_path(shape: Shape, text: str): Option<KeyPath> {
 				if !hash_fits(node.extent, hash) {
 					ret None;
 				}
-				parts.push(KeyStep { owner = "", index = 0, name = "", kind = StepKind::Entry(hash) });
+				parts.push(KeyStep {
+					owner = "",
+					index = 0,
+					name = "",
+					kind = StepKind::Entry(hash),
+				});
 			} else {
 				let index = read_number(inside)!;
 				if node.form == FORM_ARRAY && index >= node.extent {
@@ -499,8 +508,9 @@ fun bracket_end(text: str, start: usize): Option<usize> {
 	None
 }
 
-/// The `Hash` whose JSON text is `text`: a string, a number or a boolean (an entry's
-/// key `Hash` is always one of them, or `null`, which no entry reads back as).
+/// The `Hash` whose JSON text is `text`: a string, a number or a boolean (an
+/// entry's key `Hash` is always one of them, or `null`, which no entry reads back
+/// as).
 fun hash_of_text(text: str): Option<Hash> {
 	let value = text.try_parse_json()!;
 	let kind = value.kind();
@@ -654,7 +664,12 @@ fun rebuild_step<D: Deserialize>(node: ShapeNode, deserializer: &mut D): Option<
 	if node.form != FORM_ENUM || slot >= node.widths[index] {
 		ret None;
 	}
-	Some(KeyStep { owner = node.owner, index, name, kind = StepKind::Variant(slot, node.widths[index]) })
+	Some(KeyStep {
+		owner = node.owner,
+		index,
+		name,
+		kind = StepKind::Variant(slot, node.widths[index]),
+	})
 }
 
 /// What a failed decode answers in place of a key: the decode reports the failure
@@ -662,7 +677,9 @@ fun rebuild_step<D: Deserialize>(node: ShapeNode, deserializer: &mut D): Option<
 /// place of any root, so even a caller that ignored the failure reaches nothing
 /// through it: natively its access panics by name, and a partial key's misses.
 fun refused(): KeyPath {
-	KeyPath { parts = [KeyStep { owner = "", index = 4294967295, name = "", kind = StepKind::Position }] }
+	KeyPath {
+		parts = [KeyStep { owner = "", index = 4294967295, name = "", kind = StepKind::Position }],
+	}
 }
 
 /// A typed key on the wire, by step index. A decode checks every step against `S`,
@@ -709,7 +726,8 @@ export impl MaybeKey<type S, type F> with Wire {
 	}
 }
 
-/// An erased key on the wire, by step index. A decode checks every step against `S`.
+/// An erased key on the wire, by step index. A decode checks every step against
+/// `S`.
 export impl AnyKey<type S> with Wire {
 	fun describe<Z: Serialize>(self, serializer: &mut Z) {
 		describe_path(self.erased, serializer);

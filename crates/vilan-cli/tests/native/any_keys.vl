@@ -1,0 +1,299 @@
+// B711 S4 on both backends: `AnyKey<S>` read back from the text `name()` writes,
+// listed, erased and turned back into typed and partial keys that reach the place a
+// literal does (natively the key's access walks the root's shape, R11); keys on the
+// wire by step index through both codecs, with the bytes and the hostile decodes
+// pinned; keys in stored data by name; a recursive root; generic code; a store
+// handle and a `[field_syntax]` door taking a key `typed` answered.
+import std::binary::{ decode_binary, encode_binary };
+import std::bytes::Bytes;
+import std::hash_map::HashMap;
+import std::json::{ FromJson, Json, decode_json, encode_json };
+import std::key::erased::AnyKey;
+import std::reactive::store::{ Storable, Store };
+import std::reactive::{ Owner, run_with_owner };
+
+[derive(Hashable, PartialEq)]
+struct Id {
+	n: i32,
+	tag: str,
+}
+
+enum Shape {
+	Circle(f64),
+	Rect(f64, f64),
+	Empty,
+}
+
+struct Owner2 {
+	name: str,
+}
+
+struct Meta {
+	owner: str,
+	stars: i32,
+}
+
+struct Doc {
+	title: Option<str>,
+	meta: Meta,
+	tags: List<str>,
+	scores: HashMap<str, i32>,
+	shape: Shape,
+	grid: [i32; 3],
+	owner: Option<Owner2>,
+	by_n: HashMap<i32, str>,
+	by_id: HashMap<Id, str>,
+	by_f: HashMap<f64, str>,
+	by_flag: HashMap<bool, str>,
+}
+
+struct Node {
+	label: str,
+	kids: List<Node>,
+}
+
+struct Pair<T> {
+	left: T,
+	right: T,
+}
+
+struct Holder {
+	pair: Pair<i32>,
+	names: Pair<str>,
+}
+
+struct Handle<T> {
+	name: str,
+}
+
+impl Handle<type T> {
+	[field_syntax]
+	fun at<U>(self, key: Key<T, U>): Handle<U> {
+		Handle { name = self.name + "/" + key.name() }
+	}
+}
+
+[derive(Storable, PartialEq)]
+struct Person {
+	name: str,
+	age: i32,
+}
+
+[derive(Storable)]
+struct App {
+	person: Person,
+	motd: str,
+}
+
+[derive(Json, PartialEq)]
+struct Saved {
+	key: Key<Doc, str>,
+	partial: MaybeKey<Doc, str>,
+	any: AnyKey<Doc>,
+}
+
+fun doc(): Doc {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	mut by_n: HashMap<i32, str> = HashMap::new();
+	by_n.insert(7, "seven");
+	mut by_id: HashMap<Id, str> = HashMap::new();
+	by_id.insert(Id { n = 1, tag = "x" }, "one");
+	mut by_f: HashMap<f64, str> = HashMap::new();
+	by_f.insert(1.5, "a");
+	mut by_flag: HashMap<bool, str> = HashMap::new();
+	by_flag.insert(true, "yes");
+	Doc {
+		title = Some("t"),
+		meta = Meta { owner = "ada", stars = 1 },
+		tags = ["a", "b", "c"],
+		scores,
+		shape = Shape::Rect(1.0, 2.0),
+		grid = [1, 2, 3],
+		owner = Some(Owner2 { name = "bo" }),
+		by_n,
+		by_id,
+		by_f,
+		by_flag,
+	}
+}
+
+fun same<F>(key: MaybeKey<Doc, F>) {
+	match AnyKey<Doc>::parse(key.name()) {
+		Some(let back) => print(i"{key.name()} {back.path() == key.path()} {back.debug()}"),
+		None => print(i"{key.name()} refused"),
+	}
+}
+
+fun at<S, F>(subject: &mut S, key: Key<S, F>): &mut F borrows subject {
+	subject[key]
+}
+
+fun narrow<S, F>(text: str): Option<Key<S, F>> {
+	match AnyKey<S>::parse(text) {
+		Some(let key) => key.typed<F>(),
+		None => None,
+	}
+}
+
+fun hostile(text: str): str {
+	let read: Result<MaybeKey<Doc, i32>, str> = decode_json(text);
+	match read {
+		Ok(let key) => i"Ok({key.name()})",
+		Err(let reason) => reason,
+	}
+}
+
+fun main() {
+	// Every name a literal writes reads back as its path.
+	same(Doc.meta.owner);
+	same(Doc.title::Some);
+	same(Doc.shape::Rect.1);
+	same(Doc.shape::Circle);
+	same(Doc.tags[2]);
+	same(Doc.grid[1]);
+	same(Doc.scores["ada"]);
+	same(Doc.owner::Some.name);
+	same(Doc.by_n[7]);
+	same(Doc.by_id[Id { n = 1, tag = "x" }]);
+	same(Doc.by_f[1.5]);
+	same(Doc.by_flag[true]);
+	for text in [
+		"",
+		"nope",
+		"meta.",
+		".meta",
+		"shape::Rect",
+		"shape::Rect.2",
+		"tags[02]",
+		"grid[3]",
+		"scores[ada]",
+		"by_n[7.0]",
+		"by_f[null]",
+	] {
+		print(i"{text}: {AnyKey<Doc>::parse(text) is None}");
+	}
+	print(AnyKey<Doc>::all().map(|key| key.name()));
+
+	// Typed keys are real keys.
+	mut d = doc();
+	let stars = AnyKey<Doc>::parse("meta.stars").unwrap().typed<i32>().unwrap();
+	print(stars == Doc.meta.stars);
+	d[stars] += 4;
+	{
+		let view = &mut d[stars];
+		view += 10;
+	}
+	at(&mut d, stars) += 100;
+	print(d.meta.stars);
+	let handle: Handle<Doc> = Handle { name = "h" };
+	print(handle.at(stars).name);
+	print(AnyKey<Doc>::parse("meta").unwrap().typed<Meta>().unwrap() == Doc.meta);
+	print(AnyKey<Doc>::parse("meta.stars").unwrap().typed<str>() is None);
+	print(AnyKey<Doc>::parse("title::Some").unwrap().typed<str>() is None);
+
+	// Partial keys reach the place by continuation.
+	let width = AnyKey<Doc>::parse("shape::Rect.1").unwrap().maybe_typed<f64>().unwrap();
+	print(width == Doc.shape::Rect.1);
+	print(width.put(&mut d, 9.5));
+	print(Doc.shape::Rect.1.get(&d));
+	let entry = AnyKey<Doc>::parse("scores[\"ada\"]").unwrap().maybe_typed<i32>().unwrap();
+	entry.change(&mut d, |place| {
+		place += 1;
+	});
+	print(d.scores.get("ada"));
+	let one = AnyKey<Doc>::parse(Doc.by_id[Id { n = 1, tag = "x" }].name())
+		.unwrap()
+		.maybe_typed<str>()
+		.unwrap();
+	print(one.get(&d));
+	let tag = AnyKey<Doc>::parse("tags[1]").unwrap().maybe_typed<str>().unwrap();
+	tag.put(&mut d, "B");
+	print(d.tags);
+	print(AnyKey<Doc>::parse("tags[9]").unwrap().maybe_typed<str>().unwrap().get(&d));
+
+	// A recursive root, and generic code.
+	let tree = Node {
+		label = "r",
+		kids = [
+			Node { label = "a", kids = [] },
+			Node { label = "b", kids = [Node { label = "b0", kids = [] }] },
+		],
+	};
+	print(AnyKey<Node>::parse("kids[1].kids[0].label")
+		.unwrap()
+		.maybe_typed<str>()
+		.unwrap()
+		.get(&tree));
+	mut holder = Holder {
+		pair = Pair { left = 1, right = 2 },
+		names = Pair { left = "l", right = "r" },
+	};
+	let right = narrow<Holder, str>("names.right").unwrap();
+	holder[right] = "R";
+	print(holder.names.right);
+	print(narrow<Holder, i32>("names.right") is None);
+	print(narrow<Pair<str>, str>("left") is Some(_));
+
+	// The wire, by step index.
+	print(encode_json(Doc.meta.owner));
+	print(encode_json(Doc.owner::Some.name));
+	print(encode_json(Doc.scores["ada"]));
+	print(encode_json(AnyKey<Doc>::parse("grid[1]").unwrap()));
+	print(encode_binary(Doc.shape::Rect.1).to_hex());
+	print(encode_binary(Doc.scores["ada"]).to_hex());
+	let key: Key<Doc, str> = decode_json(encode_json(Doc.meta.owner)).unwrap();
+	d[key] = "cy";
+	print(d.meta.owner);
+	let partial: MaybeKey<Doc, str> = decode_binary(encode_binary(Doc.owner::Some.name)).unwrap();
+	print(partial.get(&d));
+	let any: AnyKey<Doc> = decode_binary(
+		encode_binary(AnyKey<Doc>::parse("by_id[\"[1,\\\"x\\\"]\"]").unwrap()),
+	)
+		.unwrap();
+	print(any.maybe_typed<str>().unwrap().get(&d));
+	for text in [
+		"[[0,3],[3,\"\\\"ada\\\"\"]]",
+		"[]",
+		"[[0,99]]",
+		"[[0,-1]]",
+		"[[0,1]]",
+		"[[0,4],[1,0,1]]",
+		"[[0,5],[2,3]]",
+		"[[0,9],[3,\"null\"]]",
+		"[[0,3],[3,\"\\\"\\\\u0061da\\\"\"]]",
+		"[[0,1],[0,1]]",
+	] {
+		print(hostile(text));
+	}
+	let frame = Bytes::alloc(4);
+	frame.set_u32(0, 2147483647);
+	let claimed: Result<AnyKey<Doc>, str> = decode_binary(frame);
+	print(claimed is Err(_));
+
+	// Stored data, by name.
+	let saved = Saved {
+		key = Doc.meta.owner,
+		partial = Doc.owner::Some.name,
+		any = AnyKey<Doc>::parse("scores[\"ada\"]").unwrap(),
+	};
+	let text = saved.to_json();
+	print(text);
+	print(Saved::from_json(text).unwrap() == saved);
+	print(
+		Saved::from_json("{\"key\":\"meta.stars\",\"partial\":\"title::Some\",\"any\":\"title\"}"),
+	);
+
+	// A store handle takes a key `typed` answered.
+	let owner = Owner::new();
+	run_with_owner(owner, || {
+		let app = Store::new(App { person = Person { name = "ada", age = 30 }, motd = "hi" });
+		let name = AnyKey<App>::parse("person.name").unwrap().typed<str>().unwrap();
+		let field = app.field(name);
+		app.person.name.set("bob");
+		print(field.get());
+		field.set("cy");
+		print(app.person.name.get());
+		print(app.reach(AnyKey<App>::parse("motd").unwrap().maybe_typed<str>().unwrap()).get());
+	});
+}
