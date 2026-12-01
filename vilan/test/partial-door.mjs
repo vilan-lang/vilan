@@ -627,7 +627,7 @@ function maybe_key_path(path, gate, key) {
 			$n = undefined;
 		} else {
 			$n = (() => {
-				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1546:26");
+				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1552:26");
 			})();
 		}
 		$n;
@@ -948,7 +948,7 @@ function maybe_key_path2(path, gate, key) {
 			$aH = undefined;
 		} else {
 			$aH = (() => {
-				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1546:26");
+				throw __panic("a store handle cannot follow the list position in `" + name2(key) + "`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`", "std/src/reactive/store_core.vl:1552:26");
 			})();
 		}
 		$aH;

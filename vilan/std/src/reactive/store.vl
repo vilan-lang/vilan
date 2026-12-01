@@ -2327,12 +2327,13 @@ export macro fun store_struct_impls(target: StructItem): str {
 		+ impl_of(i"{target.name}{store_bare_binders(target.generics)}")
 			.implements("StoreFields")
 			.render()
-		+ store_through_impls(target.name, target.generics)
 }
 
 /// B711 S3c: the markers the handles' PARTIAL doors (`reach`) are bounded by,
-/// local and remote: what lets a partial key step through a derived struct or
-/// enum (`app.owner::Some`, `presence.status::Online`).
+/// local and remote, on a derived ENUM: what lets a partial key step through
+/// it (`presence.status::Online`). A derived struct needs none of its own:
+/// `StoreFields`, which the derive already writes, makes it both through
+/// std's blankets.
 macro fun store_through_impls(name: str, generics: List<GenericParameter>): str {
 	import macro_std::build::impl_of;
 
@@ -3017,6 +3018,9 @@ export import pkg::reactive::store_core::StoreThrough;
 /// The bound of the remote handles' partial door, `reach`, held, like the local
 /// door's `StoreThrough`, at every partial step of a key literal passed to it.
 export trait RemoteThrough with StoreThrough {}
+
+// A derived struct, by its `StoreFields` (as `StoreThrough`'s blanket).
+export impl type T: StoreFields with RemoteThrough {}
 
 export impl Option<type P> with RemoteThrough {}
 

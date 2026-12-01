@@ -1503,9 +1503,15 @@ import pkg::key::{ MaybeKey, StepKind };
 ///
 /// The bound of the handles' partial door, `reach`; the compiler holds every
 /// partial step of a key literal passed to it to the same bound, at the type the
-/// step leaves (`app.rows[2]` is refused at the list). `[derive(Storable)]`
-/// implements it on a struct and an enum.
+/// step leaves (`app.rows[2]` is refused at the list). `[derive(Storable)]` makes a
+/// struct and an enum one.
 export trait StoreThrough {}
+
+// A derived struct is one by its `StoreFields`, through this blanket, so the derive
+// writes no impl of its own per struct: every impl in a program is a candidate each
+// trait query walks past, and two markers per derived struct cost a large program
+// 0.6 % of its check.
+export impl type T: StoreFields with StoreThrough {}
 
 export impl Option<type P> with StoreThrough {}
 
