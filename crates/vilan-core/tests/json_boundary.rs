@@ -64,6 +64,10 @@ fn json_usage_stays_within_the_sanctioned_sites() {
         // benchmark's deliberate `to_json` (it MEASURES the derive path).
         ("std/src/rpc/server.vl", 1),
         ("benchmarks/src/throughput.vl", 1),
+        // B711 S4: a key's own `Json` and `FromJson` impls — stored data
+        // writes a key by `name()` and reads it back through `parse`
+        // (struct-keys.md §4), as `std::json`'s impls for its own leaves do.
+        ("std/src/key/erased.vl", 19),
     ]);
     let mut files = Vec::new();
     for root in ["std/src", "examples", "benchmarks"] {
