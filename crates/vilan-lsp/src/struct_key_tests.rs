@@ -821,3 +821,84 @@ fn value_steps_editing_a_value_step_is_diagnosed_then_cleared() {
         assert!(fixed.diagnostics.is_empty(), "{:?}", messages(&fixed));
     });
 }
+
+const FAMILY_SOURCE: &str = "struct Task {\n\ttitle: str,\n\tdone: bool,\n}\n\n\
+     fun main() {\n\tlet fields = Key::fields<Task>();\n\tlet held = Task.title;\n\
+     \tprint(fields.0 == held);\n}\n";
+
+/// B711 S5: the elements of a field family are minted, never written — they
+/// share the call's span and have no member span of their own. A field's
+/// references and its rename therefore leave the call's text alone (the family
+/// follows the declaration by itself), hover and go to definition on the call
+/// answer nothing about a field, and the call is not coloured as a property.
+#[test]
+fn family_the_call_names_no_field_to_the_editor() {
+    on_big_stack(|| {
+        let document = analyzed(FAMILY_SOURCE);
+        assert!(document.diagnostics.is_empty(), "{:?}", messages(&document));
+        let call = FAMILY_SOURCE.find("Key::fields<Task>()").expect("the call");
+        let member = call + "Key::".len();
+        let declaration = FAMILY_SOURCE.find("title: str").expect("the field");
+        let references: Vec<usize> = document
+            .references(declaration)
+            .into_iter()
+            .map(|(_, span)| span.start)
+            .collect();
+        assert!(
+            references
+                .iter()
+                .all(|start| { *start < call || *start >= call + "Key::fields<Task>()".len() }),
+            "{references:?}"
+        );
+        let edits = document
+            .rename_edits(declaration, "heading")
+            .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+        let mut spans: Vec<(usize, usize)> = edits
+            .iter()
+            .map(|(_, span, _)| (span.start, span.end))
+            .collect();
+        spans.sort_unstable();
+        let mut renamed = FAMILY_SOURCE.to_string();
+        for (start, end) in spans.into_iter().rev() {
+            renamed.replace_range(start..end, "heading");
+        }
+        assert!(renamed.contains("Key::fields<Task>()"), "{renamed}");
+        assert!(renamed.contains("Task.heading;"), "{renamed}");
+        let after = analyzed(&renamed);
+        assert!(after.diagnostics.is_empty(), "{:?}", messages(&after));
+        // Nothing on the call answers as a field.
+        assert_eq!(document.definition(member + 1), None);
+        assert_eq!(document.hover(member + 1), None);
+        let binding = FAMILY_SOURCE.find("fields = ").expect("the binding");
+        let hover = document.hover(binding + 1).expect("the binding's hover");
+        assert!(
+            hover.contains("(Key<Task, str>, Key<Task, bool>)"),
+            "{hover}"
+        );
+        let tokens = document.semantic_tokens();
+        let kinds: Vec<String> = tokens
+            .iter()
+            .filter(|(span, _, _)| span.start >= call && span.start < call + "Key::fields".len())
+            .map(|(span, kind, _)| format!("{}:{kind:?}", span.start - call))
+            .collect();
+        assert_eq!(kinds, vec!["0:Struct".to_string()], "{kinds:?}");
+    });
+}
+
+/// B711 S5, mid-edit: a family over a name that is not yet a type is refused
+/// where the name is written, and clears when the name is finished.
+#[test]
+fn family_editing_the_struct_name_is_diagnosed_then_cleared() {
+    on_big_stack(|| {
+        let mut document = analyzed(FAMILY_SOURCE);
+        let at = FAMILY_SOURCE.find("fields<Task>").expect("the call") + "fields<".len();
+        let broken = edited(&mut document, at, at + "Task".len(), "Tas");
+        assert_eq!(
+            messages(&broken),
+            vec!["cannot find type 'Tas'".to_string()],
+        );
+        let mut broken = broken;
+        let fixed = edited(&mut broken, at, at + "Tas".len(), "Task");
+        assert!(fixed.diagnostics.is_empty(), "{:?}", messages(&fixed));
+    });
+}

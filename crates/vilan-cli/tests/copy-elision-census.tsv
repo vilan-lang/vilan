@@ -47,6 +47,7 @@ expression-lift	3
 f64-print-boundary	0
 f64-print-negative-zero	0
 field-assignment	0
+field-family	0
 field-syntax-keys	4
 file	0
 fixed-arrays	8

@@ -52,6 +52,7 @@ as `both(&mut s.a, &mut s.b)` does.
 | `AnyKey<S>::of(key)`, `of_maybe(key)` | function | a typed key's path, erased |
 | `any.typed<F>()` | method | the `Key<S, F>` of a total path ending at an `F`, equal to the literal; else `None` |
 | `any.maybe_typed<F>()` | method | the `MaybeKey<S, F>` of a path ending at an `F`, equal to the literal; else `None` |
+| `Key::fields<S>()` | function | the struct `S`'s keys in declaration order, a tuple `(Key<S, F1>, .., Key<S, Fn>)`, each element the literal `S.f` |
 
 ## Reading and writing through a key
 
@@ -637,6 +638,91 @@ reads keys of from run-time data gets one table of its places (a constant on
 JS); natively the key `typed` answers carries an access that walks that table
 (one shared allocation per key), so a read through it costs a few dynamic steps
 where a literal's is the field access itself.
+
+## A struct's fields as a family: `Key::fields<S>()`
+
+`Key::fields<S>()` is the tuple of the struct `S`'s keys, one per field in
+declaration order: `Key::fields<Task>()` is `(Task.title, Task.done,
+Task.meta)`, of type `(Key<Task, str>, Key<Task, bool>, Key<Task, Meta>)`.
+Each element IS the literal of its field — it compares equal to it and reaches
+the same place through `s[k]`, `&mut s[k]`, a `[field_syntax]` door or a store
+handle. Nothing is imported and nothing is declared for it: the compiler
+answers the call, so a program that never writes it pays nothing.
+
+Generic code walks a family it is HANDED. The family's type is a mapped tuple
+of keys over the pack of field types, `(U in T: Key<S, U>)`, and the pack's
+element bound is the per-field bound; a `for` over it checks its body once,
+with `key` a `Key<S, U>`:
+
+```vilan
+import std::compare::PartialEq;
+import std::debug::Debug;
+
+[derive(PartialEq)]
+struct Meta { owner: str }
+[derive(PartialEq)]
+struct Task { title: str, done: bool, meta: Meta }
+[derive(PartialEq)]
+struct One { only: i32 }
+struct Empty {}
+
+[derive(PartialEq, Debug)]
+struct Pair<A> { left: A, right: A }
+
+/// Field-wise equality, written once for every struct.
+fun fields_equal<S, T: (..: PartialEq)>(a: S, b: S, fields: (U in T: Key<S, U>)): bool {
+	for key in fields {
+		if a[key] != b[key] {
+			ret false;
+		}
+	}
+	true
+}
+
+/// A field-wise debug printer.
+fun debug_fields<S, T: (..: Debug)>(s: S, fields: (U in T: Key<S, U>)): str {
+	mut out = "";
+	for key in fields {
+		out = out + i"{key.name()}={s[key].debug()};";
+	}
+	out
+}
+
+fun main() {
+	let fields = Key::fields<Task>();
+	print(fields.0 == Task.title);                                  // true
+	let a = Task { title = "a", done = false, meta = Meta { owner = "ada" } };
+	mut b = a;
+	b[fields.1] = true;
+	print(fields_equal(a, b, fields));                               // false
+	print(fields_equal(One { only = 1 }, One { only = 1 }, Key::fields<One>())); // true
+	print(fields_equal(Empty {}, Empty {}, Key::fields<Empty>()));   // true
+	print(debug_fields(Pair { left = 1, right = 2 }, Key::fields<Pair<i32>>())); // left=1;right=2;
+}
+```
+
+- **Every arity.** An empty struct's family is the empty tuple, and a
+  one-field struct's the one-slot tuple; a family parameter bounded `T: (..)`
+  takes both. (`std::tuple`'s `Tuple` methods are for arity two or more.)
+- **Generic structs** are written with their arguments,
+  `Key::fields<Pair<i32>>()`; inside `impl Pair<type A>` the family of
+  `Self` (or `Pair<A>`) is `(Key<Pair<A>, A>, Key<Pair<A>, A>)`.
+- **A concrete family is read by position** (`fields.0`) or handed to a
+  generic function: a `for` over a CONCRETE tuple is refused, as for any tuple.
+- **Fields it holds.** Every field a key literal can name: a tuple-typed or a
+  closure-typed field, and a recursive struct's. An `[internal]` std field is
+  left out outside std, as `S.x` refuses it there; erased in order, the family
+  is `AnyKey<S>::all()`.
+- **Refused by name:** a type parameter (a generic body cannot type its
+  family: take it as a parameter, as above), a trait's `Self` (the same
+  steer), an enum, a resource or a struct holding one, an external type, a tuple, `List` and `HashMap`; and
+  `Key::fields` used as a value, or called with a value argument or with other
+  than one type argument.
+
+**Cost.** None where it is not written. On JS a family is a tuple of the same
+hoisted constants its literals are; natively each element is the literal's
+field projections. A `for` over a family is emitted per instance, one arm per
+position.
 
 ## What a key does not reach
 

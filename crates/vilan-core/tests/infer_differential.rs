@@ -179,6 +179,7 @@ const FOLDS: &[&str] = &[
     "derive-json.vl",
     "element-clones.vl",
     "expression-lift.vl",
+    "field-family.vl",
     "fixed-arrays.vl",
     "generic-adapter-dispatch.vl",
     "generic-equality.vl",

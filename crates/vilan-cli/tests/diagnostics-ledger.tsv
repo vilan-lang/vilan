@@ -853,3 +853,11 @@ NEW	-	`{name}` names no place of the key's root
 NEW	-	`{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`
 NEW	-	`{name}` reaches a place of another type
 NEW	-	a key a failed decode answered was used: its decode reported the failure
+NEW	-	`Key::fields` is no function value: a struct's field family is answered where it is called, `Key::fields<Task>()`
+NEW	-	`Key::fields` takes one type argument, the struct whose fields it lists, and was given {count}: write `Key::fields<Task>()`
+NEW	-	`Key::fields<S>()` takes no arguments: the struct is its type argument
+NEW	-	`Key::fields<{root}>()`: `{root}` is a type parameter, and the type of its field family is not known while a generic body is checked
+NEW	-	`Key::fields<{root}>()`: `{root}` is an enum, and a field family lists a struct's fields
+NEW	-	`Key::fields<Self>()`: inside the trait `{root}`, `Self` is whichever type implements it, and the type of its field family is not known while the trait's body is checked
+NEW	-	`Key::fields<{root}>()`: `{root}` has no fields a key can name
+NEW	-	`Key::fields<{root}>()`: `{root}` is a resource, and a key cannot reach into a resource's fields
