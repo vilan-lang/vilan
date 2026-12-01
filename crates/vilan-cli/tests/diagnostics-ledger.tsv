@@ -858,5 +858,6 @@ NEW	-	`Key::fields` takes one type argument, the struct whose fields it lists, a
 NEW	-	`Key::fields<S>()` takes no arguments: the struct is its type argument
 NEW	-	`Key::fields<{root}>()`: `{root}` is a type parameter, and the type of its field family is not known while a generic body is checked
 NEW	-	`Key::fields<{root}>()`: `{root}` is an enum, and a field family lists a struct's fields
+NEW	-	`Key::fields<Self>()`: inside the trait `{root}`, `Self` is whichever type implements it, and the type of its field family is not known while the trait's body is checked
 NEW	-	`Key::fields<{root}>()`: `{root}` has no fields a key can name
 NEW	-	`Key::fields<{root}>()`: `{root}` is a resource, and a key cannot reach into a resource's fields

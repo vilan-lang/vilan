@@ -714,8 +714,8 @@ fun main() {
   left out outside std, as `S.x` refuses it there; erased in order, the family
   is `AnyKey<S>::all()`.
 - **Refused by name:** a type parameter (a generic body cannot type its
-  family: take it as a parameter, as above), an enum, a resource or a struct
-  holding one, an external type, a tuple, `List` and `HashMap`; and
+  family: take it as a parameter, as above), a trait's `Self` (the same
+  steer), an enum, a resource or a struct holding one, an external type, a tuple, `List` and `HashMap`; and
   `Key::fields` used as a value, or called with a value argument or with other
   than one type argument.
 

@@ -576,8 +576,14 @@ impl ReferenceIndex {
         }
 
         // --- Uses, from the entity table ----------------------------------
-        let minted_keys: std::collections::HashSet<Id> =
-            program.field_syntax_keyed.values().copied().collect();
+        // Key literals no source wrote: a keyed field-syntax read's argument
+        // (B711 S2a) and a field family's elements (S5).
+        let minted_keys: std::collections::HashSet<Id> = program
+            .field_syntax_keyed
+            .values()
+            .chain(&program.key_family_elements)
+            .copied()
+            .collect();
         for (use_id, expr) in &program.entity_map {
             match expr {
                 // An enum variant's DECLARATION is an entity; its `span_map`
@@ -655,7 +661,8 @@ impl ReferenceIndex {
                 Expr::Key(steps) => {
                     // B711 S2a: the literal a keyed field-syntax read minted
                     // as its argument was never written; the read's member
-                    // is the reference (the `Call` arm below).
+                    // is the reference (the `Call` arm below). S5: nor were a
+                    // field family's elements, and the call names no field.
                     if minted_keys.contains(use_id) {
                         continue;
                     }

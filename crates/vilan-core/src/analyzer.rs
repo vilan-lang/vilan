@@ -6905,6 +6905,10 @@ pub struct Analyzer<'src> {
     /// family — the call they subject becomes the tuple of the struct's keys
     /// ([`Analyzer::resolve_key_family_call`]).
     key_family_accessors: HashSet<Id>,
+    /// B711 S5: the key literals a field family minted as its elements. No
+    /// source wrote them (they carry the call's span and no member span), so
+    /// the editor lists no reference for them ([`Program::key_family_elements`]).
+    key_family_elements: HashSet<Id>,
     /// The std `Callable` marker (B340), resolved by identity from
     /// `std::operators` after loading. `x(args)` on a receiver whose type
     /// implements it resolves as the method `call`; keyed on the real std
@@ -8931,6 +8935,7 @@ impl<'src> Analyzer<'src> {
             unsettled_key_literals: Vec::new(),
             key_entry_hashes: HashMap::default(),
             key_family_accessors: HashSet::default(),
+            key_family_elements: HashSet::default(),
             lift_trait_id: None,
             callable_trait_id: None,
             hmr_stash_fn_id: None,
@@ -72283,6 +72288,21 @@ impl<'src> Analyzer<'src> {
                     ),
                 );
             }
+            // `Self` inside a trait's body (a trait written as the type is
+            // refused where it is written): the struct is whichever type
+            // implements the trait, so this is the type parameter's case.
+            Type::Trait(..) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<Self>()`: inside the trait `{root_name}`, `Self` is \
+                         whichever type implements it, and the type of its field family is not \
+                         known while the trait's body is checked. Take the family as a \
+                         parameter, `fields: (U in T: Key<Self, U>)` with `T: (..)`, and pass \
+                         `Key::fields<Task>()` where the struct is known"
+                    ),
+                );
+            }
             _ => {
                 return refuse(
                     self,
@@ -72341,6 +72361,7 @@ impl<'src> Analyzer<'src> {
                 .insert(element_id, Expr::Key(steps));
             self.expr_id_to_type_id_map.insert(element_id, key_type);
             self.resolved_types.insert(element_id, key_type);
+            self.key_family_elements.insert(element_id);
             element_ids.push(element_id);
             element_types.push(key_type);
         }
@@ -81624,6 +81645,10 @@ pub struct Program<'src> {
     /// B711 S2a: each KEYED field-syntax read, with the key literal minted as
     /// its argument (no written source: the editor lists no reference for it).
     pub field_syntax_keyed: HashMap<Id, Id>,
+    /// B711 S5: the key literals a field family (`Key::fields<S>()`) minted as
+    /// its elements (no written source: the editor lists no reference for
+    /// them, so a field stays renamable where its struct's family is taken).
+    pub key_family_elements: HashSet<Id>,
     // The `std` `panic` intrinsic (if loaded); its calls lower to a `throw`.
     pub panic_fn_id: Option<Id>,
     /// [`Divergence`]'s two resolved leaves, computed once by the analysis and
@@ -98214,6 +98239,7 @@ fn analyze_over_world<'src>(
         field_syntax_methods: analyzer.field_syntax_methods,
         field_syntax_fields: analyzer.field_syntax_fields,
         field_syntax_keyed: analyzer.field_syntax_keyed,
+        key_family_elements: analyzer.key_family_elements,
         list_push_fn_id,
         panic_fn_id: analyzer.panic_fn_id,
         divergence_leaves: analyzer.divergence_leaves.clone(),

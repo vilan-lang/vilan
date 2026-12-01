@@ -335,6 +335,24 @@ fn b711_s5_a_type_parameters_family_is_refused() {
     );
 }
 
+/// `Self` in a trait's default body names no one struct: the refusal says so
+/// and steers to the parameter form, as a type parameter's does. A trait
+/// written as the type is refused where it is written, as anywhere.
+#[test]
+fn b711_s5_a_traits_self_has_no_field_family() {
+    fails_with(
+        "trait Listed {\n\tfun count(): usize {\n\t\tlet family = Key::fields<Self>();\n\t\t0\n\t}\n}\n\
+         fun main() {}",
+        "`Key::fields<Self>()`: inside the trait `Listed`, `Self` is whichever type implements \
+         it, and the type of its field family is not known while the trait's body is checked. \
+         Take the family as a parameter, `fields: (U in T: Key<Self, U>)` with `T: (..)`",
+    );
+    fails_with(
+        "trait Listed { fun count(): usize; }\nfun main() { let f = Key::fields<Listed>(); }",
+        "'Listed' is a trait, not a type",
+    );
+}
+
 #[test]
 fn b711_s5_an_enum_has_no_field_family() {
     fails_with(

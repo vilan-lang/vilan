@@ -2142,6 +2142,7 @@ module is imported, and refuse it, naming the import, where it is not.*
   T: Key<S, U>)` with `T: (..)` (§5.9), the pack's element bound as the
   per-field bound, and `s[key]` at each `Key<S, U>`. Refused by name: a type
   parameter `S` (a generic body cannot type its family; it takes the family as
-  a parameter), an enum, a resource or a type holding one, an external type, a
+  a parameter), a trait's `Self` (likewise), an enum, a resource or
+  a type holding one, an external type, a
   tuple, a value argument, other than one type argument, and `Key::fields`
   used as a value.
