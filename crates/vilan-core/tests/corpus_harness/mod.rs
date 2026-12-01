@@ -175,6 +175,7 @@ macro_rules! corpus_manifest {
             parse_bool => "parse-bool.vl",
             parse_f64 => "parse-f64.vl",
             parse_i32 => "parse-i32.vl",
+            partial_door => "partial-door.vl",
             preflight => "preflight.vl",
             prelude => "prelude.vl",
             process_env => "process-env.vl",

@@ -12900,8 +12900,12 @@ impl<'a, 'src> Emitter<'a, 'src> {
             .map(|binding| {
                 let name = self.binding_name(*binding);
                 if access_only.contains(binding) {
+                    let holder = match self.binding_is_a_maybe_key(*binding) {
+                        true => "MaybeKeyHeld",
+                        false => "KeyHeld",
+                    };
                     return format!(
-                        "let {name} = vilan_rt::KeyHeld {{ {KEY_ACCESS}: {name}.{KEY_ACCESS}.clone() }}; "
+                        "let {name} = vilan_rt::{holder} {{ {KEY_ACCESS}: {name}.{KEY_ACCESS}.clone() }}; "
                     );
                 }
                 // A plain `self` arrives as a `&T` natively, and a closure the
@@ -12930,40 +12934,55 @@ impl<'a, 'src> Emitter<'a, 'src> {
     /// under `body` is the index of a key subscript — what lets a closure
     /// capture the key's access alone ([`Self::capture_prelude_over`]). A
     /// boxed binding (written after the closure is made) keeps its cell.
+    ///
+    /// B711 S3c: and its twin for std's `MaybeKey`, every read of which under
+    /// `body` is the RECEIVER of one of its continuations (`key.view(held,
+    /// f)`), which reach a held key through its `__access` field too.
     fn captures_only_a_key_access(&self, binding: Id, body: Id) -> bool {
-        let Some(key_struct) = self.program.key_struct_id else {
-            return false;
-        };
         if self.boxed.contains(&binding) {
             return false;
         }
-        let type_id = self
-            .program
-            .variables
-            .get(&binding)
-            .map(|variable| variable.type_id)
-            .or_else(|| {
-                self.program
-                    .parameters
-                    .get(&binding)
-                    .map(|parameter| parameter.type_id)
-            });
-        if !type_id.is_some_and(|type_id| {
-            matches!(self.resolve(type_id), Some(Type::Struct(id, _)) if *id == key_struct)
-        }) {
+        let maybe = self.binding_is_a_maybe_key(binding);
+        if !maybe && !self.binding_is_a_struct(binding, self.program.key_struct_id) {
             return false;
         }
         let names_it = |id: &Id| matches!(self.program.entity_map.get(id), Some(Expr::Local(read)) if *read == binding);
+        // A continuation call whose receiver is the binding: its other
+        // arguments are walked, its receiver is the access.
+        let continuation_through = |id: Id| -> Option<Vec<Id>> {
+            let Some(Expr::Call(call_id)) = self.program.entity_map.get(&id) else {
+                return None;
+            };
+            let call = self.program.function_calls.get(call_id)?;
+            let Some(Expr::Local(target)) = self.program.entity_map.get(&call.subject_id) else {
+                return None;
+            };
+            let continuation = matches!(
+                self.program.intrinsics.get(target),
+                Some(
+                    Intrinsic::MaybeKeyGet
+                        | Intrinsic::MaybeKeyView
+                        | Intrinsic::MaybeKeyChange
+                        | Intrinsic::MaybeKeyPut
+                )
+            );
+            let (receiver, rest) = call.argument_ids.split_first()?;
+            (continuation && names_it(receiver)).then(|| rest.to_vec())
+        };
         let mut pending = vec![body];
         let mut visited: HashSet<Id> = HashSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
                 continue;
             }
+            if maybe && let Some(arguments) = continuation_through(id) {
+                pending.extend(arguments);
+                continue;
+            }
             match self.program.entity_map.get(&id) {
                 Some(Expr::Local(read)) if *read == binding => return false,
                 Some(Expr::Index(subject, index))
-                    if self.program.key_subscripts.contains(&id) && names_it(index) =>
+                    if !maybe && self.program.key_subscripts.contains(&id) && names_it(index) =>
                 {
                     pending.push(*subject);
                     continue;
@@ -12983,6 +13002,33 @@ impl<'a, 'src> Emitter<'a, 'src> {
             pending.extend(vilan_core::captures::expression_children(self.program, id));
         }
         true
+    }
+
+    /// Whether `binding` (a variable or a parameter) holds the struct
+    /// `struct_id` (std's `Key` or `MaybeKey`), at any arguments.
+    fn binding_is_a_struct(&self, binding: Id, struct_id: Option<Id>) -> bool {
+        let Some(struct_id) = struct_id else {
+            return false;
+        };
+        let type_id = self
+            .program
+            .variables
+            .get(&binding)
+            .map(|variable| variable.type_id)
+            .or_else(|| {
+                self.program
+                    .parameters
+                    .get(&binding)
+                    .map(|parameter| parameter.type_id)
+            });
+        type_id.is_some_and(|type_id| {
+            matches!(self.resolve(type_id), Some(Type::Struct(id, _)) if *id == struct_id)
+        })
+    }
+
+    /// B711 S3c: whether `binding` holds std's `MaybeKey`.
+    fn binding_is_a_maybe_key(&self, binding: Id) -> bool {
+        self.binding_is_a_struct(binding, self.program.maybe_key_struct_id)
     }
 
     /// Whether a closure's capture prelude COPIES `binding`'s value (F50's

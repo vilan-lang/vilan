@@ -47,6 +47,7 @@ mod markdown;
 mod maybe_keys;
 mod modules;
 mod named_tuples;
+mod partial_doors;
 mod platform;
 mod resources;
 mod returns;

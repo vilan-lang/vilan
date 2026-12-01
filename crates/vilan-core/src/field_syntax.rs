@@ -44,6 +44,9 @@ pub struct Surface<'a, 'src> {
     pub keyed_methods: &'a [(usize, Id)],
     /// std's `Key` struct, when `std::key` is loaded.
     pub key_struct: Option<Id>,
+    /// B711 S3c: std's `MaybeKey` struct, when `std::key` is loaded — the
+    /// partial door's key.
+    pub maybe_key_struct: Option<Id>,
 }
 
 /// B711 S2a: a keyed field-syntax read — `receiver.member` is
@@ -73,6 +76,10 @@ pub struct KeyParameter {
     pub root: TypeId,
     /// The method's own type parameter `U`, the field type.
     pub field_type: TypeId,
+    /// B711 S3c: the key is a `MaybeKey<T, U>` — the PARTIAL door, which
+    /// field syntax calls past a variant step (`app.owner::Some`) or with a
+    /// subscript (`app.scores["ada"]`); a `Key<T, U>` is the total door.
+    pub partial: bool,
 }
 
 /// B711 S2a: why a `[field_syntax]` method has not the door's shape. Each is
@@ -85,7 +92,7 @@ pub enum ShapeProblem {
     Receiver(Convention),
     /// Not exactly one parameter after `self`.
     Arity(usize),
-    /// The parameter is not `Key<T, U>`.
+    /// The parameter is neither `Key<T, U>` nor `MaybeKey<T, U>`.
     NotAKey,
     /// `U` is not the method's own type parameter.
     FieldTypeNotOwn,
@@ -99,8 +106,9 @@ pub enum ShapeProblem {
 
 /// The shape every [`ShapeProblem`] message leads with.
 pub const FIELD_SYNTAX_SHAPE: &str = "a `[field_syntax]` method has the shape `fun at<U>(self, \
-     key: Key<T, U>): R` - a receiver taken as `self` or `&self`, then exactly one key parameter \
-     over a struct `T`, whose field type `U` is the method's one type parameter";
+     key: Key<T, U>): R` (or, for the partial door, `key: MaybeKey<T, U>`) - a receiver taken as \
+     `self` or `&self`, then exactly one key parameter over a struct `T`, whose field type `U` is \
+     the method's one type parameter";
 
 impl ShapeProblem {
     /// The refusal at the declaration: the shape, then what this one does.
@@ -123,7 +131,9 @@ impl ShapeProblem {
                 "this one takes {count} parameters after `self`, and field syntax passes one, \
                  the key"
             ),
-            ShapeProblem::NotAKey => "this one's parameter is no `Key<T, U>`".to_string(),
+            ShapeProblem::NotAKey => {
+                "this one's parameter is no `Key<T, U>` (nor a `MaybeKey<T, U>`)".to_string()
+            }
             ShapeProblem::FieldTypeNotOwn => "this one's key does not end at the method's own \
                  type parameter (`Key<T, U>` with `fun at<U>`): the field type is what each read \
                  binds"
@@ -213,7 +223,12 @@ impl<'src> Surface<'_, 'src> {
         let Some(Type::Struct(key_struct, arguments)) = self.types.get(&key.type_id) else {
             return Err(ShapeProblem::NotAKey);
         };
-        if Some(*key_struct) != self.key_struct || arguments.len() != 2 {
+        let partial = match Some(*key_struct) {
+            kind if kind == self.key_struct => false,
+            kind if kind == self.maybe_key_struct => true,
+            _ => return Err(ShapeProblem::NotAKey),
+        };
+        if arguments.len() != 2 {
             return Err(ShapeProblem::NotAKey);
         }
         let (root, field_type) = (arguments[0], arguments[1]);
@@ -236,7 +251,11 @@ impl<'src> Surface<'_, 'src> {
             Some(Type::Struct(..)) if !self.mentions(root, own) => {}
             _ => return Err(ShapeProblem::Root),
         }
-        Ok(KeyParameter { root, field_type })
+        Ok(KeyParameter {
+            root,
+            field_type,
+            partial,
+        })
     }
 
     /// Whether `type_id` mentions one of the `generics` (bounded walk).
@@ -319,6 +338,20 @@ impl<'src> Surface<'_, 'src> {
     /// parameter, a tuple, an enum): then the reading has nothing to say.
     #[allow(clippy::type_complexity)]
     pub fn keyed_method(&self, receiver: &Type) -> Option<((Id, Id), (Id, Option<TypeId>))> {
+        self.door(receiver, false)
+    }
+
+    /// B711 S3c: [`Self::keyed_method`]'s twin for the PARTIAL door, the
+    /// `[field_syntax]` method taking a `MaybeKey<T, _>`: what a variant step
+    /// or a subscript after a field-syntax read calls.
+    #[allow(clippy::type_complexity)]
+    pub fn partial_method(&self, receiver: &Type) -> Option<((Id, Id), (Id, Option<TypeId>))> {
+        self.door(receiver, true)
+    }
+
+    /// The door of the kind `partial` asks for on `receiver`.
+    #[allow(clippy::type_complexity)]
+    fn door(&self, receiver: &Type, partial: bool) -> Option<((Id, Id), (Id, Option<TypeId>))> {
         if self.keyed_methods.is_empty() {
             return None;
         }
@@ -342,7 +375,10 @@ impl<'src> Surface<'_, 'src> {
                     return None;
                 }
                 let function_id = self.function_of(member_id)?;
-                let shape = self.key_parameter(function_id).ok()?;
+                let shape = self
+                    .key_parameter(function_id)
+                    .ok()
+                    .filter(|shape| shape.partial == partial)?;
                 let (root_struct, root) = match self.types.get(&shape.root)? {
                     Type::Generic(constraint) => {
                         let bound = *bindings.get(constraint)?;
@@ -406,6 +442,7 @@ impl<'src> crate::analyzer::Program<'src> {
             parameters: &self.parameters,
             keyed_methods: &self.field_syntax_methods,
             key_struct: self.key_struct_id,
+            maybe_key_struct: self.maybe_key_struct_id,
         }
     }
 }

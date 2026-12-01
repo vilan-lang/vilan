@@ -200,6 +200,7 @@ const FOLDS: &[&str] = &[
     "number-math.vl",
     "numeric-types.vl",
     "operator-overload.vl",
+    "partial-door.vl",
     "remainder.vl",
     "resource_take.vl",
     "set.vl",

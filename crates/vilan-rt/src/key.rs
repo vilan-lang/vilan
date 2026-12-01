@@ -66,6 +66,25 @@ impl<S: 'static, F: 'static> Clone for KeyHeld<S, F> {
     }
 }
 
+/// A `MaybeKey`'s ACCESS held without its path (B711 S3c), [`KeyHeld`]'s
+/// twin: what a closure that reads a captured partial key only as the
+/// receiver of its continuations (`|held| key.view(held, f)`, std's store
+/// handles' partial door) captures in place of the whole key, whose copy
+/// would copy the path's list. The field has the key's own name for its
+/// access, so a continuation through either is written the same.
+pub struct MaybeKeyHeld<S: 'static, F: 'static> {
+    /// The two projections, as the key held them.
+    pub __access: MaybeAccess<S, F>,
+}
+
+impl<S: 'static, F: 'static> Clone for MaybeKeyHeld<S, F> {
+    fn clone(&self) -> Self {
+        MaybeKeyHeld {
+            __access: self.__access.clone(),
+        }
+    }
+}
+
 /// A projection from `S` to `F`, both ways. [`KeyAccess`] implements it, and
 /// so does a composition of two of them, which is what lets a composition
 /// erase the type in the middle (`Key<S, M>` then `Key<M, F>`).

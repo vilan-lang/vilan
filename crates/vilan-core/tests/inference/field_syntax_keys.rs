@@ -492,9 +492,10 @@ fn field_syntax_an_impl_not_on_a_struct_is_refused() {
     );
 }
 
-/// B711 S3a: the door takes a `Key`, never a `MaybeKey` (S3c's), so a variant
-/// step written through it (`r.name::Some`) is a variant step on a VALUE —
-/// the read's result — and refused as one; a `MaybeKey` passed to the door
+/// B711 S3a: the TOTAL door takes a `Key`, never a `MaybeKey`, so on a handle
+/// with no partial door (S3c's, pinned in `partial_doors.rs`) a variant step
+/// written through it (`r.name::Some`) is a variant step on a VALUE — the
+/// read's result — and refused as one; a `MaybeKey` passed to the total door
 /// is refused as the `Key` it is not.
 #[test]
 fn field_syntax_a_variant_step_through_a_door_is_refused() {
@@ -508,11 +509,5 @@ fn field_syntax_a_variant_step_through_a_door_is_refused() {
              fun main() {{ let r = Root {{ state = Shared::new(Profile {{ nick = None }}) }}; let c = r.at(Profile.nick::Some); }}"
         ),
         "but got MaybeKey<Profile, str> instead: this key's path has a step that may find nothing",
-    );
-    // And a door declared over a `MaybeKey` is refused by the shape check
-    // (the door for partial keys is S3c's).
-    declaration_refused(
-        "[field_syntax]\n\tfun at<U>(self, key: MaybeKey<A, U>): Option<U> { None }",
-        "this one's parameter is no `Key<T, U>`",
     );
 }

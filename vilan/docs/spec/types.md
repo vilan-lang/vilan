@@ -1906,6 +1906,31 @@ call's result type.
   bodied method of an inherent `impl` on a struct; on a trait's method or a
   trait impl's, a free function, an `external fun` or another item it is
   refused by name, as is a second `[field_syntax]` method on one struct.
+  A handle has at most one of each kind: the total door above and one
+  PARTIAL door, below.
+
+**The partial door** (B711 S3c). A `[field_syntax]` method whose key
+parameter is a `MaybeKey<T, U>` (otherwise the total door's shape) is a
+handle's partial door. On a receiver whose type has one over the same struct
+`T` as its total door:
+
+- **A variant step after a member** — `h.x::V`, `h.x::V.n`, `h.x::V::W` —
+  reads as the partial door's call whose key is the member's field followed by
+  every variant step: `h.maybe(T.x::V.n)`. The member is the start of the key
+  and is not itself a call. The steps are a key literal's, with its rules.
+- **A subscript after a member** — `h.x[e]` — on such a receiver is the key's
+  value step: `h.maybe(T.x[e])`. A subscript is a step exactly when it is
+  written directly on a field-syntax read whose receiver has a partial door;
+  on any other receiver it keeps its meaning. No accepted program changes
+  meaning: a handle could not declare a partial door before.
+- **Each partial step is held to the door's bound.** For every key literal
+  handed to a partial door (written, or minted by field syntax) and every
+  partial step of it, the type the step leaves must satisfy the bounds the
+  door's impl puts on its key's root `T`; one that does not is refused at the
+  key, quoting the bound trait's first doc paragraph (std's store:
+  `StoreThrough`, which a `List` and an array do not implement). A key held
+  in a value is not checked here.
+- Members after the steps read through the call's result, by its doors.
 
 **Identity.** Two keys are equal when their PATHS are, however each was
 written: `Task.meta.owner == Task.meta.then(Meta.owner)`. A step is the field

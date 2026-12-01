@@ -2329,6 +2329,21 @@ export macro fun store_struct_impls(target: StructItem): str {
 			.render()
 }
 
+/// B711 S3c: the markers the handles' PARTIAL doors (`reach`) are bounded by,
+/// local and remote, on a derived ENUM: what lets a partial key step through
+/// it (`presence.status::Online`). A derived struct needs none of its own:
+/// `StoreFields`, which the derive already writes, makes it both through
+/// std's blankets.
+macro fun store_through_impls(name: str, generics: List<GenericParameter>): str {
+	import macro_std::build::impl_of;
+
+	let subject = i"{name}{store_bare_binders(generics)}";
+	impl_of(subject)
+		.implements("StoreThrough")
+		.render()
+		+ impl_of(subject).implements("RemoteThrough").render()
+}
+
 export macro fun store_enum_impls(target: EnumItem): str {
 	import macro_std::option::Option::{ self, Some, None };
 	import macro_std::build::{ impl_of, fun_of, match_of, join };
@@ -2500,6 +2515,7 @@ export macro fun store_enum_impls(target: EnumItem): str {
 		+ some_impl.render()
 		+ remote_impl.render()
 		+ remote_some_impl.render()
+		+ store_through_impls(name, target.generics)
 }
 
 /// The parameter lists of `StoreWire`'s three walking methods, as the derive writes
@@ -2978,7 +2994,7 @@ export macro fun Storable(item: Item): Source {
 
 	let header = "import std::option::Option;\n"
 		+ "import std::shared::Shared;\n"
-		+ "import std::reactive::store::{ RemoteStore, RemoteStoreFlag, RemoteStoreSome, Storable, StoreFields, StoreFlag, StoreLeaf, StoreNode, StoreReach, StoreSlot, StoreStep, StoreWire, StoreWireLeaf, StoreWoken, Store, StoreSome, store_fresh_of, store_has_me, store_kid, store_read_path_of, store_switch, store_wake_me, store_wire_closure, store_wire_rebuild_of };\n"
+		+ "import std::reactive::store::{ RemoteStore, RemoteStoreFlag, RemoteStoreSome, Storable, StoreFields, StoreFlag, StoreThrough, RemoteThrough, StoreLeaf, StoreNode, StoreReach, StoreSlot, StoreStep, StoreWire, StoreWireLeaf, StoreWoken, Store, StoreSome, store_fresh_of, store_has_me, store_kid, store_read_path_of, store_switch, store_wake_me, store_wire_closure, store_wire_rebuild_of };\n"
 		+ "import std::wire::{ Deserialize, Deserializer, Serialize, Serializer };\n";
 	if item.as_struct() is Some(let target) {
 		ret source(header + store_struct_impls(target) + store_struct_wire(target));
@@ -2987,4 +3003,64 @@ export macro fun Storable(item: Item): Source {
 		ret source(header + store_enum_impls(target) + store_enum_wire(target));
 	}
 	source("")
+}
+
+// === Partial steps on the face (B711 S3c) ====================================
+
+import pkg::key::{ MaybeKey, StepKind };
+export import pkg::reactive::store_core::StoreThrough;
+
+/// A type a remote store handle steps through by a partial key: a derived struct's
+/// field and a derived enum's or an `Option`'s variant. A map's entry on the wire
+/// is a demand boundary of its own, made from the key's value, which a key holds
+/// only as its hash: reach it with `.at(key)`.
+///
+/// The bound of the remote handles' partial door, `reach`, held, like the local
+/// door's `StoreThrough`, at every partial step of a key literal passed to it.
+export trait RemoteThrough with StoreThrough {}
+
+// A derived struct, by its `StoreFields` (as `StoreThrough`'s blanket).
+export impl type T: StoreFields with RemoteThrough {}
+
+export impl Option<type P> with RemoteThrough {}
+
+/// The wire path `key`'s steps make below `at`, as the replica's path takes them
+/// (`maybe_key_path`): one `MirrorStep::Field` per field, and a variant's payload
+/// child `1 + i` (and its slot's for a payload of several).
+fun mirror_maybe_below<S, F>(at: MirrorAt, key: &MaybeKey<S, F>): MirrorAt {
+	mut below = at;
+	for step in key.erased.parts {
+		match step.kind {
+			StepKind::Field => {
+				below = below.below(MirrorStep::Field(step.index));
+			},
+			StepKind::Variant(let position, let width) => {
+				below = below.below(MirrorStep::Field(step.index + 1));
+				if width > 1 {
+					below = below.below(MirrorStep::Field(position));
+				}
+			},
+			StepKind::Entry(let _hash) => panic(i"a remote store handle cannot follow the map entry in `{key.name()}`: an entry on the wire is a demand boundary made from the key's value, which a key holds only as its hash; reach it with `.at(key)`"),
+			StepKind::Position => panic(i"a remote store handle cannot follow the list position in `{key.name()}`: a position has no node of its own in a store"),
+		}
+	}
+	below
+}
+
+export impl RemoteStore<type T: RemoteThrough> {
+	/// The remote handle on the place `key` names, through every partial step on
+	/// its way (`Store::reach`'s face): `app.owner::Some` is
+	/// `app.reach(App.owner::Some)`, the handle `.some()` makes.
+	[field_syntax]
+	fun reach<U>(self, key: MaybeKey<T, U>): RemoteStoreSome<U> {
+		RemoteStoreSome { at = mirror_maybe_below(self.at, &key), local = self.local.reach(key) }
+	}
+}
+
+export impl RemoteStoreSome<type P: RemoteThrough> {
+	/// The remote handle on the place `key` names, through this handle's variant.
+	[field_syntax]
+	fun reach<U>(self, key: MaybeKey<P, U>): RemoteStoreSome<U> {
+		RemoteStoreSome { at = mirror_maybe_below(self.at, &key), local = self.local.reach(key) }
+	}
 }

@@ -490,6 +490,7 @@ std/keys.md h2 what-a-key-costs
 std/keys.md h2 identity
 std/keys.md h2 debug
 std/keys.md h2 field-syntax-on-a-handle
+std/keys.md h3 the-partial-door
 std/keys.md h2 places-that-may-not-be-there-maybekey
 std/keys.md h2 steps-that-hold-a-value-lists-and-maps
 std/keys.md h2 what-a-key-does-not-reach
@@ -621,6 +622,7 @@ std/store.md h2 a-store
 std/store.md h2 what-a-write-wakes
 std/store.md h2 derivestorable
 std/store.md h2 through-an-option
+std/store.md h2 through-a-partial-key
 std/store.md h2 enums
 std/store.md h3 when_live--rebuild-only-on-the-variant
 std/store.md h2 collections

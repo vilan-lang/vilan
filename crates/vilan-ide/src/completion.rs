@@ -2401,21 +2401,73 @@ impl<'a, 'src> Analysis<'a, 'src> {
         tokens: &[(Token<'_>, Span)],
         path_start: usize,
     ) -> Option<Vec<Completion>> {
-        let program = self.program;
         let separator = tokens.iter().rposition(|(token, span)| {
             matches!(token, Token::Op("::")) && span.into_range().start == path_start
         })?;
         let last = separator.checked_sub(1)?;
         // A variant step follows a member or another variant step: a chain
         // of at least one step.
-        let chain = self.key_chain(tokens, last)?;
+        let Some(chain) = self.key_chain(tokens, last) else {
+            // B711 S3c: `app.owner::` on a handle — a field-syntax read
+            // through a partial door's receiver.
+            return self.handle_variant_completions(tokens, last);
+        };
         if chain.steps == 0 {
             return None;
         }
         let KeyReached::Enum(enum_id) = chain.reached else {
             return Some(Vec::new());
         };
-        let enumeration = program.enums.get(&enum_id)?;
+        Some(self.variant_step_items(enum_id))
+    }
+
+    /// B711 S3c: the candidates after `h.member::` where `h` is a handle
+    /// whose type has a PARTIAL `[field_syntax]` door over the struct the
+    /// member's field is read from: the variants of the field's enum that
+    /// hold a value — the steps the door's key can take there. `None` for any
+    /// other `::`.
+    fn handle_variant_completions(
+        &self,
+        tokens: &[(Token<'_>, Span)],
+        last: usize,
+    ) -> Option<Vec<Completion>> {
+        let program = self.program;
+        let Token::Ident(member) = tokens.get(last)?.0 else {
+            return None;
+        };
+        if last < 2 || !matches!(tokens[last - 1].0, Token::Ctrl('.')) {
+            return None;
+        }
+        let receiver = self.live_receiver_type_id(tokens, last - 2, 0)?;
+        let receiver_type = program.type_id_to_type_map.get(&receiver)?;
+        let surface = program.field_syntax();
+        let (_, (subject, _)) = surface.partial_method(receiver_type)?;
+        let vilan_core::field_syntax::Reading::Keyed(keyed) = surface.read(receiver_type, member)
+        else {
+            return None;
+        };
+        if keyed.subject != subject {
+            return None;
+        }
+        let field_type = program
+            .structs
+            .get(&keyed.subject)?
+            .fields
+            .get(keyed.field)?
+            .type_id;
+        match program.type_id_to_type_map.get(&field_type) {
+            Some(Type::Enum(enum_id, _)) => Some(self.variant_step_items(*enum_id)),
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// The variants of `enum_id` that hold a value and are members here, each
+    /// as a variant step's candidate.
+    fn variant_step_items(&self, enum_id: Id) -> Vec<Completion> {
+        let program = self.program;
+        let Some(enumeration) = program.enums.get(&enum_id) else {
+            return Vec::new();
+        };
         let label = program.declaration_labels.get(&enum_id);
         let mut items = Vec::new();
         for (index, variant) in enumeration.variants.iter().enumerate() {
@@ -2429,7 +2481,7 @@ impl<'a, 'src> Analysis<'a, 'src> {
                 .map(|line| format!("variant step: {}", line.trim().trim_end_matches(',')));
             items.push(completion);
         }
-        Some(items)
+        items
     }
 
     /// Whether `variant` of `enum_id` is a member here: std's `[internal]`

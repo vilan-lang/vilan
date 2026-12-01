@@ -1479,3 +1479,126 @@ fun count_feeds(node: Shared<StoreNode>): usize {
 	}
 	feeds
 }
+
+// === Partial steps (B711 S3c, `proposal/struct-keys.md` §3.4, §3.5) ==========
+//
+// A handle reaches a place that may not be there through its partial door, the
+// `[field_syntax]` method `reach`, which takes a `MaybeKey`: field syntax reads
+// `app.owner::Some.name` as `app.reach(App.owner::Some).field(Owner.name)`, and
+// a held key goes through it by the written call. The handle it answers is the
+// one the old steps make — `.some()`, the derive's `online()`, `.at(k).some()` —
+// at the same node, behind the same flag: a `MaybeKey`'s steps are walked into
+// the handle's path one store step per key step (`maybe_key_path`), and its read
+// and write go through the key's own continuations, in place. (Imported here,
+// below everything above, so the lines above keep their positions.)
+
+import pkg::hash::Hashable;
+import pkg::hash_map::HashMap;
+import pkg::key::{ MaybeKey, StepKind };
+
+/// A type a store handle steps through by a partial key: a derived struct's field,
+/// a derived enum's or an `Option`'s variant, and a map's entry. A list's position
+/// has no node of its own (it shifts under a splice): read an element of a keyed
+/// list with `.by_key(key)`.
+///
+/// The bound of the handles' partial door, `reach`; the compiler holds every
+/// partial step of a key literal passed to it to the same bound, at the type the
+/// step leaves (`app.rows[2]` is refused at the list). `[derive(Storable)]` makes a
+/// struct and an enum one.
+export trait StoreThrough {}
+
+// A derived struct is one by its `StoreFields`, through this blanket, so the derive
+// writes no impl of its own per struct: every impl in a program is a candidate each
+// trait query walks past, and two markers per derived struct cost a large program
+// 0.6 % of its check.
+export impl type T: StoreFields with StoreThrough {}
+
+export impl Option<type P> with StoreThrough {}
+
+export impl HashMap<type K: Hashable, type V> with StoreThrough {}
+
+/// The path and the gate `key`'s steps make below `path` (`gate`, the variant
+/// flag the handle already stands behind): one store step per field, a
+/// variant's payload child `1 + i` (and the slot's own child for a payload of
+/// several) behind that variant's flag, a map entry's keyed child and its
+/// `Some` payload behind the entry's flag — exactly the nodes `.field`,
+/// `.some()`, the derive's variant handles and `.at(k).some()` reach.
+fun maybe_key_path<S, F>(
+	path: Shared<StorePathStep>,
+	gate: Shared<StorePathStep>,
+	key: &MaybeKey<S, F>,
+): (Shared<StorePathStep>, Shared<StorePathStep>) {
+	let parts = &key.erased.parts;
+	mut at = path;
+	mut behind = gate;
+	for step in parts {
+		match step.kind {
+			StepKind::Field => {
+				at = path_child(at, StoreStep::Field(step.index));
+			},
+			StepKind::Variant(let position, let width) => {
+				let child = step.index + 1;
+				behind = flag_path(at, child);
+				at = path_child(at, StoreStep::Field(child));
+				if width > 1 {
+					at = path_child(at, StoreStep::Field(position));
+				}
+			},
+			StepKind::Entry(let hash) => {
+				at = path_child(at, StoreStep::Key(hash));
+				behind = flag_path(at, 1);
+				at = path_child(at, StoreStep::Field(1));
+			},
+			StepKind::Position => panic(i"a store handle cannot follow the list position in `{key.name()}`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`"),
+		}
+	}
+	(at, behind)
+}
+
+export impl Store<type T: StoreThrough> {
+	/// The handle on the place `key` names, through every partial step on its way —
+	/// what field syntax reads past a variant step or a map's entry:
+	/// `app.owner::Some` is `app.reach(App.owner::Some)`, the handle `.some()`
+	/// makes, and `app.scores["ada"]` is `app.reach(App.scores["ada"])`, the one
+	/// `.at("ada").some()` makes (it never inserts). In place: a read copies only
+	/// the leaf, and a write lands through the key's own place.
+	[field_syntax]
+	fun reach<U>(self, key: MaybeKey<T, U>): StoreSome<U> {
+		let (path, gate) = maybe_key_path(self.path, self.path, &key);
+		let lend = self.lend;
+		let modify = self.modify;
+		StoreSome<U> {
+			root = self.root,
+			path,
+			lend = |f: |&U| void| lend(|held: &T| {
+				let _there = key.view(held, f);
+			}),
+			modify = |f: |&mut U| void| modify(|held: &mut T| {
+				let _there = key.change(held, f);
+			}),
+			gate,
+		}
+	}
+}
+
+export impl StoreSome<type P: StoreThrough> {
+	/// The handle on the place `key` names, through this handle's variant and every
+	/// partial step on the key's way (`Store::reach`'s twin).
+	[field_syntax]
+	fun reach<U>(self, key: MaybeKey<P, U>): StoreSome<U> {
+		let (path, gate) = maybe_key_path(self.path, self.gate, &key);
+		let lend = self.lend;
+		let modify = self.modify;
+		StoreSome<U> {
+			root = self.root,
+			path,
+			lend = |f: |&U| void| lend(|held: &P| {
+				let _there = key.view(held, f);
+			}),
+			modify = |f: |&mut U| void| modify(|held: &mut P| {
+				let _there = key.change(held, f);
+			}),
+			gate,
+		}
+	}
+}

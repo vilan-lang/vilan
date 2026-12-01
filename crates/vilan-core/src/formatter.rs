@@ -10326,6 +10326,21 @@ mod reformats {
         );
     }
 
+    /// B711 S3c: a partial step on a handle's field-syntax chain prints as
+    /// the key literal's does — a variant step against its member, a value
+    /// step against it, and the members after — on a value receiver.
+    #[test]
+    fn a_partial_step_on_a_handle_prints_against_its_member() {
+        let source = "fun main() {\n\tlet a = app.owner::Some.name;\n\tlet b = app.shape::Rect.1;\n\
+                      \tlet c = app.depth::Some::Some.get();\n\tlet d = app.scores[\"ada\"].patch(1);\n\
+                      \tlet e = app.owner::Some.nick::Some;\n}\n";
+        assert_formats(source, source);
+        assert_formats(
+            "fun main() {\n\tlet k = app.owner :: Some.name;\n}\n",
+            "fun main() {\n\tlet k = app.owner::Some.name;\n}\n",
+        );
+    }
+
     /// N141: an identity expectation over a source the formatter DECLINES is
     /// a failure, not a pass — `format` hands the declined source back
     /// unchanged, which is exactly what an identity pin expects.
