@@ -34800,13 +34800,44 @@ impl<'src> Analyzer<'src> {
                 .map_or("", |function| function.name),
             _ => "",
         };
-        let call = format!("{method}({subject}.{field})");
+        // B711 S3c: a read FOLDED into the partial door's key (`app.owner
+        // ::Some`) is that door's call on the chain's receiver with the whole
+        // key, so both are read off the call: the key by its literal's own
+        // spelling, the receiver by its own source text.
+        let folded = self
+            .field_syntax_keyed
+            .get(&read_id)
+            .and_then(|key_id| match self.expr_id_to_expr_map.get(key_id) {
+                Some(Expr::Key(steps)) if key_steps_are_partial(steps) => Some(steps),
+                _ => None,
+            })
+            .and_then(|steps| {
+                let root = steps.first()?.owner()?;
+                let Some(Expr::Call(call_id)) = self.expr_id_to_expr_map.get(&read_id) else {
+                    return None;
+                };
+                let receiver_id = *self.function_calls.get(call_id)?.argument_ids.first()?;
+                let receiver_span = **self.span_map.get(&receiver_id)?;
+                let receiver = self
+                    .source_of_id(receiver_id)
+                    .and_then(|source| self.source_text(source))
+                    .and_then(|text| text.get(receiver_span.into_range()))
+                    .filter(|receiver| !receiver.contains('\n'))?;
+                Some((receiver, self.key_path_spelling(root, steps)))
+            });
+        let call = match &folded {
+            Some((_, key)) => format!("{method}({key})"),
+            None => format!("{method}({subject}.{field})"),
+        };
         let read = match written {
             Some(written) => {
-                let receiver = written
-                    .strip_suffix(field)
-                    .and_then(|receiver| receiver.strip_suffix('.'))
-                    .unwrap_or(written);
+                let receiver = match &folded {
+                    Some((receiver, _)) => receiver,
+                    None => written
+                        .strip_suffix(field)
+                        .and_then(|receiver| receiver.strip_suffix('.'))
+                        .unwrap_or(written),
+                };
                 format!("`{written}` reads through `[field_syntax]` as `{receiver}.{call}`")
             }
             None => format!("this read goes through `[field_syntax]` as `.{call}`"),

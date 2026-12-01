@@ -624,3 +624,35 @@ fn partial_door_a_partial_step_alone_loads_std_key() {
         "Some(\"n\")\n",
     );
 }
+
+/// An assignment to a folded read is told the call it stands for: the partial
+/// door's, on the chain's receiver, with the whole key — as a total read's
+/// refusal names its door's call — and never the step's own text as a
+/// receiver.
+#[test]
+fn partial_door_an_assignment_to_a_folded_read_names_its_call() {
+    store_refused(
+        r#"
+        let app = app();
+        app.owner::Some = Person { name = "x", nick = None };
+        "#,
+        "`app.owner::Some` reads through `[field_syntax]` as `app.reach(App.owner::Some)`, a \
+         call, which answers a `StoreSome<Person>`: a value, not a place",
+    );
+    store_refused(
+        r#"
+        let app = app();
+        app.scores["ada"] = 5;
+        "#,
+        "`app.scores[\"ada\"]` reads through `[field_syntax]` as \
+         `app.reach(App.scores[\"ada\"])`, a call",
+    );
+    store_refused(
+        r#"
+        let app = app();
+        app.owner::Some.nick::Some = "x";
+        "#,
+        "`app.owner::Some.nick::Some` reads through `[field_syntax]` as \
+         `app.owner::Some.reach(Person.nick::Some)`, a call",
+    );
+}
