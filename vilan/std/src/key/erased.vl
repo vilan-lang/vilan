@@ -534,15 +534,15 @@ fun hash_of_text(text: str): Option<Hash> {
 // `[0, field]`, `[1, variant, slot]`, `[2, position]`, and `[3, hash]` with the
 // entry's `Hash` as its JSON text (a `str`). No owner and no name rides: both are
 // the root's, and a decode reads them back from `S`'s shape, checking every step on
-// the way (`rebuild_path`). `Task.meta.owner` is `[[0,1],[0,0]]` in JSON, for a `Task`
-// whose `meta` is its second field.
+// the way (`rebuild_path`). `Task.meta.owner` is `[[0,1],[0,0]]` in JSON, for a
+// `Task` whose `meta` is its second field.
 
-/// One past the last position a step carries on the wire. A position rides the `i32`
-/// lane, where a larger index would wrap and name ANOTHER position, and the lane's
-/// last value is where the native JSON reader lands every larger number, so it is no
-/// position either: such a step is written as `-1`, which no decode accepts, and
-/// refused when read. A key that cannot ride the wire fails its decode; it never
-/// arrives as a key to another place.
+/// One past the last position a step carries on the wire. A position rides the
+/// `i32` lane, where a larger index would wrap and name ANOTHER position, and the
+/// lane's last value is where the native JSON reader lands every larger number, so
+/// it is no position either: such a step is written as `-1`, which no decode
+/// accepts, and refused when read. A key that cannot ride the wire fails its
+/// decode; it never arrives as a key to another place.
 let WIRE_POSITIONS: usize = 2147483647;
 
 /// A position as it rides the wire: itself, or `-1` for one the lane cannot carry.
@@ -799,8 +799,9 @@ export impl Key<type S, type F> with Json {
 	}
 }
 
-/// Read back through `parse` and `typed`: a name that names no place of `S`, a place
-/// of another type than `F`, or a place a key may miss (a `MaybeKey`'s) is an error.
+/// Read back through `parse` and `typed`: a name that names no place of `S`, a
+/// place of another type than `F`, or a place a key may miss (a `MaybeKey`'s) is an
+/// error.
 export impl Key<type S, type F> with FromJson {
 	fun from_json(text: str): Result<Key<S, F>, str> {
 		match str::from_json(text) {
