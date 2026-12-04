@@ -47,85 +47,85 @@ subjects = [
 subject = "example:math"
 counter = "instructions:u"
 class = "reference"
-ceiling = 253_769_265
-measured_at = "v0.54.0's seal"
+ceiling = 256_854_640
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:watch"
 counter = "instructions:u"
 class = "reference"
-ceiling = 314_147_244
-measured_at = "v0.54.0's seal"
+ceiling = 318_560_739
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:browser"
 counter = "instructions:u"
 class = "reference"
-ceiling = 1_375_579_726
-measured_at = "v0.54.0's seal"
+ceiling = 1_415_417_182
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:fullstack"
 counter = "instructions:u"
 class = "reference"
-ceiling = 2_880_318_603
-measured_at = "v0.54.0's seal"
+ceiling = 2_937_284_410
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:router"
 counter = "instructions:u"
 class = "reference"
-ceiling = 1_503_825_988
-measured_at = "v0.54.0's seal"
+ceiling = 1_550_816_306
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:reactive-ui"
 counter = "instructions:u"
 class = "reference"
-ceiling = 1_532_108_839
-measured_at = "v0.54.0's seal"
+ceiling = 1_577_881_576
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:ssr"
 counter = "instructions:u"
 class = "reference"
-ceiling = 3_272_039_182
-measured_at = "v0.54.0's seal"
+ceiling = 3_367_294_839
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:canvas"
 counter = "instructions:u"
 class = "reference"
-ceiling = 1_388_523_712
-measured_at = "v0.54.0's seal"
+ceiling = 1_430_053_050
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:rpc"
 counter = "instructions:u"
 class = "reference"
-ceiling = 1_571_201_026
-measured_at = "v0.54.0's seal"
+ceiling = 1_587_541_719
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:todo"
 counter = "instructions:u"
 class = "reference"
-ceiling = 3_932_589_199
-measured_at = "v0.54.0's seal"
+ceiling = 4_031_960_931
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:walkthrough"
 counter = "instructions:u"
 class = "reference"
-ceiling = 4_118_497_406
-measured_at = "v0.54.0's seal"
+ceiling = 4_238_047_012
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "genapp:46"
 counter = "instructions:u"
 class = "reference"
-ceiling = 7_516_332_480
-measured_at = "v0.56.0's seal"
+ceiling = 7_604_944_269
+measured_at = "v0.57.0's seal"
 
 [[row]]
 subject = "example:math"
@@ -232,7 +232,7 @@ max_ratio = 2.3
 scenario = "leaf keystroke"
 metric = "diagnostics_cpu_ms"
 target_ms = 1500
-green_seals = 5
+green_seals = 6
 blocking = true
 mandate = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - the anchors are unchanged; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program), so the figures start a new series."
@@ -241,7 +241,7 @@ series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x 
 scenario = "shared.vl keystroke"
 metric = "diagnostics_cpu_ms"
 target_ms = 500
-green_seals = 5
+green_seals = 6
 blocking = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - the anchors are unchanged; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program), so the figures start a new series."
 
@@ -249,7 +249,7 @@ series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x 
 scenario = "model.vl keystroke"
 metric = "diagnostics_cpu_ms"
 target_ms = 600
-green_seals = 5
+green_seals = 6
 blocking = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - re-anchored in the same method body, `Channel::create` - the keystroke is at `get_client().get_safe()!.create_channel(org, name)` (the org parameter arrived with organizations, kolt@38a7ac9), hover on `create_channel(org, name)`, and the Find References probe moved from `fun global()` (gone) to `fun ids(talk` (`Channel::ids`, the mirrored store's key-set reader, used in four files none open); the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program)."
 
@@ -257,7 +257,7 @@ series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x 
 scenario = "model.vl keystroke, importers open"
 metric = "cpu_ms"
 target_ms = 3000
-green_seals = 5
+green_seals = 6
 blocking = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - the model.vl keystroke's new anchor (`create_channel(org, name)` in `Channel::create`) with client.vl, channel.vl and views.vl open beside it as before; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program)."
 
@@ -265,7 +265,7 @@ series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x 
 scenario = "css keystroke"
 metric = "diagnostics_cpu_ms"
 target_ms = 1300
-green_seals = 5
+green_seals = 6
 blocking = true
 mandate = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - the anchors are unchanged; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program), so the figures start a new series."
@@ -274,91 +274,7 @@ series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x 
 scenario = "parse break"
 metric = "diagnostics_cpu_ms"
 target_ms = 2500
-green_seals = 5
+green_seals = 6
 blocking = true
 mandate = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - re-anchored from `channel_name.adopt(channel.current_name());` (gone from channel.vl with organizations, kolt@38a7ac9) to `let name = Channel { id }.current_name(g.talk());` in the same channel.vl (the hover card's channel arm) - a statement over the `talk.channels().at(id)` boundary, the `(` opened before it as before; the repair row (`parse repair`) is the undo of the same edit; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program)."
-
-[[bump]]
-subject = "example:math"
-class = "reference"
-ratio = 1.005
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0122 in instructions:u, +0.77 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:watch"
-class = "reference"
-ratio = 1.007
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0141 in instructions:u, +0.68 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:browser"
-class = "reference"
-ratio = 1.021
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0290 in instructions:u, +2.38 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:fullstack"
-class = "reference"
-ratio = 1.012
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0199 in instructions:u, +1.43 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:router"
-class = "reference"
-ratio = 1.024
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0312 in instructions:u, +2.65 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:reactive-ui"
-class = "reference"
-ratio = 1.022
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0299 in instructions:u, +2.48 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:ssr"
-class = "reference"
-ratio = 1.021
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0291 in instructions:u, +2.11 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:canvas"
-class = "reference"
-ratio = 1.022
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0299 in instructions:u, +2.45 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:rpc"
-class = "reference"
-ratio = 1.003
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0104 in instructions:u, +0.41 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:todo"
-class = "reference"
-ratio = 1.018
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0253 in instructions:u, +1.89 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "example:walkthrough"
-class = "reference"
-ratio = 1.021
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0290 in instructions:u, +1.97 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
-
-[[bump]]
-subject = "genapp:46"
-class = "reference"
-ratio = 1.004
-reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0118 in instructions:u, +1.18 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
-item = "M213"
