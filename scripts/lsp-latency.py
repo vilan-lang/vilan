@@ -183,7 +183,10 @@ SCENARIOS = [
         # N186 (Order 56): the same keystroke in `Channel::create`'s body, which
         # took the organization when kolt@38a7ac9 (organizations) arrived:
         # `create_channel(name)` became `create_channel(org, name)` - a NEW
-        # series from Order 56 on, on kolt@2684c70.
+        # series from Order 56 on, on kolt@2684c70. v0.57.0: B711 S2b spells the read
+        # `g.talk` (a store handle's field is read with field syntax), so each anchor
+        # names both spellings (`settled`); the statement, the boundary and the series
+        # are the same.
         "name": "model.vl keystroke",
         "file": "src/model.vl",
         "edit": ("\t\tget_client().get_safe()!.create_channel(org, name)", 2),
@@ -232,11 +235,14 @@ SCENARIOS = [
         # series from Order 56 on, on kolt@2684c70.
         "name": "parse break",
         "file": "src/channel.vl",
-        "edit": ("\t\t\tlet name = Channel { id }.current_name(g.talk());", 3),
+        "edit": (("\t\t\tlet name = Channel { id }.current_name(g.talk());",
+                  "\t\t\tlet name = Channel { id }.current_name(g.talk);"), 3),
         "text": "(",
         "repair": "parse repair",
-        "hover": ("Channel { id }.current_name(g.talk());", len("Channel { id }.") + 2),
-        "completion": ("Channel { id }.current_name(g.talk());", len("Channel { id }.")),
+        "hover": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                   len("Channel { id }.") + 2),
+        "completion": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                        len("Channel { id }.")),
     },
 ]
 
@@ -366,11 +372,14 @@ PACKAGE_SCENARIOS = [
     {
         "name": "parse break",
         "file": "src/client/channels/channel.vl",
-        "edit": ("\t\t\tlet name = Channel { id }.current_name(g.talk());", 3),
+        "edit": (("\t\t\tlet name = Channel { id }.current_name(g.talk());",
+                  "\t\t\tlet name = Channel { id }.current_name(g.talk);"), 3),
         "text": "(",
         "repair": "parse repair",
-        "hover": ("Channel { id }.current_name(g.talk());", len("Channel { id }.") + 2),
-        "completion": ("Channel { id }.current_name(g.talk());", len("Channel { id }.")),
+        "hover": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                   len("Channel { id }.") + 2),
+        "completion": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                        len("Channel { id }.")),
     },
 ]
 
@@ -431,9 +440,12 @@ def probes(leaf, entry, second):
         {"name": "switch to a second file", "kind": "switch",
          "prime": {"file": leaf, "edit": ("\tlet theme_modal = create_theme_modal();", 1), "text": " "},
          "file": second,
-         "edit": ("\t\t\tlet name = Channel { id }.current_name(g.talk());", 3), "text": " ",
-         "hover": ("Channel { id }.current_name(g.talk());", len("Channel { id }.") + 2),
-         "completion": ("Channel { id }.current_name(g.talk());", len("Channel { id }."))},
+         "edit": (("\t\t\tlet name = Channel { id }.current_name(g.talk());",
+                  "\t\t\tlet name = Channel { id }.current_name(g.talk);"), 3), "text": " ",
+         "hover": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                   len("Channel { id }.") + 2),
+         "completion": (("Channel { id }.current_name(g.talk());", "Channel { id }.current_name(g.talk);"),
+                        len("Channel { id }."))},
     ]
 
 
@@ -754,6 +766,27 @@ def anchor_offset(text, anchor, scenario, what):
 
 
 ANCHOR_KINDS = ("edit", "hover", "completion", "references")
+
+
+def settled(root, place):
+    """An anchor may name its text in more than one SPELLING - a tuple of needles in place of one - where
+    a breaking release rewrites the line between the base's source and the tip's migrated copy (v0.57.0:
+    B711 S2b turned `g.talk()` into `g.talk`). Each is settled here, once, against the tree being
+    replayed: the first spelling the file holds, or the first written when it holds none (the preflight
+    then names that one). An anchor's offset counts from its start, so its spellings must agree up to
+    the offset. A probe's `prime` place is settled with it. Everything after this sees one needle."""
+    place = dict(place)
+    try:
+        text = (root / place["file"]).read_text()
+    except (OSError, KeyError):
+        text = ""
+    for kind in ANCHOR_KINDS:
+        if kind in place and isinstance(place[kind][0], tuple):
+            spellings, delta = place[kind]
+            place[kind] = (next((spelling for spelling in spellings if spelling in text), spellings[0]), delta)
+    if "prime" in place:
+        place["prime"] = settled(root, place["prime"])
+    return place
 
 # The anchors asked while the scenario's edit is still in the buffer (`measure_edit`'s keystroke-path and
 # settled requests), which must therefore survive the edit.
@@ -1475,7 +1508,7 @@ def main():
     for name in arguments.scenario or []:
         if name not in {s["name"] for s in every}:
             skipped[name] = [f"{name}: no scenario of that name (the names: {[s['name'] for s in every]})"]
-    scenarios, anchors_missing = split_by_anchors(root, scenarios)
+    scenarios, anchors_missing = split_by_anchors(root, [settled(root, scenario) for scenario in scenarios])
     skipped.update(anchors_missing)
     for name, reasons in skipped.items():
         print(f"SKIPPED {name}: " + "; ".join(reasons), file=sys.stderr)
@@ -1898,6 +1931,7 @@ def run_probes_main(arguments, root, described, lsp, version, env, scratch, std_
     chosen = [probe for probe in every if not arguments.scenario or probe["name"] in arguments.scenario]
     if not chosen:
         raise SystemExit(f"no probe named {arguments.scenario}; the names: {[probe['name'] for probe in every]}")
+    chosen = [settled(root, probe) for probe in chosen]
     problems = []
     for probe in chosen:
         places = [probe] + ([dict(probe["prime"], name=probe["name"])] if "prime" in probe else [])

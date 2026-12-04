@@ -1918,6 +1918,83 @@ print("probes:", [(probe["name"], probe["kind"], probe["file"]) for probe in pac
     );
 }
 
+/// v0.57.0: an anchor may name its text in more than one SPELLING, for a line a
+/// breaking release rewrites between the base's source and the tip's migrated
+/// copy (B711 S2b: `g.talk()` became `g.talk`; the seal's first pass SKIPPED the
+/// `parse break` mandate row on the tip for it). `settled` picks, per tree, the
+/// first spelling the file holds - so one scenario lands on both sides - and the
+/// first written when the file holds none, which the preflight then names. A
+/// probe's `prime` place is settled with it, and both committed tables carry the
+/// two spellings of the `parse break` row.
+#[test]
+fn an_anchor_with_two_spellings_lands_on_the_base_and_on_the_migrated_tip() {
+    let scratch = Scratch::new("anchor-spellings");
+    let trees: Vec<PathBuf> = ["called", "field", "neither"]
+        .iter()
+        .map(|name| scratch.path(name))
+        .collect();
+    for (tree, line) in trees.iter().zip([
+        "\tlet name = current(g.talk());\n",
+        "\tlet name = current(g.talk);\n",
+        "\tlet other = 1;\n",
+    ]) {
+        fs::create_dir_all(tree.join("src")).expect("create the tree");
+        fs::write(tree.join("src/channel.vl"), line).expect("write");
+    }
+    let probe = r#"
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("latency", sys.argv[1])
+latency = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(latency)
+spellings = ("\tlet name = current(g.talk());", "\tlet name = current(g.talk);")
+scenario = {"name": "row", "file": "src/channel.vl", "edit": (spellings, 1), "text": " ",
+            "hover": (("current(g.talk());", "current(g.talk);"), 3),
+            "prime": {"file": "src/channel.vl", "edit": (spellings, 1), "text": " "}}
+for path in sys.argv[2:5]:
+    root = pathlib.Path(path)
+    place = latency.settled(root, scenario)
+    print(root.name, "edit:", repr(place["edit"]), "hover:", repr(place["hover"]),
+          "prime:", repr(place["prime"]["edit"]), "problems:", latency.scenario_problems(root, place))
+print("untouched:", scenario["edit"][0] is spellings)
+for table in (latency.SCENARIOS, latency.PACKAGE_SCENARIOS):
+    row = [s for s in table if s["name"] == "parse break"][0]
+    print("committed:", [len(row[kind][0]) for kind in ("edit", "hover", "completion")],
+          all(isinstance(row[kind][0], tuple) for kind in ("edit", "hover", "completion")))
+"#;
+    let output = Command::new("python3")
+        .args(["-I", "-B", "-c"])
+        .arg(probe)
+        .arg(repository_root().join("scripts/lsp-latency.py"))
+        .args(&trees)
+        .output()
+        .expect("run the spellings probe");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    for row in [
+        "called edit: ('\\tlet name = current(g.talk());', 1) hover: ('current(g.talk());', 3) \
+         prime: ('\\tlet name = current(g.talk());', 1) problems: []",
+        "field edit: ('\\tlet name = current(g.talk);', 1) hover: ('current(g.talk);', 3) \
+         prime: ('\\tlet name = current(g.talk);', 1) problems: []",
+        "neither edit: ('\\tlet name = current(g.talk());', 1) hover: ('current(g.talk());', 3)",
+        "untouched: True",
+    ] {
+        assert!(text.contains(row), "missing `{row}`:\n{text}");
+    }
+    // The tree that holds neither spelling is refused by the first one's name.
+    assert!(
+        text.contains(
+            "row: the edit anchor '\\\\tlet name = current(g.talk());' is not in src/channel.vl"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("committed: [2, 2, 2] True").count(),
+        2,
+        "{text}"
+    );
+}
+
 /// N208 (1): the packages layout's generated inputs (`lib/lucide/src/icons`,
 /// `lib/search-dict/data`) are carried into the archive's copy beside the flat
 /// layout's, by BOTH scripts from one list - and a path the archive already

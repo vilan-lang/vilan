@@ -278,3 +278,87 @@ green_seals = 5
 blocking = true
 mandate = true
 series = "Order 56 (N186): target RULED 2026-11-03 by the owner (interim, ~1.1x the quiet estimate; re-taken at the Order 56 seal; the 500 ms mandate stays the arc's goal) - re-anchored from `channel_name.adopt(channel.current_name());` (gone from channel.vl with organizations, kolt@38a7ac9) to `let name = Channel { id }.current_name(g.talk());` in the same channel.vl (the hover card's channel arm) - a statement over the `talk.channels().at(id)` boundary, the `(` opened before it as before; the repair row (`parse repair`) is the undo of the same edit; the exhibit moved from kolt@46c5b59 (the Order 55 seal's pinned copy) to the owner's kolt@2684c70 (2026-11-02, organizations, editor, documents, tasks, desktop: about three times the program)."
+
+[[bump]]
+subject = "example:math"
+class = "reference"
+ratio = 1.005
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0122 in instructions:u, +0.77 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:watch"
+class = "reference"
+ratio = 1.007
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0141 in instructions:u, +0.68 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:browser"
+class = "reference"
+ratio = 1.021
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0290 in instructions:u, +2.38 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:fullstack"
+class = "reference"
+ratio = 1.012
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0199 in instructions:u, +1.43 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:router"
+class = "reference"
+ratio = 1.024
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0312 in instructions:u, +2.65 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:reactive-ui"
+class = "reference"
+ratio = 1.022
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0299 in instructions:u, +2.48 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:ssr"
+class = "reference"
+ratio = 1.021
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0291 in instructions:u, +2.11 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:canvas"
+class = "reference"
+ratio = 1.022
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0299 in instructions:u, +2.45 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:rpc"
+class = "reference"
+ratio = 1.003
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0104 in instructions:u, +0.41 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:todo"
+class = "reference"
+ratio = 1.018
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0253 in instructions:u, +1.89 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "example:walkthrough"
+class = "reference"
+ratio = 1.021
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0290 in instructions:u, +1.97 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
+
+[[bump]]
+subject = "genapp:46"
+class = "reference"
+ratio = 1.004
+reason = "The v0.57.0 seal (next 3d3e1f6c against the ceiling of v0.54.0's seal): x1.0118 in instructions:u, +1.18 % since v0.56.1. The cost is the struct keys (B711 S1 to S5). Measured stage by stage with each stage's saved release build: a program that loads the store module pays for the handles' `[field_syntax]` doors and the key types beside them (S1a and S1c about +0.6 % each on example:router, S2b +0.2 %, S3a and S3b +0.25 % each, S3c's partial door +0.55 %; S4 and S5 nothing), and one that names no key pays what M211's on-demand load of std::key left (example:math +0.8 %). The row was at x1.0045 to x1.0093 of this ceiling at v0.56.1 already. M213 asks for the cost back"
+item = "M213"
