@@ -66,7 +66,8 @@ use std::fmt::Write as _;
 
 use vilan_core::analyzer::{
     AdaptedInstance, Backing, BackingValue, ContinuationPath, CopyDecision, Expr, ExprIfBranch,
-    ExprMatchLeg, ExprPattern, GenericDispatch, Intrinsic, Program, RENDER_MEMBER, TryDispatch,
+    ExprMatchLeg, ExprPattern, GenericDispatch, Intrinsic, KeyLiteralStep, Program, RENDER_MEMBER,
+    TryDispatch,
 };
 use vilan_core::captures::{mutates_its_receiver, reads_its_receiver_in_place};
 use vilan_core::error::Error;
@@ -420,6 +421,86 @@ enum Step {
     Slot(String),
     /// A subscript: the subscript expression and its index expression (F90).
     Index(Id, Id),
+    /// A subscript through a struct key HELD in a value (B711 S1b): the key
+    /// expression. A literal key's subscript is its field chain, a `Slot`.
+    Key(Id),
+}
+
+/// The Rust field a native `Key<S, F>` carries its access in (B711 S1b, R11):
+/// no vilan field, so no source can name it.
+const KEY_ACCESS: &str = "__access";
+
+/// One step of a `const` key's path, as [`const_key_steps`] reads it.
+enum ConstKeyStep {
+    /// A field (its index) or a variant's payload slot (the variant's index
+    /// and the slot).
+    Declared(usize, Option<usize>),
+    /// B711 S3b: a list's or an array's position.
+    Position(usize),
+    /// B711 S3b: a map's entry, by its key's `Hash` (a JS primitive).
+    Entry(vilan_core::interpreter::ConstValue),
+}
+
+/// The steps of a `const` key's path, out of `std::key`'s layout (`[[parts]]`,
+/// each part `[owner, index, name, kind]`).
+fn const_key_steps(items: &[vilan_core::interpreter::ConstValue]) -> Option<Vec<ConstKeyStep>> {
+    use vilan_core::interpreter::ConstValue;
+    let [ConstValue::Array(path)] = items else {
+        return None;
+    };
+    let [ConstValue::Array(parts)] = path.as_slice() else {
+        return None;
+    };
+    parts
+        .iter()
+        .map(|part| {
+            let ConstValue::Array(step) = part else {
+                return None;
+            };
+            let index = match step.get(1) {
+                Some(ConstValue::Number(index)) if *index >= 0.0 => *index as usize,
+                _ => return None,
+            };
+            // `StepKind`: `[0]` a field, `[1, position, width]` a variant's
+            // payload slot (B711 S3a), `[2]` a position, `[3, hash]` an entry
+            // (S3b).
+            let slot = match step.get(3) {
+                Some(ConstValue::Array(kind)) => match kind.as_slice() {
+                    [ConstValue::Number(tag), ConstValue::Number(position), ..]
+                        if *tag == 1.0 && *position >= 0.0 =>
+                    {
+                        Some(*position as usize)
+                    }
+                    [ConstValue::Number(tag)] if *tag == 2.0 => {
+                        return Some(ConstKeyStep::Position(index));
+                    }
+                    [ConstValue::Number(tag), hash] if *tag == 3.0 => {
+                        return Some(ConstKeyStep::Entry(hash.clone()));
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            Some(ConstKeyStep::Declared(index, slot))
+        })
+        .collect()
+}
+
+/// A `const` `Hash` — the JS primitive it is — as `vilan_rt::Hash`.
+fn const_hash(value: &vilan_core::interpreter::ConstValue) -> Option<String> {
+    use vilan_core::interpreter::ConstValue;
+    Some(match value {
+        ConstValue::Str(text) => format!("vilan_rt::Hash::Text(vilan_rt::str_new({text:?}))"),
+        ConstValue::Number(number) => format!("vilan_rt::Hash::Number({number:?}f64)"),
+        ConstValue::Bool(value) => format!("vilan_rt::Hash::Bool({value})"),
+        ConstValue::Null => "vilan_rt::Hash::Null".to_string(),
+        _ => return None,
+    })
+}
+
+/// How many value steps `steps` holds so far: the next one's operand number.
+fn steps_operands(steps: &[KeyLiteralStep]) -> usize {
+    vilan_core::analyzer::key_operands(steps).count()
 }
 
 /// What a [`Step`] spine reads through: a `Shared` view call's cell, or a
@@ -512,6 +593,23 @@ struct Emitter<'a, 'src> {
     /// Nominal type declarations, keyed by (declaration, its concrete
     /// arguments). `Pair<i32>` and `Pair<str>` are two Rust structs.
     types: BTreeMap<usize, String>,
+    /// B711 S1b: each distinct key literal's value, to the function that
+    /// copies it out of its `thread_local!` ([`Emitter::key_literal`]).
+    key_literals: HashMap<String, String>,
+    /// B711 S4: each root type's shape (`shape_of<S>()`), by the type's key, to
+    /// the function that copies it out of its `thread_local!`
+    /// ([`Emitter::emit_key_shape`]).
+    key_shapes: HashMap<String, String>,
+    /// B711 S4: each root type's walk functions (a key's access from run-time
+    /// data), by the type's key, to their stem: `{stem}_read`, `{stem}_write`
+    /// ([`Emitter::emit_key_walk`]).
+    key_walks: HashMap<String, String>,
+    /// B711 S2b: the KEY parameter of every `[field_syntax]` method — a value
+    /// in vilan that this backend receives by reference, as it does a bare
+    /// `self` ([`Emitter::receiving_form`]): the door only reads its key, and
+    /// a field-syntax read hands it a literal, which is then lent from its
+    /// `thread_local!` instead of copied ([`Emitter::key_literal`]).
+    door_keys: HashSet<Id>,
     type_instances: HashMap<(Id, Vec<String>), Reserved>,
     /// The next reserved slot. Functions and types number independently
     /// (they are two sections of the file).
@@ -854,6 +952,19 @@ struct Emitter<'a, 'src> {
     tuple_walks: usize,
 }
 
+/// B711 S2b: the key parameter of each `[field_syntax]` method
+/// ([`Emitter::door_keys`]).
+fn door_keys(program: &Program<'_>) -> HashSet<Id> {
+    let surface = program.field_syntax();
+    program
+        .field_syntax_methods
+        .iter()
+        .filter_map(|(_, member)| surface.function_of(*member))
+        .filter_map(|function| program.functions.get(&function))
+        .filter_map(|function| function.parameters.get(1).copied())
+        .collect()
+}
+
 /// One object type's Rust trait: its name and its slots, each slot's
 /// signature rendered ONCE, at the object's own arguments, so an impl written
 /// later — under another body's substitution — repeats it verbatim.
@@ -947,6 +1058,10 @@ impl<'a, 'src> Emitter<'a, 'src> {
             context_assumptions: Vec::new(),
             dispatched_bindings: HashMap::default(),
             types: BTreeMap::new(),
+            key_literals: HashMap::default(),
+            key_shapes: HashMap::default(),
+            key_walks: HashMap::default(),
+            door_keys: door_keys(program),
             type_instances: HashMap::default(),
             next_function_slot: 0,
             next_type_slot: 0,
@@ -1098,6 +1213,12 @@ impl<'a, 'src> Emitter<'a, 'src> {
         }
 
         let mut source = String::from(PRELUDE);
+        // B711 S1c: a tuple key's place is a method (`t.tuple_ref::<U>(k)`),
+        // so a view of a tuple reaches its element through the view, not
+        // through a borrow of the binding holding it.
+        if !self.program.tuple_key_subscripts.is_empty() {
+            source.push_str("use vilan_rt::TupleKeyed as _;\n");
+        }
         for declaration in self.types.values() {
             source.push('\n');
             source.push_str(declaration);
@@ -1456,6 +1577,114 @@ impl<'a, 'src> Emitter<'a, 'src> {
             loans.push((*group, writes, *argument));
         }
         Ok(())
+    }
+
+    /// B711 S1b: a call handed two loans into one binding, one of them `&mut`
+    /// and one reaching its place through a struct key HELD in a value —
+    /// `both(&mut s[j], &mut s[k])`. Vilan declines exclusivity, so the
+    /// checker accepts it, as it accepts `both(&mut s.a, &mut s.b)`. Rust takes
+    /// two `&mut` into one value only where it can see the places are
+    /// disjoint fields; a held key's place is chosen at run time (as a list
+    /// element's is), so rustc would refuse the emitted call (E0499) and the
+    /// user would read a backend defect. It is refused by name instead. A key
+    /// LITERAL's place is its field chain, so it is the field form, whatever
+    /// that answers.
+    fn refuse_two_loans_through_a_held_key(
+        &self,
+        conventions: &[Receiving],
+        argument_ids: &[Id],
+    ) -> Result<(), Error> {
+        if self.program.key_subscripts.is_empty() {
+            return Ok(());
+        }
+        let mut loans: Vec<(Id, bool, bool, Id)> = Vec::new();
+        for (index, argument) in argument_ids.iter().enumerate() {
+            let writes = match conventions.get(index) {
+                Some(Receiving::RefMut) => true,
+                Some(Receiving::Ref) => false,
+                _ => continue,
+            };
+            let place = match self.program.entity_map.get(argument) {
+                Some(&Expr::Reference(place, _)) => place,
+                _ => continue,
+            };
+            let Some(root) = self.root_binding_of_place(place) else {
+                continue;
+            };
+            let through_a_key = self.place_reaches_through_a_held_key(place);
+            if let Some(&(_, _, _, other_place)) =
+                loans
+                    .iter()
+                    .find(|(other_root, other_writes, other_key, _)| {
+                        *other_root == root
+                            && (writes || *other_writes)
+                            && (through_a_key || *other_key)
+                    })
+            {
+                // B711 S1c: a tuple key's position is chosen at run time too.
+                let tuple = [place, other_place]
+                    .iter()
+                    .any(|place| self.place_reaches_through_a_held_tuple_key(*place));
+                return Err(unsupported(
+                    if tuple {
+                        "two loans into one value at a call, one of them `&mut` and one through a \
+                         tuple key held in a value (`both(&mut t[j], &mut t[k])`: the key's \
+                         position is chosen at run time, so Rust cannot see the two are apart)"
+                    } else {
+                        "two loans into one value at a call, one of them `&mut` and one through a \
+                         struct key held in a value (`both(&mut s[j], &mut s[k])`: the key's place \
+                         is chosen at run time, so Rust cannot see the two are apart)"
+                    },
+                    self.span_of(*argument),
+                ));
+            }
+            loans.push((root, writes, through_a_key, place));
+        }
+        Ok(())
+    }
+
+    /// Whether a place spine passes through a subscript by a struct key held
+    /// in a value (B711 S1b).
+    fn place_reaches_through_a_held_key(&self, mut place: Id) -> bool {
+        loop {
+            match self.program.entity_map.get(&place) {
+                Some(&Expr::Index(subject, index)) => {
+                    if self.program.key_subscripts.contains(&place)
+                        && self.key_literal_steps(index).is_none()
+                    {
+                        return true;
+                    }
+                    place = subject;
+                }
+                Some(
+                    &Expr::Field(subject, _, _)
+                    | &Expr::TupleIndex(subject, _, _)
+                    | &Expr::Dereference(subject),
+                ) => place = subject,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether a place spine passes through a subscript by a TUPLE key
+    /// (B711 S1c) — always held in a value.
+    fn place_reaches_through_a_held_tuple_key(&self, mut place: Id) -> bool {
+        loop {
+            match self.program.entity_map.get(&place) {
+                Some(&Expr::Index(subject, index)) => {
+                    if self.program.tuple_key_subscripts.contains_key(&index) {
+                        return true;
+                    }
+                    place = subject;
+                }
+                Some(
+                    &Expr::Field(subject, _, _)
+                    | &Expr::TupleIndex(subject, _, _)
+                    | &Expr::Dereference(subject),
+                ) => place = subject,
+                _ => return false,
+            }
+        }
     }
 
     /// F124: the ROOT binding a borrowed place names — a local `let` (a
@@ -3806,8 +4035,22 @@ impl<'a, 'src> Emitter<'a, 'src> {
             .filter(|field| self.owes_a_teardown(field.type_id, &mut HashSet::new()))
             .count();
         let holds_a_resource = teardown_fields > 1;
+        // B711 S1b (R11): std's `Key<S, F>` carries its ACCESS natively, beside
+        // the `erased` path that is its identity on both backends — see
+        // [`vilan_rt::KeyAccess`]. It is no declared field, so the renderings
+        // below (`Js`, `Json`) and every field walk leave it out, and its
+        // `PartialEq` answers `true`, so the derived one compares the paths.
+        let key_access = if self.program.key_struct_id == Some(id) {
+            Some(self.key_access_type(&entries, false, span))
+        } else if self.program.maybe_key_struct_id == Some(id) {
+            // S3a: a `MaybeKey`'s access answers `Option`.
+            Some(self.key_access_type(&entries, true, span))
+        } else {
+            None
+        };
         self.current_substitution = saved;
         let rendered_types = rendered_types?;
+        let key_access = key_access.transpose()?;
         // Two questions, not one. `PartialEq` needs to know which FIELDS are
         // themselves closures (those compare by `ptr_eq`); `Js` and `Json` need
         // to know whether a closure is reachable at all, since a container of
@@ -3849,6 +4092,9 @@ impl<'a, 'src> Emitter<'a, 'src> {
         }
         for (name, rendered) in declared {
             let _ = writeln!(out, "    {}: {rendered},", sanitize(name));
+        }
+        if let Some(access) = &key_access {
+            let _ = writeln!(out, "    {KEY_ACCESS}: {access},");
         }
         let _ = writeln!(out, "}}");
         // F97: the `Drop` impl's body runs first, then the fields drop.
@@ -4581,6 +4827,18 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     steps.push(Step::Slot(self.tuple_slot_path(current, offset, width)?));
                     current = subject;
                 }
+                Expr::Index(subject, index) if self.program.key_subscripts.contains(&current) => {
+                    match self.key_literal_steps(index) {
+                        Some(key_steps) => {
+                            steps.push(Step::Slot(
+                                self.key_field_chain(&key_steps, self.span_of(current))
+                                    .ok()?,
+                            ));
+                        }
+                        None => steps.push(Step::Key(index)),
+                    }
+                    current = subject;
+                }
                 Expr::Index(subject, index) => {
                     steps.push(Step::Index(current, index));
                     current = subject;
@@ -4628,6 +4886,19 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     // a cell panics in vilan's words at its vilan site.
                     let location = self.subscript_location(node, depth)?;
                     path = format!("(*({path}).vilan_at(({name}) as usize, {location}))");
+                }
+                // B711 S1b: a held key's access, settled with the subscripts.
+                Step::Key(index) => {
+                    let access = self.held_key_access(index, depth, true)?;
+                    let name = format!("{prefix}{settled}");
+                    *settled += 1;
+                    if let Some(element) = self.tuple_key_element(index) {
+                        let _ = write!(subscripts, "let {name} = {access}; ");
+                        path = format!("(*({path}).tuple_ref{element}({name}))");
+                        continue;
+                    }
+                    let _ = write!(subscripts, "let {name} = &{access}; ");
+                    path = format!("(*vilan_rt::key_ref({name}, &{path}))");
                 }
             }
         }
@@ -5374,7 +5645,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     && referenced.contains(parameter)
             })
             .collect();
-        let parameters: Vec<String> = parameters
+        let parameters: Vec<(Id, String)> = parameters
             .into_iter()
             .filter(|(parameter, _)| {
                 !self
@@ -5383,11 +5654,12 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     .contains_key(parameter)
                     || declared.contains(parameter)
             })
-            .map(|(_, rendered)| rendered)
             .collect();
         if let Some(record) = self.instance_contexts.get_mut(name) {
             record.declared = Some(declared);
         }
+        let (parameters, returned, lifetimes) =
+            Self::name_the_borrowed_lifetime(function, parameters, returned);
 
         let mut out = String::new();
         // F25: whether `main`'s body was opened inside a `main_guard` closure
@@ -5436,7 +5708,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         } else {
             let _ = writeln!(
                 out,
-                "{}fn {name}({}) -> {returned} {{",
+                "{}fn {name}{lifetimes}({}) -> {returned} {{",
                 if is_async { "async " } else { "" },
                 parameters.join(", ")
             );
@@ -5482,6 +5754,56 @@ impl<'a, 'src> Emitter<'a, 'src> {
     /// `Self`, and reading only the declaration emitted `-> ()` for a body that
     /// hands back an `Id` — rustc's `expected Id_8605, found ()`. JavaScript
     /// never had to ask, which is why the gap survived S1a.
+    /// B760: a view return over two or more reference parameters names its
+    /// lifetime. Rust elides an output lifetime only from a lone reference
+    /// input, so `fun from_left(left: &mut T, right: &T): &mut F borrows left`
+    /// was rustc's E0106. The parameters the return BORROWS (its `borrows`
+    /// positions) and the return share one named lifetime, `'v`; every other
+    /// reference keeps its own elided one, which is what the `borrows` clause
+    /// says (the view does not outlive `right`'s loan only if it borrows it).
+    /// A view inside a returned payload (`Option<&mut T>`) is not covered.
+    fn name_the_borrowed_lifetime(
+        function: &vilan_core::analyzer::Function<'src>,
+        parameters: Vec<(Id, String)>,
+        returned: String,
+    ) -> (Vec<String>, String, &'static str) {
+        let reference_of = |rendered: &str| rendered.find(": &").map(|at| at + 2);
+        let references = parameters
+            .iter()
+            .filter(|(_, rendered)| reference_of(rendered).is_some())
+            .count();
+        let returns_a_reference = returned.starts_with('&');
+        if !(function.returns_view || function.returns_mut_view)
+            || !returns_a_reference
+            || references < 2
+            || function.borrows.is_empty()
+        {
+            return (
+                parameters
+                    .into_iter()
+                    .map(|(_, rendered)| rendered)
+                    .collect(),
+                returned,
+                "",
+            );
+        }
+        let parameters = parameters
+            .into_iter()
+            .map(|(parameter, mut rendered)| {
+                let borrowed = function
+                    .parameters
+                    .iter()
+                    .position(|declared| *declared == parameter)
+                    .is_some_and(|position| function.borrows.contains(&(position as u32)));
+                if borrowed && let Some(at) = reference_of(&rendered) {
+                    rendered.insert_str(at + 1, "'v ");
+                }
+                rendered
+            })
+            .collect();
+        (parameters, format!("&'v {}", &returned[1..]), "<'v>")
+    }
+
     fn return_type_of(&self, function: &vilan_core::analyzer::Function<'src>) -> Option<TypeId> {
         if let Some(type_id) = function.return_type_id {
             return Some(type_id);
@@ -5712,6 +6034,13 @@ impl<'a, 'src> Emitter<'a, 'src> {
             Convention::Ref => Receiving::Ref,
             Convention::RefMut => Receiving::RefMut,
             Convention::Bare if parameter.name == "self" && !parameter.mutable => Receiving::Ref,
+            Convention::Bare
+                if !parameter.mutable
+                    && !parameter.lazy
+                    && self.door_keys.contains(&parameter.id) =>
+            {
+                Receiving::Ref
+            }
             Convention::Bare | Convention::Own => Receiving::ByValue,
         }
     }
@@ -6084,6 +6413,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 self.number_literal(id, whole, fraction, suffix, span)?
             }
             Expr::String(text) => format!("vilan_rt::str_new({})", rust_string(text)),
+            Expr::Key(steps) => self.key_literal(id, &steps, depth, span)?,
             // debugging.md S0: a `[track_caller]` call's location argument, a
             // `Copy` handle over a `&'static str`.
             Expr::CallerLocation(anchor) => format!(
@@ -6187,8 +6517,8 @@ impl<'a, 'src> Emitter<'a, 'src> {
             }
             Expr::Binary(op, left, right) => self.binary(id, op, left, right, depth, span)?,
             Expr::Unary(op, operand) => match op {
-                '!' => format!("!({})", self.expression(operand, depth)?),
-                '-' => format!("-({})", self.expression(operand, depth)?),
+                '!' => format!("!({})", self.condition_value(operand, depth)?),
+                '-' => format!("-({})", self.condition_value(operand, depth)?),
                 other => {
                     return Err(unsupported(&format!("the unary operator `{other}`"), span));
                 }
@@ -6205,7 +6535,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     Some(condition) => match self.capturing_condition(condition, depth)? {
                         Some((parts, captured)) => (format!("while {parts}"), captured),
                         None => (
-                            format!("while {}", self.expression(condition, depth)?),
+                            format!("while {}", self.condition_value(condition, depth)?),
                             Vec::new(),
                         ),
                     },
@@ -6270,6 +6600,15 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 let subject_text = self.expression(subject, depth)?;
                 let field = self.field_name(subject, index, span)?;
                 format!("{subject_text}.{field}")
+            }
+            // B711 S1b: `s[k]` — the field chain through a literal, the field
+            // borrowed through a held key's access (R11).
+            Expr::Index(subject, index) if self.program.key_subscripts.contains(&id) => {
+                if let Some(read) = self.shared_view_field_read(id, depth)? {
+                    return Ok(read);
+                }
+                let subject_text = self.expression(subject, depth)?;
+                self.key_subscript_read(&subject_text, index, depth, span)?
             }
             Expr::Index(subject, index) => {
                 if let Some(read) = self.shared_view_field_read(id, depth)? {
@@ -6949,12 +7288,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         // &Holder): List<i32> { &holder.items }` emitted `&holder.items` against
         // a signature promising a value.
         if !self.current_returns_view && !self.declaring_a_view && self.reads_through_a_view(id) {
-            if let Some(&Expr::Reference(operand, _)) = self.program.entity_map.get(&id) {
-                let operand_text = self.expression(operand, depth)?;
-                return Ok(format!("({operand_text}).clone()"));
-            }
-            let text = self.expression(id, depth)?;
-            return Ok(format!("({text}).clone()"));
+            return self.view_leaf_read(id, depth);
         }
         let text = self.expression(id, depth)?;
         // F62: a field read through a `Shared` view is already a copy out of
@@ -7069,6 +7403,31 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 .is_some_and(|type_id| self.is_resource_type(type_id))
     }
 
+    /// B109: the VALUE of a [`Self::reads_through_a_view`] leaf — the place a
+    /// `&place` names, or a `borrows` call's answer, copied out (rule 1).
+    fn view_leaf_read(&mut self, id: Id, depth: usize) -> Result<String, Error> {
+        if let Some(&Expr::Reference(operand, _)) = self.program.entity_map.get(&id) {
+            let operand_text = self.expression(operand, depth)?;
+            return Ok(format!("({operand_text}).clone()"));
+        }
+        let text = self.expression(id, depth)?;
+        Ok(format!("({text}).clone()"))
+    }
+
+    /// B749/B750: a condition (`if`, `else if`, a `for` loop's, a `match`
+    /// guard) or a unary operand — a position that reads a VALUE, as an
+    /// operator's operand does ([`Self::binary`] reads both through
+    /// `value_of`). A `borrows` call answering `&bool` is a reference here,
+    /// and `if flag(&holder)` was rustc E0308; it is read through, as on the
+    /// JS backend. A view binding or `&place` there is the checker's refusal
+    /// (spec §6.3), so every other condition renders unchanged.
+    fn condition_value(&mut self, id: Id, depth: usize) -> Result<String, Error> {
+        if self.reads_through_a_view(id) {
+            return self.view_leaf_read(id, depth);
+        }
+        self.expression(id, depth)
+    }
+
     /// Whether `id` is a leaf that names STORAGE without being a place — a
     /// written `&place`, or a call to a `borrows` function. Both answer a
     /// reference natively and a value is what the position wants.
@@ -7090,6 +7449,9 @@ impl<'a, 'src> Emitter<'a, 'src> {
             return false;
         }
         match self.program.entity_map.get(&subject) {
+            // B750: a written `&place` subject (`match &holder.kind { .. }`)
+            // is a reference natively, as a loan is.
+            Some(Expr::Reference(..)) => true,
             Some(Expr::Parameter(_)) => self.reads_a_loaned_parameter(subject),
             Some(Expr::Local(binding)) => {
                 self.reads_a_loaned_parameter(subject)
@@ -7619,6 +7981,13 @@ impl<'a, 'src> Emitter<'a, 'src> {
         depth: usize,
     ) -> Result<(), Error> {
         match self.program.entity_map.get(&place).cloned() {
+            Some(Expr::Index(subject, index)) if self.program.key_subscripts.contains(&place) => {
+                self.hoist_subscripts(subject, prelude, depth)?;
+                if let Some(name) = self.hoist_key_index(index, prelude, depth)? {
+                    self.hoisted.insert(index, name);
+                }
+                Ok(())
+            }
             Some(Expr::Index(subject, index)) => {
                 self.hoist_subscripts(subject, prelude, depth)?;
                 let name = format!("__hoist{}", self.hoisted.len());
@@ -7840,6 +8209,17 @@ impl<'a, 'src> Emitter<'a, 'src> {
             self.program.entity_map.get(&target).cloned(),
             self.program.entity_map.get(&reread).cloned(),
         ) {
+            (
+                Some(Expr::Index(target_subject, target_index)),
+                Some(Expr::Index(reread_subject, reread_index)),
+            ) if self.program.key_subscripts.contains(&target) => {
+                self.pair_places(target_subject, reread_subject, prelude, depth)?;
+                if let Some(name) = self.hoist_key_index(target_index, prelude, depth)? {
+                    self.hoisted.insert(target_index, name.clone());
+                    self.hoisted.insert(reread_index, name);
+                }
+                Ok(())
+            }
             (
                 Some(Expr::Index(target_subject, target_index)),
                 Some(Expr::Index(reread_subject, reread_index)),
@@ -9176,6 +9556,18 @@ impl<'a, 'src> Emitter<'a, 'src> {
             {
                 Ok("()".to_string())
             }
+            // A `Hash` is a JS primitive in a `const` value (B711 S3b: an
+            // entry step's), natively the runtime's enum over it.
+            (
+                ConstValue::Str(_) | ConstValue::Number(_) | ConstValue::Bool(_) | ConstValue::Null,
+                _,
+            ) if resolved.is_some_and(|type_id| {
+                self.rust_type(type_id, span)
+                    .is_ok_and(|rendered| rendered == "vilan_rt::Hash")
+            }) =>
+            {
+                const_hash(value).ok_or_else(|| unsupported("a `const` hash of no primitive", span))
+            }
             (ConstValue::Str(text), _) => Ok(format!("vilan_rt::str_new({text:?})")),
             (ConstValue::Bool(value), _) => Ok(value.to_string()),
             (ConstValue::Number(number), _) => {
@@ -9381,6 +9773,17 @@ impl<'a, 'src> Emitter<'a, 'src> {
         self.current_substitution = saved;
         if let Some(error) = failed {
             return Err(error);
+        }
+        // B711 S1b: a `const` key (`const Task.meta.owner`) is its path; its
+        // access is rebuilt from the path's positions over its root type.
+        if self.program.key_struct_id == Some(struct_id)
+            || self.program.maybe_key_struct_id == Some(struct_id)
+        {
+            let positions = const_key_steps(items).ok_or_else(|| {
+                unsupported("a `const` key whose path this backend cannot read", span)
+            })?;
+            let access = self.key_access_from_positions(struct_id, arguments, &positions, span)?;
+            fields.push(format!("{KEY_ACCESS}: {access}"));
         }
         Ok(format!("{name} {{ {} }}", fields.join(", ")))
     }
@@ -9824,7 +10227,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                         }
                         format!("if let {pattern_text} = {subject_text}")
                     }
-                    None => format!("if {}", self.expression(*condition, depth)?),
+                    None => format!("if {}", self.condition_value(*condition, depth)?),
                 };
                 let mut body = String::new();
                 let walked = self.emit_block(statements, *tail, &mut body, depth + 1);
@@ -10212,33 +10615,11 @@ impl<'a, 'src> Emitter<'a, 'src> {
         } else if destructures && !self.moves_an_owned_resource(subject) {
             subject_text = self.copy_a_pattern_subject(subject, subject_text);
         }
-        // A `str` subject is matched as a `&str`, which is the only form a
-        // string LITERAL pattern has natively — see [`Emitter::pattern`]. The
-        // question is asked of the PATTERNS rather than of the subject's type
-        // because a subject that is a call (`s.trim()`) carries no type on its
-        // own id, and a string literal in a leg is the whole evidence.
-        let matches_a_string = legs.iter().any(|leg| match &leg.pattern {
-            ExprPattern::Literal(id) => Self::string_pattern_text(self.program, *id).is_some(),
-            // A `str`-BACKED enum's variant is a string literal too.
-            ExprPattern::Variant(enum_id, _, _) => self
-                .program
-                .enums
-                .get(enum_id)
-                .is_some_and(|declaration| declaration.backing == Some(Backing::Str)),
-            _ => false,
-        });
+        let matches_a_string = legs
+            .iter()
+            .any(|leg| self.pattern_matches_a_string(&leg.pattern));
         if matches_a_string {
-            subject_text = if self.matches_a_string_through_a_loan(subject, &subject_text) {
-                // F154: a binding held as a LOAN (`self` of a `str`-backed
-                // enum's method is a `&Rc<str>`: its synthesized `value()`,
-                // and any `match self` over its variants) — `&*` stops at
-                // `&Rc<str>`, which no `&str` literal matches (rustc E0308).
-                // `AsRef` reaches the `str` through either form, so a binding
-                // read as a loan that is a value after all still builds.
-                format!("AsRef::<str>::as_ref(&({subject_text}))")
-            } else {
-                format!("&*({subject_text})")
-            };
+            subject_text = self.string_subject(subject, subject_text);
         }
         let pad = Self::indent(depth);
         let leg_pad = Self::indent(depth + 1);
@@ -10257,7 +10638,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
             // the next leg.
             if let Some(guard) = leg.guard {
                 let condition =
-                    self.expecting_nothing(|emitter| emitter.expression(guard, depth + 1))?;
+                    self.expecting_nothing(|emitter| emitter.condition_value(guard, depth + 1))?;
                 guards.push(format!("({condition})"));
             }
             let pattern = if guards.is_empty() {
@@ -10587,6 +10968,43 @@ impl<'a, 'src> Emitter<'a, 'src> {
         resolved
     }
 
+    /// A `str` subject is matched as a `&str`, which is the only form a
+    /// string LITERAL pattern has natively — see [`Emitter::pattern`]. The
+    /// question is asked of the PATTERNS rather than of the subject's type
+    /// because a subject that is a call (`s.trim()`) carries no type on its
+    /// own id, and a string literal in a leg is the whole evidence. A `match`
+    /// and an `is` ask it alike: an `is` asked nothing, so `x is Named::B`
+    /// over a `str`-backed enum, and `s is "x"` over a `str`, matched the
+    /// `Rc<str>` against a `&str` (rustc E0308, B750).
+    fn pattern_matches_a_string(&self, pattern: &ExprPattern) -> bool {
+        match pattern {
+            ExprPattern::Literal(id) => Self::string_pattern_text(self.program, *id).is_some(),
+            // A `str`-BACKED enum's variant is a string literal too.
+            ExprPattern::Variant(enum_id, _, _) => self
+                .program
+                .enums
+                .get(enum_id)
+                .is_some_and(|declaration| declaration.backing == Some(Backing::Str)),
+            _ => false,
+        }
+    }
+
+    /// A subject [`Self::pattern_matches_a_string`] said is matched as a
+    /// `&str`, rendered as one.
+    fn string_subject(&self, subject: Id, subject_text: String) -> String {
+        if self.matches_a_string_through_a_loan(subject, &subject_text) {
+            // F154: a binding held as a LOAN (`self` of a `str`-backed
+            // enum's method is a `&Rc<str>`: its synthesized `value()`,
+            // and any `match self` over its variants) — `&*` stops at
+            // `&Rc<str>`, which no `&str` literal matches (rustc E0308).
+            // `AsRef` reaches the `str` through either form, so a binding
+            // read as a loan that is a value after all still builds.
+            format!("AsRef::<str>::as_ref(&({subject_text}))")
+        } else {
+            format!("&*({subject_text})")
+        }
+    }
+
     fn is_test(
         &mut self,
         subject: Id,
@@ -10608,6 +11026,11 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let subject_text = match borrowed {
             Some(text) => text,
             None => self.expression(subject, depth)?,
+        };
+        let subject_text = if self.pattern_matches_a_string(pattern) {
+            self.string_subject(subject, subject_text)
+        } else {
+            subject_text
         };
         let subject_type = self.settled_value_type(subject);
         let pattern_text = self.pattern(pattern, subject_type, span)?;
@@ -11138,7 +11561,762 @@ impl<'a, 'src> Emitter<'a, 'src> {
             self.current_substitution = saved;
             parts.push(format!("{name}: {}", rendered?));
         }
+        if self.program.key_struct_id == Some(struct_id)
+            || self.program.maybe_key_struct_id == Some(struct_id)
+        {
+            let access = self.composed_key_access(struct_id, fields, depth, span)?;
+            parts.push(format!("{KEY_ACCESS}: {access}"));
+        }
         Ok(format!("{} {{ {} }}", instance.name, parts.join(", ")))
+    }
+
+    // --- B711 S1b: struct keys natively (R11) ----------------------------------
+
+    /// The Rust type of a `Key<S, F>` instance's access, `entries` its two
+    /// bindings — a `MaybeKey`'s when `partial` (S3a).
+    fn key_access_type(
+        &mut self,
+        entries: &[(TypeId, TypeId)],
+        partial: bool,
+        span: Span,
+    ) -> Result<String, Error> {
+        let [(_, root), (_, field)] = entries else {
+            return Err(unsupported(
+                "a `Key` whose type arguments are not two",
+                span,
+            ));
+        };
+        let root = self.rust_type(*root, span)?;
+        let field = self.rust_type(*field, span)?;
+        let access = if partial { "MaybeAccess" } else { "KeyAccess" };
+        Ok(format!("vilan_rt::{access}<{root}, {field}>"))
+    }
+
+    /// The key struct (`Key` or `MaybeKey`) and the `S` and `F` of a
+    /// key-typed expression, as Rust types.
+    fn key_type_arguments(&mut self, key: Id, span: Span) -> Result<(Id, Vec<TypeId>), Error> {
+        // A generic struct's literal (`Pair.left`) takes its arguments from
+        // where it lands (R8), so its own record may be open where the
+        // position's is not.
+        let recorded = self
+            .settled_value_type(key)
+            .map(|type_id| self.deeply_resolved(type_id))
+            .filter(|type_id| self.is_grounded(*type_id));
+        let type_id = recorded
+            .or_else(|| {
+                let expected = self.expected_type?;
+                let expected = self.deeply_resolved(expected);
+                self.is_grounded(expected).then_some(expected)
+            })
+            .ok_or_else(|| unsupported("a struct key of an unresolved type", span))?;
+        match self.resolve(type_id) {
+            Some(Type::Struct(struct_id, arguments))
+                if (self.program.key_struct_id == Some(*struct_id)
+                    || self.program.maybe_key_struct_id == Some(*struct_id))
+                    && arguments.len() == 2 =>
+            {
+                Ok((*struct_id, arguments.clone()))
+            }
+            _ => Err(unsupported("a struct key of an unresolved type", span)),
+        }
+    }
+
+    /// `.a.b` — the Rust field chain of a TOTAL key's steps, each step the
+    /// struct that declares the field and the field's position.
+    fn key_field_chain(&self, steps: &[KeyLiteralStep], span: Span) -> Result<String, Error> {
+        let mut chain = String::new();
+        for step in steps {
+            let field = step
+                .field()
+                .and_then(|(owner, index)| {
+                    self.program
+                        .structs
+                        .get(&owner)
+                        .and_then(|declaration| declaration.fields.get(index))
+                })
+                .ok_or_else(|| unsupported("a struct key step past its struct's fields", span))?;
+            let _ = write!(chain, ".{}", sanitize(field.name));
+        }
+        Ok(chain)
+    }
+
+    /// The access of a key over `S` (`arguments` = `[S, F]`) whose field chain
+    /// is `chain`: two non-capturing functions, so a literal allocates nothing
+    /// for it.
+    fn key_field_access(
+        &mut self,
+        arguments: &[TypeId],
+        chain: &str,
+        span: Span,
+    ) -> Result<String, Error> {
+        let [root, field] = arguments else {
+            return Err(unsupported(
+                "a `Key` whose type arguments are not two",
+                span,
+            ));
+        };
+        let root = self.rust_type(*root, span)?;
+        let field = self.rust_type(*field, span)?;
+        Ok(format!(
+            "vilan_rt::KeyAccess::<{root}, {field}>::field(|subject| &subject{chain}, \
+             |subject| &mut subject{chain})"
+        ))
+    }
+
+    /// B711 S3a: the access of a `MaybeKey` literal over `S` (`arguments` =
+    /// `[S, F]`): two non-capturing functions, each the field chain with a
+    /// `match` at every variant step — `|subject| match &subject.shape {
+    /// Shape::Rect(__slot0, ..) => Some(&(*__slot0)), _ => None }` — so a
+    /// literal allocates nothing for it. A TOTAL literal held as a `MaybeKey`
+    /// is its plain access, wrapped.
+    fn maybe_key_literal_access(
+        &mut self,
+        arguments: &[TypeId],
+        steps: &[KeyLiteralStep],
+        span: Span,
+    ) -> Result<String, Error> {
+        let [root, field] = arguments else {
+            return Err(unsupported(
+                "a `MaybeKey` whose type arguments are not two",
+                span,
+            ));
+        };
+        if !vilan_core::analyzer::key_steps_are_partial(steps) {
+            let chain = self.key_field_chain(steps, span)?;
+            let total = self.key_field_access(arguments, &chain, span)?;
+            return Ok(format!("vilan_rt::MaybeAccess::Total({total})"));
+        }
+        let (root, field) = (*root, *field);
+        let read = self.maybe_key_probe(root, steps, false, span)?;
+        let write = self.maybe_key_probe(root, steps, true, span)?;
+        let root = self.rust_type(root, span)?;
+        let field = self.rust_type(field, span)?;
+        let operands = vilan_core::analyzer::key_operands(steps).count();
+        if operands > 0 {
+            // S3b: the projections hold the literal's values (`__kv0`, ..,
+            // bound where it is written), each closure its own copy.
+            let copies: String = (0..operands)
+                .map(|at| format!("let __kv{at} = __kv{at}.clone(); "))
+                .collect();
+            return Ok(format!(
+                "vilan_rt::MaybeAccess::<{root}, {field}>::capturing({{ {copies}move |subject: &{root}| {read} }}, \
+                 {{ {copies}move |subject: &mut {root}| {write} }})"
+            ));
+        }
+        Ok(format!(
+            "vilan_rt::MaybeAccess::<{root}, {field}>::field(|subject| {read}, |subject| {write})"
+        ))
+    }
+
+    /// The body of one `MaybeKey` projection over `subject` (of type `root`):
+    /// an `Option<&F>` (`Option<&mut F>` when `mutable`).
+    fn maybe_key_probe(
+        &mut self,
+        root: TypeId,
+        steps: &[KeyLiteralStep],
+        mutable: bool,
+        span: Span,
+    ) -> Result<String, Error> {
+        let borrow = if mutable { "&mut " } else { "&" };
+        // Each `match` opens around what follows it; the closers are written
+        // at the end, innermost first.
+        let mut out = String::new();
+        let mut closers: Vec<&str> = Vec::new();
+        let mut place = "(*subject)".to_string();
+        let mut reached = self.deeply_resolved(root);
+        let mut operand_at = 0;
+        for (depth, step) in steps.iter().enumerate() {
+            match *step {
+                KeyLiteralStep::Field(owner, index) => {
+                    let (name, declared, generics) = self
+                        .program
+                        .structs
+                        .get(&owner)
+                        .and_then(|declaration| {
+                            let field = declaration.fields.get(index)?;
+                            Some((
+                                field.name,
+                                field.type_id,
+                                declaration.generic_parameter_constraint_ids.clone(),
+                            ))
+                        })
+                        .ok_or_else(|| {
+                            unsupported("a struct key step past its struct's fields", span)
+                        })?;
+                    let arguments = match self.resolve(reached) {
+                        Some(Type::Struct(_, arguments)) => arguments.clone(),
+                        _ => Vec::new(),
+                    };
+                    reached = self.declared_under(&generics, &arguments, declared);
+                    let _ = write!(place, ".{}", sanitize(name));
+                }
+                KeyLiteralStep::Variant(owner, variant, slot) => {
+                    let (generics, declared, width) = self
+                        .program
+                        .enums
+                        .get(&owner)
+                        .and_then(|declaration| {
+                            let payload = &declaration.variants.get(variant)?.data_type_ids;
+                            Some((
+                                declaration.generic_parameter_constraint_ids.clone(),
+                                *payload.get(slot)?,
+                                payload.len(),
+                            ))
+                        })
+                        .ok_or_else(|| {
+                            unsupported("a variant key step past its variant's payload", span)
+                        })?;
+                    let arguments = match self.resolve(reached) {
+                        Some(Type::Enum(_, arguments)) => arguments.clone(),
+                        _ => Vec::new(),
+                    };
+                    let path = self.variant_path(owner, variant, &arguments, span)?;
+                    let binding = format!("__slot{depth}");
+                    let mut slots: Vec<String> = (0..slot).map(|_| "_".to_string()).collect();
+                    slots.push(binding.clone());
+                    if slot + 1 < width {
+                        slots.push("..".to_string());
+                    }
+                    let _ = write!(
+                        out,
+                        "match {borrow}{place} {{ {path}({}) => ",
+                        slots.join(", ")
+                    );
+                    closers.push(", _ => None }");
+                    reached = self.declared_under(&generics, &arguments, declared);
+                    place = format!("(*{binding})");
+                }
+                // S3b: a position, `Vec::get` (a fixed array's slice `get`),
+                // and an entry, the map table's lookup by the held hash —
+                // neither creates the place.
+                KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => {
+                    let operand = format!("__kv{operand_at}");
+                    operand_at += 1;
+                    let get = if mutable { "get_mut" } else { "get" };
+                    let lookup = match (*step, self.resolve(reached).cloned()) {
+                        (KeyLiteralStep::Position(_), Some(Type::Array(element, _))) => {
+                            reached = self.deeply_resolved(element);
+                            format!("{place}.{get}({operand})")
+                        }
+                        (KeyLiteralStep::Position(_), Some(Type::Struct(_, arguments)))
+                            if arguments.len() == 1 =>
+                        {
+                            reached = self.deeply_resolved(arguments[0]);
+                            format!("{place}.{get}({operand})")
+                        }
+                        (KeyLiteralStep::Entry(_), Some(Type::Struct(map, arguments)))
+                            if arguments.len() == 2 =>
+                        {
+                            let table = self
+                                .program
+                                .structs
+                                .get(&map)
+                                .and_then(|declaration| declaration.fields.first())
+                                .map(|field| sanitize(field.name))
+                                .ok_or_else(|| unsupported("a map step into no map", span))?;
+                            reached = self.deeply_resolved(arguments[1]);
+                            format!("{place}.{table}.{get}(&{operand})")
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "a value key step into no list, array or map",
+                                span,
+                            ));
+                        }
+                    };
+                    let binding = format!("__slot{depth}");
+                    let _ = write!(out, "match {lookup} {{ Some({binding}) => ");
+                    closers.push(", None => None }");
+                    place = format!("(*{binding})");
+                }
+            }
+        }
+        let _ = write!(out, "Some({borrow}{place})");
+        for closer in closers.iter().rev() {
+            out.push_str(closer);
+        }
+        Ok(out)
+    }
+
+    /// A field's or payload slot's declared type, under its declaration's
+    /// `generics` bound to `arguments`, resolved.
+    fn declared_under(
+        &mut self,
+        generics: &[TypeId],
+        arguments: &[TypeId],
+        declared: TypeId,
+    ) -> TypeId {
+        let entries = self.nominal_entries(generics, arguments);
+        let saved = self.enter_substitution(entries);
+        let resolved = self.deeply_resolved(declared);
+        self.current_substitution = saved;
+        resolved
+    }
+
+    /// A key's access from its path's POSITIONS alone (a `const` key) — each
+    /// step's index, and a variant step's payload slot — walking the declared
+    /// field and payload types down from the root, for the key struct `kind`
+    /// (`Key` or `MaybeKey`).
+    fn key_access_from_positions(
+        &mut self,
+        kind: Id,
+        arguments: &[TypeId],
+        positions: &[ConstKeyStep],
+        span: Span,
+    ) -> Result<String, Error> {
+        let root = arguments
+            .first()
+            .copied()
+            .ok_or_else(|| unsupported("a `Key` with no root type", span))?;
+        let mut reached = self.deeply_resolved(root);
+        let mut steps = Vec::new();
+        // S3b: a value step's value, bound as the literal's operand would be.
+        let mut bindings = String::new();
+        for position in positions {
+            let (index, slot) = match position {
+                ConstKeyStep::Declared(index, slot) => (index, slot),
+                ConstKeyStep::Position(at) => {
+                    let _ = write!(bindings, "let __kv{} = {at}usize; ", steps_operands(&steps));
+                    steps.push(KeyLiteralStep::Position(Id(0)));
+                    reached = match self.resolve(reached).cloned() {
+                        Some(Type::Array(element, _)) => self.deeply_resolved(element),
+                        Some(Type::Struct(_, arguments)) if arguments.len() == 1 => {
+                            self.deeply_resolved(arguments[0])
+                        }
+                        _ => return Err(unsupported("a `const` key position into no list", span)),
+                    };
+                    continue;
+                }
+                ConstKeyStep::Entry(hash) => {
+                    let hash = const_hash(hash)
+                        .ok_or_else(|| unsupported("a `const` key entry of no hash", span))?;
+                    let _ = write!(bindings, "let __kv{} = {hash}; ", steps_operands(&steps));
+                    steps.push(KeyLiteralStep::Entry(Id(0)));
+                    reached = match self.resolve(reached).cloned() {
+                        Some(Type::Struct(_, arguments)) if arguments.len() == 2 => {
+                            self.deeply_resolved(arguments[1])
+                        }
+                        _ => return Err(unsupported("a `const` key entry into no map", span)),
+                    };
+                    continue;
+                }
+            };
+            let (step, generics, arguments, declared) =
+                match (self.resolve(reached).cloned(), slot) {
+                    (Some(Type::Struct(struct_id, arguments)), None) => {
+                        let declaration =
+                            self.program.structs.get(&struct_id).ok_or_else(|| {
+                                unsupported("a `const` key through a non-struct", span)
+                            })?;
+                        let field = declaration.fields.get(*index).ok_or_else(|| {
+                            unsupported("a `const` key step past its struct's fields", span)
+                        })?;
+                        (
+                            KeyLiteralStep::Field(struct_id, *index),
+                            declaration.generic_parameter_constraint_ids.clone(),
+                            arguments,
+                            field.type_id,
+                        )
+                    }
+                    (Some(Type::Enum(enum_id, arguments)), Some(slot)) => {
+                        let declaration =
+                            self.program.enums.get(&enum_id).ok_or_else(|| {
+                                unsupported("a `const` key through a non-enum", span)
+                            })?;
+                        let payload = declaration
+                            .variants
+                            .get(*index)
+                            .and_then(|variant| variant.data_type_ids.get(*slot))
+                            .copied()
+                            .ok_or_else(|| {
+                                unsupported("a `const` key step past its variant's payload", span)
+                            })?;
+                        (
+                            KeyLiteralStep::Variant(enum_id, *index, *slot),
+                            declaration.generic_parameter_constraint_ids.clone(),
+                            arguments,
+                            payload,
+                        )
+                    }
+                    _ => return Err(unsupported("a `const` key this backend cannot walk", span)),
+                };
+            steps.push(step);
+            reached = self.declared_under(&generics, &arguments, declared);
+        }
+        if self.program.maybe_key_struct_id == Some(kind) {
+            let access = self.maybe_key_literal_access(arguments, &steps, span)?;
+            if bindings.is_empty() {
+                return Ok(access);
+            }
+            return Ok(format!("{{ {bindings}{access} }}"));
+        }
+        let chain = self.key_field_chain(&steps, span)?;
+        self.key_field_access(arguments, &chain, span)
+    }
+
+    /// A key LITERAL (`Task.meta.owner`, `Doc.shape::Rect.0`) as a value:
+    /// `std::key`'s layout — the path that is its identity — and its access,
+    /// two non-capturing functions over the field chain (with a `match` at
+    /// each variant step for a `MaybeKey`).
+    fn key_literal(
+        &mut self,
+        id: Id,
+        steps: &[KeyLiteralStep],
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let (kind, arguments) = self.key_type_arguments(id, span)?;
+        self.key_literal_of(kind, &arguments, steps, depth, span)
+    }
+
+    /// [`Self::key_literal`] at a known key struct (`Key` or `MaybeKey`) and
+    /// its `[S, F]`.
+    fn key_literal_of(
+        &mut self,
+        kind: Id,
+        arguments: &[TypeId],
+        steps: &[KeyLiteralStep],
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let key = self.ensure_struct(kind, arguments, span)?.name;
+        let path_id = self
+            .program
+            .structs
+            .get(&kind)
+            .and_then(|declaration| declaration.fields.first())
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(path_id, _)) => Some(*path_id),
+                _ => None,
+            })
+            .ok_or_else(|| unsupported("a `Key` whose path is no struct", span))?;
+        let step_id = self
+            .program
+            .structs
+            .get(&path_id)
+            .and_then(|declaration| declaration.fields.first())
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(_, element)) => element.first().copied(),
+                _ => None,
+            })
+            .and_then(|element| match self.resolve(element) {
+                Some(Type::Struct(step_id, _)) => Some(*step_id),
+                _ => None,
+            })
+            .ok_or_else(|| unsupported("a `KeyPath` whose steps are no list of structs", span))?;
+        // `KeyStep`'s fourth field, std's `StepKind`.
+        let step_kind_id = self
+            .program
+            .structs
+            .get(&step_id)
+            .and_then(|declaration| declaration.fields.get(3))
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Enum(kind_id, _)) => Some(*kind_id),
+                _ => None,
+            })
+            .ok_or_else(|| unsupported("a `KeyStep` with no step kind", span))?;
+        let path = self.ensure_struct(path_id, &[], span)?.name;
+        let step = self.ensure_struct(step_id, &[], span)?.name;
+        let mut parts = Vec::new();
+        // S3b: a value step's operand, bound where the literal is written.
+        let operands = self.key_operand_bindings(steps, depth)?;
+        let mut operand_at = 0;
+        for literal_step in steps {
+            let (index, name, kind) = match *literal_step {
+                KeyLiteralStep::Position(_) => {
+                    let position = format!("__kv{operand_at}");
+                    operand_at += 1;
+                    (position, "", self.variant_path(step_kind_id, 2, &[], span)?)
+                }
+                KeyLiteralStep::Entry(_) => {
+                    let hash = format!("__kv{operand_at}.clone()");
+                    operand_at += 1;
+                    let kind_path = self.variant_path(step_kind_id, 3, &[], span)?;
+                    ("0usize".to_string(), "", format!("{kind_path}({hash})"))
+                }
+                KeyLiteralStep::Field(owner, index) => (
+                    format!("{index}usize"),
+                    self.program
+                        .structs
+                        .get(&owner)
+                        .and_then(|declaration| declaration.fields.get(index))
+                        .map_or("", |field| field.name),
+                    self.variant_path(step_kind_id, 0, &[], span)?,
+                ),
+                KeyLiteralStep::Variant(owner, variant, slot) => {
+                    let declared = self
+                        .program
+                        .enums
+                        .get(&owner)
+                        .and_then(|declaration| declaration.variants.get(variant));
+                    let width = declared.map_or(1, |declared| declared.data_type_ids.len());
+                    let kind_path = self.variant_path(step_kind_id, 1, &[], span)?;
+                    (
+                        format!("{variant}usize"),
+                        declared.map_or("", |declared| declared.name),
+                        format!("{kind_path}({slot}usize, {width}usize)"),
+                    )
+                }
+            };
+            let owner = literal_step
+                .owner()
+                .map(|owner| self.program.key_step_owner(owner))
+                .unwrap_or_default();
+            parts.push(format!(
+                "{step} {{ owner: vilan_rt::str_new({}), index: {index}, name: vilan_rt::str_new({}), kind: {kind} }}",
+                rust_literal(&owner),
+                rust_literal(name),
+            ));
+        }
+        let access = if self.program.maybe_key_struct_id == Some(kind) {
+            self.maybe_key_literal_access(arguments, steps, span)?
+        } else {
+            let chain = self.key_field_chain(steps, span)?;
+            self.key_field_access(arguments, &chain, span)?
+        };
+        let value = format!(
+            "{key} {{ erased: {path} {{ parts: vec![{}] }}, {KEY_ACCESS}: {access} }}",
+            parts.join(", ")
+        );
+        // S3b: a literal holding a value is built where it is written.
+        if !operands.is_empty() {
+            return Ok(format!("{{ {operands}{value} }}"));
+        }
+        // Built once per thread and copied where it is written, as the JS
+        // emitter hoists one constant per distinct literal: evaluating a
+        // literal is a copy (one allocation, the path's list; its strings are
+        // counted and its access is two function pointers).
+        if let Some(name) = self.key_literals.get(&value) {
+            return Ok(format!("{name}()"));
+        }
+        let name = format!("__key_literal{}", self.key_literals.len());
+        let slot = self.next_type_slot;
+        self.next_type_slot += 1;
+        // B711 S2b: the value lives once per thread, leaked so a door can be
+        // LENT it (`{name}_lent()`, a `&'static`): what a field-syntax read
+        // hands a `[field_syntax]` method's key, which copies nothing.
+        let mut out = String::new();
+        let _ = writeln!(out, "fn {name}_lent() -> &'static {key} {{");
+        let _ = writeln!(
+            out,
+            "    thread_local! {{ static KEY: &'static {key} = Box::leak(Box::new({value})); }}"
+        );
+        let _ = writeln!(out, "    KEY.with(|key| *key)");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "fn {name}() -> {key} {{");
+        let _ = writeln!(out, "    {name}_lent().clone()");
+        let _ = writeln!(out, "}}");
+        self.types.insert(slot, out);
+        self.key_literals.insert(value, name.clone());
+        Ok(format!("{name}()"))
+    }
+
+    /// B711 S3b: `let __kv0 = ..; ` for each value step's operand of a key
+    /// literal, in step order — a position's `usize`, an entry's `Hash` —
+    /// evaluated once, where the literal is written. Empty for a literal of
+    /// field and variant steps.
+    fn key_operand_bindings(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        depth: usize,
+    ) -> Result<String, Error> {
+        let mut out = String::new();
+        for (at, operand) in vilan_core::analyzer::key_operands(steps).enumerate() {
+            let value = self.expecting_nothing(|emitter| emitter.value_of(operand, depth))?;
+            let _ = write!(out, "let __kv{at} = {value}; ");
+        }
+        Ok(out)
+    }
+
+    /// B711 S2b: the lent form of a key literal's rendering (`__key_literal3()`
+    /// is `__key_literal3_lent()`), or `None` when `text` is no literal's.
+    fn lent_key_literal(&self, text: &str) -> Option<String> {
+        let name = text.strip_suffix("()")?;
+        self.key_literals
+            .values()
+            .any(|literal| literal == name)
+            .then(|| format!("{name}_lent()"))
+    }
+
+    /// The access of the key literals std writes, `kind` the struct built
+    /// (`Key` or `MaybeKey`): `then`'s `Key { erased =
+    /// self.erased.then(next.erased) }` (and `MaybeKey`'s twin), whose access
+    /// composes the same two keys' accesses in the same order, so path and
+    /// access cannot disagree (K5); and `maybe()`'s `MaybeKey { erased =
+    /// self.erased }`, a total key's access wrapped. A key built any other way
+    /// has no access to give it, and is refused by name.
+    fn composed_key_access(
+        &mut self,
+        kind: Id,
+        fields: &[(usize, Id)],
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let refused = || unsupported("a `Key` built other than by a key literal or `then`", span);
+        let Some(&(_, erased)) = fields.iter().find(|(index, _)| *index == 0) else {
+            return Err(refused());
+        };
+        let is_key = |struct_id: Id| {
+            self.program.key_struct_id == Some(struct_id)
+                || self.program.maybe_key_struct_id == Some(struct_id)
+        };
+        let partial = self.program.maybe_key_struct_id == Some(kind);
+        // `maybe()`: the erased path of a total key, read as is.
+        if partial
+            && let Some(&Expr::Field(key, struct_id, 0)) = self.program.entity_map.get(&erased)
+            && self.program.key_struct_id == Some(struct_id)
+        {
+            let key = self.expecting_nothing(|emitter| emitter.expression(key, depth))?;
+            return Ok(format!(
+                "vilan_rt::MaybeAccess::total(&({key}).{KEY_ACCESS})"
+            ));
+        }
+        let Some(&Expr::Call(call_id)) = self.program.entity_map.get(&erased) else {
+            return Err(refused());
+        };
+        let call = self
+            .program
+            .function_calls
+            .get(&call_id)
+            .ok_or_else(refused)?;
+        let mut halves = Vec::new();
+        for argument in call.argument_ids.clone() {
+            let Some(&Expr::Field(key, struct_id, 0)) = self.program.entity_map.get(&argument)
+            else {
+                return Err(refused());
+            };
+            if !is_key(struct_id) {
+                return Err(refused());
+            }
+            halves.push(self.expecting_nothing(|emitter| emitter.expression(key, depth))?);
+        }
+        let [first, next] = halves.as_slice() else {
+            return Err(refused());
+        };
+        let access = if partial { "MaybeAccess" } else { "KeyAccess" };
+        Ok(format!(
+            "vilan_rt::{access}::then(&({first}).{KEY_ACCESS}, &({next}).{KEY_ACCESS})"
+        ))
+    }
+
+    /// The field positions of a key subscript's index when it is written as a
+    /// key LITERAL (`s[Task.meta.owner]`) — the place is then the plain field
+    /// chain, as on JS. `None` for a key held in a value.
+    fn key_literal_steps(&self, index: Id) -> Option<Vec<KeyLiteralStep>> {
+        let mut current = index;
+        while let Some(Expr::Ascribe(inner)) = self.program.entity_map.get(&current) {
+            current = *inner;
+        }
+        match self.program.entity_map.get(&current) {
+            Some(Expr::Key(steps)) if !self.program.const_results.contains_key(&current) => {
+                Some(steps.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The access a subscript through a key HELD in a value reaches with: the
+    /// temp a hoist settled it in, or the key's own. A WRITE takes a copy (two
+    /// pointers or a count), so the place holds no borrow of the key while it
+    /// borrows the subject mutably: `s[s.k] = v` writes a field of `s` through
+    /// a key `s` holds.
+    fn held_key_access(&mut self, index: Id, depth: usize, writes: bool) -> Result<String, Error> {
+        if let Some(name) = self.hoisted.get(&index) {
+            return Ok(name.clone());
+        }
+        // B711 S1c: a tuple key is its position, `Copy`: it is its own access.
+        if self.program.tuple_key_subscripts.contains_key(&index) {
+            return self.expecting_nothing(|emitter| emitter.value_of(index, depth));
+        }
+        let key = self.expecting_nothing(|emitter| emitter.expression(index, depth))?;
+        if writes {
+            return Ok(format!("({key}).{KEY_ACCESS}.clone()"));
+        }
+        Ok(format!("({key}).{KEY_ACCESS}"))
+    }
+
+    /// `s[k]` read, over the rendered subject: the field chain for a literal,
+    /// the field borrowed through the access for a held key.
+    fn key_subscript_read(
+        &mut self,
+        subject_text: &str,
+        index: Id,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        if let Some(steps) = self.key_literal_steps(index) {
+            return Ok(format!(
+                "{subject_text}{}",
+                self.key_field_chain(&steps, span)?
+            ));
+        }
+        let access = self.held_key_access(index, depth, false)?;
+        if let Some(element) = self.tuple_key_element(index) {
+            return Ok(format!("(*({subject_text}).tuple_ref{element}({access}))"));
+        }
+        Ok(format!("(*vilan_rt::key_ref(&{access}, &{subject_text}))"))
+    }
+
+    /// `s[k]` as a place the program writes, over the rendered subject place.
+    fn key_subscript_place(
+        &mut self,
+        subject: Id,
+        index: Id,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        if let Some(steps) = self.key_literal_steps(index) {
+            let subject_text = self.mutable_place(subject, depth)?;
+            return Ok(format!(
+                "{subject_text}{}",
+                self.key_field_chain(&steps, span)?
+            ));
+        }
+        let subject_text = self.mutable_receiver(subject, depth)?;
+        let access = self.held_key_access(index, depth, true)?;
+        if let Some(element) = self.tuple_key_element(index) {
+            return Ok(format!("(*({subject_text}).tuple_mut{element}({access}))"));
+        }
+        Ok(format!(
+            "(*vilan_rt::key_mut(&{access}, &mut {subject_text}))"
+        ))
+    }
+
+    /// B711 S1c: for a subscript through a TUPLE key, the turbofish naming the
+    /// element's Rust type under this instance (`::<i32>`) — empty where the
+    /// type does not render, leaving it to rustc — and `None` for any other
+    /// subscript. A tuple key reaches its element through `Any`
+    /// (`vilan_rt::tuple_ref` / `tuple_mut`), because a key minted for `T` also
+    /// indexes every tuple mapped from `T`, so no one typed accessor fits it.
+    fn tuple_key_element(&mut self, index: Id) -> Option<String> {
+        let subscript = *self.program.tuple_key_subscripts.get(&index)?;
+        let span = self.span_of(subscript);
+        Some(
+            self.type_of(subscript)
+                .map(|type_id| self.deeply_resolved(type_id))
+                .filter(|type_id| self.is_grounded(*type_id))
+                .and_then(|type_id| self.rust_type(type_id, span).ok())
+                .map(|element| format!("::<{element}>"))
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The hoist of a key subscript's index ahead of a write (B105's order):
+    /// a held key's access is settled in a `let`; a literal settles nothing,
+    /// its place being a field chain.
+    fn hoist_key_index(
+        &mut self,
+        index: Id,
+        prelude: &mut String,
+        depth: usize,
+    ) -> Result<Option<String>, Error> {
+        if self.key_literal_steps(index).is_some() {
+            return Ok(None);
+        }
+        let access = self.held_key_access(index, depth, true)?;
+        let name = format!("__hoist{}", self.hoisted.len());
+        let _ = write!(prelude, "let {name} = {access}; ");
+        Ok(Some(name))
     }
 
     fn for_each(
@@ -11600,7 +12778,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
                     || named_inside.contains(binding)
             })
             .collect();
-        let prelude = self.capture_prelude(&captures);
+        let prelude = self.capture_prelude_over(&captures, Some(closure.return_));
         // A future-answering closure answers `Boxed<R>` on every call, so its
         // body is an `async move` block behind `pin_future`. The captures are
         // cloned a SECOND time inside the closure: the block is `move` and takes
@@ -11703,14 +12881,43 @@ impl<'a, 'src> Emitter<'a, 'src> {
     /// The capture prelude for [`Self::closure_capture_handles`]' answer,
     /// counting the copies F50's census column reads.
     fn capture_prelude(&mut self, captures: &[Id]) -> String {
+        self.capture_prelude_over(captures, None)
+    }
+
+    /// [`Self::capture_prelude`] for a closure whose body is `body`: a
+    /// captured struct KEY the body reads only as a subscript's index
+    /// (`held[key]`) is captured as its ACCESS alone (B711 S2b), a
+    /// [`vilan_rt::KeyHeld`] — two function pointers or one count, where the
+    /// whole key is a copy of its path's list. Every subscript reaches a held
+    /// key through its `__access` field, which the holder keeps under the same
+    /// name, so the body is emitted unchanged. What std's store handles hand
+    /// their closures is exactly this: `|held, f| f(&held[key])`.
+    fn capture_prelude_over(&mut self, captures: &[Id], body: Option<Id>) -> String {
+        let access_only: HashSet<Id> = match body {
+            Some(body) => captures
+                .iter()
+                .copied()
+                .filter(|binding| self.captures_only_a_key_access(*binding, body))
+                .collect(),
+            None => HashSet::new(),
+        };
         self.capture_copies += captures
             .iter()
-            .filter(|binding| self.capture_is_a_copy(**binding))
+            .filter(|binding| !access_only.contains(binding) && self.capture_is_a_copy(**binding))
             .count();
         captures
             .iter()
             .map(|binding| {
                 let name = self.binding_name(*binding);
+                if access_only.contains(binding) {
+                    let holder = match self.binding_is_a_maybe_key(*binding) {
+                        true => "MaybeKeyHeld",
+                        false => "KeyHeld",
+                    };
+                    return format!(
+                        "let {name} = vilan_rt::{holder} {{ {KEY_ACCESS}: {name}.{KEY_ACCESS}.clone() }}; "
+                    );
+                }
                 // A plain `self` arrives as a `&T` natively, and a closure the
                 // counted `Rc<dyn Fn>` stores cannot hold a borrow of the
                 // caller's frame — `ListCell::set` hands `SignalCell::update` a
@@ -11731,6 +12938,107 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 format!("let {name} = {name}.clone(); ")
             })
             .collect()
+    }
+
+    /// B711 S2b: whether `binding` holds std's `Key` and every read of it
+    /// under `body` is the index of a key subscript — what lets a closure
+    /// capture the key's access alone ([`Self::capture_prelude_over`]). A
+    /// boxed binding (written after the closure is made) keeps its cell.
+    ///
+    /// B711 S3c: and its twin for std's `MaybeKey`, every read of which under
+    /// `body` is the RECEIVER of one of its continuations (`key.view(held,
+    /// f)`), which reach a held key through its `__access` field too.
+    fn captures_only_a_key_access(&self, binding: Id, body: Id) -> bool {
+        if self.boxed.contains(&binding) {
+            return false;
+        }
+        let maybe = self.binding_is_a_maybe_key(binding);
+        if !maybe && !self.binding_is_a_struct(binding, self.program.key_struct_id) {
+            return false;
+        }
+        let names_it = |id: &Id| matches!(self.program.entity_map.get(id), Some(Expr::Local(read)) if *read == binding);
+        // A continuation call whose receiver is the binding: its other
+        // arguments are walked, its receiver is the access.
+        let continuation_through = |id: Id| -> Option<Vec<Id>> {
+            let Some(Expr::Call(call_id)) = self.program.entity_map.get(&id) else {
+                return None;
+            };
+            let call = self.program.function_calls.get(call_id)?;
+            let Some(Expr::Local(target)) = self.program.entity_map.get(&call.subject_id) else {
+                return None;
+            };
+            let continuation = matches!(
+                self.program.intrinsics.get(target),
+                Some(
+                    Intrinsic::MaybeKeyGet
+                        | Intrinsic::MaybeKeyView
+                        | Intrinsic::MaybeKeyChange
+                        | Intrinsic::MaybeKeyPut
+                )
+            );
+            let (receiver, rest) = call.argument_ids.split_first()?;
+            (continuation && names_it(receiver)).then(|| rest.to_vec())
+        };
+        let mut pending = vec![body];
+        let mut visited: HashSet<Id> = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if maybe && let Some(arguments) = continuation_through(id) {
+                pending.extend(arguments);
+                continue;
+            }
+            match self.program.entity_map.get(&id) {
+                Some(Expr::Local(read)) if *read == binding => return false,
+                Some(Expr::Index(subject, index))
+                    if !maybe && self.program.key_subscripts.contains(&id) && names_it(index) =>
+                {
+                    pending.push(*subject);
+                    continue;
+                }
+                Some(Expr::Variable(declared)) => {
+                    if let Some(initial) = self
+                        .program
+                        .variables
+                        .get(declared)
+                        .and_then(|variable| variable.initial)
+                    {
+                        pending.push(initial);
+                    }
+                }
+                _ => {}
+            }
+            pending.extend(vilan_core::captures::expression_children(self.program, id));
+        }
+        true
+    }
+
+    /// Whether `binding` (a variable or a parameter) holds the struct
+    /// `struct_id` (std's `Key` or `MaybeKey`), at any arguments.
+    fn binding_is_a_struct(&self, binding: Id, struct_id: Option<Id>) -> bool {
+        let Some(struct_id) = struct_id else {
+            return false;
+        };
+        let type_id = self
+            .program
+            .variables
+            .get(&binding)
+            .map(|variable| variable.type_id)
+            .or_else(|| {
+                self.program
+                    .parameters
+                    .get(&binding)
+                    .map(|parameter| parameter.type_id)
+            });
+        type_id.is_some_and(|type_id| {
+            matches!(self.resolve(type_id), Some(Type::Struct(id, _)) if *id == struct_id)
+        })
+    }
+
+    /// B711 S3c: whether `binding` holds std's `MaybeKey`.
+    fn binding_is_a_maybe_key(&self, binding: Id) -> bool {
+        self.binding_is_a_struct(binding, self.program.maybe_key_struct_id)
     }
 
     /// Whether a closure's capture prelude COPIES `binding`'s value (F50's
@@ -15304,8 +16612,18 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 _ => None,
             };
             place
-                .and_then(|place| self.place_spine(place))
-                .is_some_and(|(root, _)| {
+                .and_then(|place| {
+                    self.place_spine(place)
+                        .map(|(root, _)| root)
+                        // B711 S1b: a place through a held key borrows its
+                        // whole root for the call, as it is chosen at run time.
+                        .or_else(|| {
+                            self.place_reaches_through_a_held_key(place)
+                                .then(|| self.root_binding_of_place(place))
+                                .flatten()
+                        })
+                })
+                .is_some_and(|root| {
                     argument_ids
                         .iter()
                         .enumerate()
@@ -15395,6 +16713,7 @@ impl<'a, 'src> Emitter<'a, 'src> {
         let mut views = 0;
         self.refuse_a_closure_beside_a_cell_view(&conventions, argument_ids)?;
         self.refuse_two_loans_of_one_promoted_root(&conventions, argument_ids)?;
+        self.refuse_two_loans_through_a_held_key(&conventions, argument_ids)?;
         // The callee's WHOLE parameter list, hidden context parameters
         // included (they have no `parameters` record, so `declared` omits
         // them). A call can carry MORE arguments than that: the context pass
@@ -15545,6 +16864,12 @@ impl<'a, 'src> Emitter<'a, 'src> {
             // settled in order with the by-value ones, ahead of it.
             let lent = matches!(conventions.get(index), Some(Receiving::Ref));
             let lends = lent && !already_a_reference;
+            // B711 S2b: a key literal lent to a door's key is the literal's
+            // own `thread_local!` value, never a copy of it.
+            if lends && let Some(name) = self.lent_key_literal(&text) {
+                rendered.push(name);
+                continue;
+            }
             if defers_a_copy[index]
                 || ((defers_copies || borrows_a_module_cell)
                     && lent
@@ -16020,7 +17345,8 @@ impl<'a, 'src> Emitter<'a, 'src> {
             Some((CellRoot::Boxed(_), steps)) => (
                 false,
                 steps.iter().any(|step| {
-                    matches!(step, Step::Index(_, subscript) if !self.runs_no_code(*subscript))
+                    matches!(step, Step::Index(_, subscript) | Step::Key(subscript)
+                        if !self.runs_no_code(*subscript))
                 }),
             ),
             None => match self.module_place_subscripts_run_code(place) {
@@ -16468,6 +17794,20 @@ impl<'a, 'src> Emitter<'a, 'src> {
             &Expr::Field(subject, _, index) => {
                 let (binding, mut path) = self.place_spine(subject)?;
                 path.push(index);
+                Some((binding, path))
+            }
+            // B711 S1b: a subscript through a key LITERAL is its field chain,
+            // so it is the field spine its steps spell. A key held in a value
+            // names no field the emitter can see, as a list element names none.
+            &Expr::Index(subject, index) if self.program.key_subscripts.contains(&id) => {
+                let steps = self.key_literal_steps(index)?;
+                let (binding, mut path) = self.place_spine(subject)?;
+                path.extend(
+                    steps
+                        .iter()
+                        .filter_map(|step| step.field())
+                        .map(|(_, position)| position),
+                );
                 Some((binding, path))
             }
             _ => None,
@@ -18193,6 +19533,37 @@ impl<'a, 'src> Emitter<'a, 'src> {
         if matches!(intrinsic, Intrinsic::ListToArray) {
             return self.list_to_array(argument_ids, call, depth, span);
         }
+        // B711 S4: `std::key::erased`'s four.
+        if matches!(
+            intrinsic,
+            Intrinsic::KeyShape
+                | Intrinsic::KeyShapeNode
+                | Intrinsic::ForgeKey
+                | Intrinsic::ForgeMaybeKey
+        ) {
+            return self.key_shape_intrinsic(intrinsic, argument_ids, call, depth, span);
+        }
+        // B711 S3a: a `MaybeKey`'s continuations and `option_some`'s key.
+        if matches!(
+            intrinsic,
+            Intrinsic::MaybeKeyGet
+                | Intrinsic::MaybeKeyView
+                | Intrinsic::MaybeKeyChange
+                | Intrinsic::MaybeKeyPut
+                | Intrinsic::OptionSomeKey
+                | Intrinsic::PositionKey
+                | Intrinsic::EntryKey
+        ) {
+            return self.maybe_key_intrinsic(intrinsic, argument_ids, call, depth, span);
+        }
+        // B711 S1c: a tuple key's position.
+        if matches!(intrinsic, Intrinsic::TupleKeyIndex) {
+            let Some(&key) = argument_ids.first() else {
+                return Err(unsupported("a tuple key's `index` with no key", span));
+            };
+            let key_text = self.expecting_nothing(|emitter| emitter.value_of(key, depth))?;
+            return Ok(format!("({key_text}).0"));
+        }
         // Argument 0 of an intrinsic is its RECEIVER, and every arm below
         // renders it as a place (`&`, `&mut`, or a method receiver). The rest
         // are values.
@@ -18382,6 +19753,596 @@ impl<'a, 'src> Emitter<'a, 'src> {
         self.intrinsic(intrinsic, arguments, span)
     }
 
+    /// B711 S3a: `k.get(&s)`, `k.view(&s, body)`, `k.change(&mut s, body)`,
+    /// `k.put(&mut s, v)` over the key's [`vilan_rt::MaybeAccess`], and
+    /// `option_some<T>()`'s key literal. The key's access and the third
+    /// argument are settled BEFORE the subject is borrowed — a closure that
+    /// reads the subject copies it where it is made, and a key the subject
+    /// holds is read before the subject is lent — so the call borrows only
+    /// the subject. A literal key lends its per-thread value, copying nothing.
+    fn maybe_key_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic,
+        argument_ids: &[Id],
+        call: Option<Id>,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        if matches!(intrinsic, Intrinsic::OptionSomeKey) {
+            let call = call.ok_or_else(|| unsupported("`option_some` outside a call", span))?;
+            let option = self
+                .program
+                .option_enum_id
+                .ok_or_else(|| unsupported("`option_some` without `std::option`", span))?;
+            let (kind, arguments) = self.key_type_arguments(call, span)?;
+            return self.key_literal_of(
+                kind,
+                &arguments,
+                &[KeyLiteralStep::Variant(option, 0, 0)],
+                depth,
+                span,
+            );
+        }
+        // S3b: `list_at<E>(at)` / `array_at<E, N>(at)` — the one position
+        // step, rooted at the collection, holding the argument.
+        if matches!(intrinsic, Intrinsic::PositionKey | Intrinsic::EntryKey) {
+            let call =
+                call.ok_or_else(|| unsupported("a key step intrinsic outside a call", span))?;
+            let operand = *argument_ids
+                .first()
+                .ok_or_else(|| unsupported("a key step intrinsic without its value", span))?;
+            let step = if matches!(intrinsic, Intrinsic::PositionKey) {
+                KeyLiteralStep::Position(operand)
+            } else {
+                KeyLiteralStep::Entry(operand)
+            };
+            let (kind, arguments) = self.key_type_arguments(call, span)?;
+            return self.key_literal_of(kind, &arguments, &[step], depth, span);
+        }
+        let [key, subject, rest @ ..] = argument_ids else {
+            return Err(unsupported("a `MaybeKey` call without its subject", span));
+        };
+        // S3b: a LITERAL holding a value step is walked in place, the
+        // hand-written `match` its steps spell over the values it holds: no
+        // key, path or access is built for the call.
+        if let Some(steps) = self
+            .key_literal_steps(*key)
+            .filter(|steps| vilan_core::analyzer::key_operands(steps).next().is_some())
+        {
+            return self
+                .maybe_key_literal_in_place(intrinsic, *key, &steps, *subject, rest, depth, span);
+        }
+        let mut prelude = String::new();
+        let key_text = self.expecting_nothing(|emitter| emitter.expression(*key, depth))?;
+        let access = match self.lent_key_literal(&key_text) {
+            Some(lent) => format!("&{lent}.{KEY_ACCESS}"),
+            None => {
+                let _ = write!(
+                    prelude,
+                    "let __access = ({key_text}).{KEY_ACCESS}.clone(); "
+                );
+                "&__access".to_string()
+            }
+        };
+        let third = match (intrinsic, rest.first()) {
+            (Intrinsic::MaybeKeyGet, _) => None,
+            (Intrinsic::MaybeKeyPut, Some(value)) => {
+                let value = self.consumed_value_of_expecting(*value, None, depth)?;
+                let _ = write!(prelude, "let __value = {value}; ");
+                Some("__value".to_string())
+            }
+            (_, Some(body)) => {
+                let body = self.expecting_nothing(|emitter| emitter.value_of(*body, depth))?;
+                let _ = write!(prelude, "let __body = {body}; ");
+                Some("&*__body".to_string())
+            }
+            _ => return Err(unsupported("a `MaybeKey` call without its argument", span)),
+        };
+        let subject_text = self.expecting_nothing(|emitter| emitter.expression(*subject, depth))?;
+        let function = match intrinsic {
+            Intrinsic::MaybeKeyGet => "maybe_get",
+            Intrinsic::MaybeKeyView => "maybe_view",
+            Intrinsic::MaybeKeyChange => "maybe_change",
+            _ => "maybe_put",
+        };
+        let call_text = match third {
+            Some(third) => format!("vilan_rt::{function}({access}, {subject_text}, {third})"),
+            None => format!("vilan_rt::{function}({access}, {subject_text})"),
+        };
+        if prelude.is_empty() {
+            return Ok(call_text);
+        }
+        Ok(format!("{{ {prelude}{call_text} }}"))
+    }
+
+    /// B711 S4: `shape_of<S>()`, `node_of<S, F>()`, and `forge_key<S, F>(path,
+    /// nodes)` / `forge_maybe_key`: a root type's shape, the node of a type in
+    /// it, and the key over a path std checked against the shape — its access
+    /// a walk over the shape (R11), the same table the check read.
+    fn key_shape_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic,
+        argument_ids: &[Id],
+        call: Option<Id>,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let call = call.ok_or_else(|| unsupported("a key shape intrinsic outside a call", span))?;
+        let count = if matches!(intrinsic, Intrinsic::KeyShape) {
+            1
+        } else {
+            2
+        };
+        let call_id = match self.program.entity_map.get(&call) {
+            Some(Expr::Call(call_id)) => *call_id,
+            _ => call,
+        };
+        let written = self
+            .program
+            .function_calls
+            .get(&call_id)
+            .map(|function_call| function_call.generic_argument_ids.clone())
+            .unwrap_or_default();
+        if written.len() < count {
+            return Err(unsupported(
+                "a key shape intrinsic without its written type arguments",
+                span,
+            ));
+        }
+        let roots: Vec<TypeId> = written
+            .iter()
+            .take(count)
+            .map(|type_id| self.deeply_resolved(*type_id))
+            .collect();
+        match intrinsic {
+            Intrinsic::KeyShape => self.emit_key_shape(roots[0], call, span),
+            Intrinsic::KeyShapeNode => {
+                let mut types = NativeShapeTypes { emitter: self };
+                let shape =
+                    vilan_core::key_shape::build(types.emitter.program, &mut types, roots[0]);
+                let node = shape
+                    .node_of(&mut types, &roots[1])
+                    .unwrap_or(shape.nodes.len());
+                Ok(format!("{node}usize"))
+            }
+            _ => {
+                let [path, nodes] = argument_ids else {
+                    return Err(unsupported("a key forge without its path and nodes", span));
+                };
+                let partial = matches!(intrinsic, Intrinsic::ForgeMaybeKey);
+                self.forge_key(roots[0], roots[1], *path, *nodes, partial, depth, span)
+            }
+        }
+    }
+
+    /// B711 S4: `shape_of<S>()` as std's `Shape { nodes }`, built once per
+    /// thread per root type and copied out where it is called.
+    fn emit_key_shape(&mut self, root: TypeId, call: Id, span: Span) -> Result<String, Error> {
+        let memo = self.type_key(root);
+        if let Some(name) = self.key_shapes.get(&memo) {
+            return Ok(format!("{name}()"));
+        }
+        let refused = || unsupported("a key shape whose layout this backend cannot read", span);
+        let shape_type = self.settled_value_type(call).ok_or_else(refused)?;
+        let shape_type = self.deeply_resolved(shape_type);
+        let Some(Type::Struct(shape_id, _)) = self.resolve(shape_type).cloned() else {
+            return Err(refused());
+        };
+        let shape_declaration = self
+            .program
+            .structs
+            .get(&shape_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let node_id = shape_declaration
+            .fields
+            .first()
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(_, element)) => element.first().copied(),
+                _ => None,
+            })
+            .and_then(|element| match self.resolve(element) {
+                Some(Type::Struct(node_id, _)) => Some(*node_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let node_declaration = self
+            .program
+            .structs
+            .get(&node_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let field_names: Vec<String> = node_declaration
+            .fields
+            .iter()
+            .map(|field| sanitize(field.name))
+            .collect();
+        let [form, owner, names, children, widths, extent] = field_names.as_slice() else {
+            return Err(refused());
+        };
+        let shape_name = self.ensure_struct(shape_id, &[], span)?.name;
+        let node_name = self.ensure_struct(node_id, &[], span)?.name;
+        let mut types = NativeShapeTypes { emitter: self };
+        let shape = vilan_core::key_shape::build(types.emitter.program, &mut types, root);
+        let numbers = |values: &[usize]| {
+            values
+                .iter()
+                .map(|value| format!("{value}usize"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nodes: Vec<String> = shape
+            .nodes
+            .iter()
+            .map(|node| {
+                let owner_text = node
+                    .owner
+                    .map(|owner| self.program.key_step_owner(owner))
+                    .unwrap_or_default();
+                let names_text = node
+                    .names
+                    .iter()
+                    .map(|name| format!("vilan_rt::str_new({})", rust_literal(name)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{node_name} {{ {form}: {}usize, {owner}: vilan_rt::str_new({}), {names}: vec![{names_text}], \
+                     {children}: vec![{}], {widths}: vec![{}], {extent}: {}usize }}",
+                    node.form,
+                    rust_literal(&owner_text),
+                    numbers(&node.children),
+                    numbers(&node.widths),
+                    node.extent,
+                )
+            })
+            .collect();
+        let field = shape_declaration
+            .fields
+            .first()
+            .map(|field| sanitize(field.name))
+            .ok_or_else(refused)?;
+        let value = format!("{shape_name} {{ {field}: vec![{}] }}", nodes.join(", "));
+        let name = format!("__key_shape{}", self.key_shapes.len());
+        let slot = self.next_type_slot;
+        self.next_type_slot += 1;
+        let mut out = String::new();
+        let _ = writeln!(out, "fn {name}() -> {shape_name} {{");
+        let _ = writeln!(
+            out,
+            "    thread_local! {{ static SHAPE: {shape_name} = {value}; }}"
+        );
+        let _ = writeln!(out, "    SHAPE.with(|shape| shape.clone())");
+        let _ = writeln!(out, "}}");
+        self.types.insert(slot, out);
+        self.key_shapes.insert(memo, name.clone());
+        Ok(format!("{name}()"))
+    }
+
+    /// B711 S4: the walk functions of `root`'s shape — `{stem}_read` and
+    /// `{stem}_write`, each a `match` over `(node, index, slot)` whose arm for
+    /// every step the shape has downcasts the place to its node's type and
+    /// lends the place the step reaches (`vilan_rt::WalkRead`).
+    fn emit_key_walk(&mut self, root: TypeId, span: Span) -> Result<String, Error> {
+        let memo = self.type_key(root);
+        if let Some(stem) = self.key_walks.get(&memo) {
+            return Ok(stem.clone());
+        }
+        let mut types = NativeShapeTypes { emitter: self };
+        let shape = vilan_core::key_shape::build(types.emitter.program, &mut types, root);
+        let mut read_arms = String::new();
+        let mut write_arms = String::new();
+        for (index, node) in shape.nodes.iter().enumerate() {
+            let rust = self.rust_type(node.handle, span)?;
+            let arm = |arms: &mut String, pattern: &str, body: String| {
+                let _ = writeln!(arms, "        ({index}, {pattern}) => {body},");
+            };
+            match node.form {
+                vilan_core::key_shape::FORM_STRUCT => {
+                    let owner = node
+                        .owner
+                        .ok_or_else(|| unsupported("a struct node with no struct", span))?;
+                    let fields: Vec<String> = self
+                        .program
+                        .structs
+                        .get(&owner)
+                        .map(|declaration| {
+                            declaration
+                                .fields
+                                .iter()
+                                .map(|field| sanitize(field.name))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (at, (field, name)) in fields.iter().zip(&node.names).enumerate() {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        arm(
+                            &mut read_arms,
+                            &format!("{at}, 0"),
+                            format!(
+                                "Some(&subject.downcast_ref::<{rust}>()?.{field} as &dyn ::std::any::Any)"
+                            ),
+                        );
+                        arm(
+                            &mut write_arms,
+                            &format!("{at}, 0"),
+                            format!(
+                                "Some(&mut subject.downcast_mut::<{rust}>()?.{field} as &mut dyn ::std::any::Any)"
+                            ),
+                        );
+                    }
+                }
+                vilan_core::key_shape::FORM_ENUM => {
+                    let owner = node
+                        .owner
+                        .ok_or_else(|| unsupported("an enum node with no enum", span))?;
+                    let arguments = match self.resolve(node.handle) {
+                        Some(Type::Enum(_, arguments)) => arguments.clone(),
+                        _ => Vec::new(),
+                    };
+                    for (variant, (name, width)) in node.names.iter().zip(&node.widths).enumerate()
+                    {
+                        if name.is_empty() || *width == 0 {
+                            continue;
+                        }
+                        let path = self.variant_path(owner, variant, &arguments, span)?;
+                        for slot in 0..*width {
+                            let mut slots: Vec<String> =
+                                (0..slot).map(|_| "_".to_string()).collect();
+                            slots.push("__slot".to_string());
+                            if slot + 1 < *width {
+                                slots.push("..".to_string());
+                            }
+                            let pattern = format!("{path}({})", slots.join(", "));
+                            arm(
+                                &mut read_arms,
+                                &format!("{variant}, {slot}"),
+                                format!(
+                                    "match subject.downcast_ref::<{rust}>()? {{ {pattern} => Some(__slot as &dyn ::std::any::Any), _ => None }}"
+                                ),
+                            );
+                            arm(
+                                &mut write_arms,
+                                &format!("{variant}, {slot}"),
+                                format!(
+                                    "match subject.downcast_mut::<{rust}>()? {{ {pattern} => Some(__slot as &mut dyn ::std::any::Any), _ => None }}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                vilan_core::key_shape::FORM_LIST | vilan_core::key_shape::FORM_ARRAY => {
+                    arm(
+                        &mut read_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_ref::<{rust}>()?.get(value.position()?).map(|place| place as &dyn ::std::any::Any)"
+                        ),
+                    );
+                    arm(
+                        &mut write_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_mut::<{rust}>()?.get_mut(value.position()?).map(|place| place as &mut dyn ::std::any::Any)"
+                        ),
+                    );
+                }
+                vilan_core::key_shape::FORM_MAP => {
+                    let table = self
+                        .program
+                        .hash_map_struct_id
+                        .and_then(|map| self.program.structs.get(&map))
+                        .and_then(|declaration| declaration.fields.first())
+                        .map(|field| sanitize(field.name))
+                        .ok_or_else(|| unsupported("a map step into no map", span))?;
+                    arm(
+                        &mut read_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_ref::<{rust}>()?.{table}.get(value.hash()?).map(|place| place as &dyn ::std::any::Any)"
+                        ),
+                    );
+                    arm(
+                        &mut write_arms,
+                        "0, 0",
+                        format!(
+                            "subject.downcast_mut::<{rust}>()?.{table}.get_mut(value.hash()?).map(|place| place as &mut dyn ::std::any::Any)"
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let stem = format!("__key_walk{}", self.key_walks.len());
+        let slot = self.next_type_slot;
+        self.next_type_slot += 1;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "fn {stem}_read<'a>(node: usize, index: usize, slot: usize, subject: &'a dyn ::std::any::Any, value: &vilan_rt::StepValue) -> Option<&'a dyn ::std::any::Any> {{"
+        );
+        let _ = writeln!(out, "    match (node, index, slot) {{");
+        out.push_str(&read_arms);
+        let _ = writeln!(out, "        _ => None,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(
+            out,
+            "fn {stem}_write<'a>(node: usize, index: usize, slot: usize, subject: &'a mut dyn ::std::any::Any, value: &vilan_rt::StepValue) -> Option<&'a mut dyn ::std::any::Any> {{"
+        );
+        let _ = writeln!(out, "    match (node, index, slot) {{");
+        out.push_str(&write_arms);
+        let _ = writeln!(out, "        _ => None,");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+        self.types.insert(slot, out);
+        self.key_walks.insert(memo, stem.clone());
+        Ok(stem)
+    }
+
+    /// B711 S4: `forge_key<S, F>(path, nodes)` (`forge_maybe_key` when
+    /// `partial`): `Key { erased: path, __access }`, the access a walk over
+    /// `S`'s shape whose steps are the path's, each leaving from the node
+    /// `nodes` names (a missing one names no node, and misses).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the intrinsic's two types, two operands and emission state"
+    )]
+    fn forge_key(
+        &mut self,
+        root: TypeId,
+        field: TypeId,
+        path: Id,
+        nodes: Id,
+        partial: bool,
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let refused = || unsupported("a key forge whose layout this backend cannot read", span);
+        let kind = if partial {
+            self.program.maybe_key_struct_id
+        } else {
+            self.program.key_struct_id
+        }
+        .ok_or_else(refused)?;
+        let key = self.ensure_struct(kind, &[root, field], span)?.name;
+        let path_id = self
+            .program
+            .structs
+            .get(&kind)
+            .and_then(|declaration| declaration.fields.first())
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(path_id, _)) => Some(*path_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let path_declaration = self
+            .program
+            .structs
+            .get(&path_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let parts = path_declaration
+            .fields
+            .first()
+            .map(|field| sanitize(field.name))
+            .ok_or_else(refused)?;
+        let step_id = path_declaration
+            .fields
+            .first()
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Struct(_, element)) => element.first().copied(),
+                _ => None,
+            })
+            .and_then(|element| match self.resolve(element) {
+                Some(Type::Struct(step_id, _)) => Some(*step_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let step_declaration = self
+            .program
+            .structs
+            .get(&step_id)
+            .cloned()
+            .ok_or_else(refused)?;
+        let step_fields: Vec<String> = step_declaration
+            .fields
+            .iter()
+            .map(|field| sanitize(field.name))
+            .collect();
+        let [_, index, _, kind_field] = step_fields.as_slice() else {
+            return Err(refused());
+        };
+        let step_kind_id = step_declaration
+            .fields
+            .get(3)
+            .and_then(|field| match self.resolve(field.type_id) {
+                Some(Type::Enum(kind_id, _)) => Some(*kind_id),
+                _ => None,
+            })
+            .ok_or_else(refused)?;
+        let field_variant = self.variant_path(step_kind_id, 0, &[], span)?;
+        let variant_variant = self.variant_path(step_kind_id, 1, &[], span)?;
+        let position_variant = self.variant_path(step_kind_id, 2, &[], span)?;
+        let entry_variant = self.variant_path(step_kind_id, 3, &[], span)?;
+        let path_type = self.ensure_struct(path_id, &[], span)?.name;
+        let stem = self.emit_key_walk(root, span)?;
+        let root_type = self.rust_type(root, span)?;
+        let field_type = self.rust_type(field, span)?;
+        let path_text = self.expecting_nothing(|emitter| emitter.value_of(path, depth))?;
+        let nodes_text = self.expecting_nothing(|emitter| emitter.value_of(nodes, depth))?;
+        let access = if partial { "MaybeAccess" } else { "KeyAccess" };
+        Ok(format!(
+            "{{ let __path: {path_type} = {path_text}; let __nodes: Vec<usize> = {nodes_text}; \
+             let __steps: Vec<vilan_rt::WalkStep> = __path.{parts}.iter().enumerate().map(|(__at, __step)| {{ \
+             let __node = __nodes.get(__at).copied().unwrap_or(usize::MAX); \
+             match &__step.{kind_field} {{ \
+             {field_variant} => vilan_rt::WalkStep::new(__node, __step.{index}, 0, vilan_rt::StepValue::Nothing), \
+             {variant_variant}(__slot, _) => vilan_rt::WalkStep::new(__node, __step.{index}, *__slot, vilan_rt::StepValue::Nothing), \
+             {position_variant} => vilan_rt::WalkStep::new(__node, 0, 0, vilan_rt::StepValue::Position(__step.{index})), \
+             {entry_variant}(__hash) => vilan_rt::WalkStep::new(__node, 0, 0, vilan_rt::StepValue::Entry(__hash.clone())) \
+             }} }}).collect(); \
+             {key} {{ erased: __path, {KEY_ACCESS}: vilan_rt::{access}::<{root_type}, {field_type}>::walk({stem}_read, {stem}_write, __steps) }} }}"
+        ))
+    }
+
+    /// B711 S3b: a `MaybeKey` continuation through a key LITERAL that holds a
+    /// value step (`Doc.tags[i].get(&d)`), in place: the literal's values,
+    /// then the continuation's own argument, then the subject, each settled
+    /// in a `let` in the order they are written, and the literal's probe over
+    /// the subject.
+    fn maybe_key_literal_in_place(
+        &mut self,
+        intrinsic: Intrinsic,
+        key: Id,
+        steps: &[KeyLiteralStep],
+        subject: Id,
+        rest: &[Id],
+        depth: usize,
+        span: Span,
+    ) -> Result<String, Error> {
+        let (_, arguments) = self.key_type_arguments(key, span)?;
+        let root = *arguments
+            .first()
+            .ok_or_else(|| unsupported("a `MaybeKey` with no root type", span))?;
+        let mut prelude = self.key_operand_bindings(steps, depth)?;
+        match (intrinsic, rest.first()) {
+            (Intrinsic::MaybeKeyGet, _) => {}
+            (Intrinsic::MaybeKeyPut, Some(value)) => {
+                let value = self.consumed_value_of_expecting(*value, None, depth)?;
+                let _ = write!(prelude, "let __value = {value}; ");
+            }
+            (_, Some(body)) => {
+                let body = self.expecting_nothing(|emitter| emitter.value_of(*body, depth))?;
+                let _ = write!(prelude, "let __body = {body}; ");
+            }
+            _ => return Err(unsupported("a `MaybeKey` call without its argument", span)),
+        }
+        let mutable = matches!(
+            intrinsic,
+            Intrinsic::MaybeKeyChange | Intrinsic::MaybeKeyPut
+        );
+        let subject_text = self.expecting_nothing(|emitter| emitter.expression(subject, depth))?;
+        let root_type = self.rust_type(root, span)?;
+        let borrow = if mutable { "&mut " } else { "&" };
+        let _ = write!(
+            prelude,
+            "let subject: {borrow}{root_type} = {subject_text}; "
+        );
+        let probe = self.maybe_key_probe(root, steps, mutable, span)?;
+        let walk = match intrinsic {
+            Intrinsic::MaybeKeyGet => format!("({probe}).cloned()"),
+            Intrinsic::MaybeKeyPut => format!(
+                "match {probe} {{ Some(__place) => {{ *__place = __value; true }} None => false }}"
+            ),
+            _ => format!(
+                "match {probe} {{ Some(__place) => {{ (&*__body)(__place); true }} None => false }}"
+            ),
+        };
+        Ok(format!("{{ {prelude}{walk} }}"))
+    }
+
     /// The type an intrinsic's argument at `index` is expected to have, read
     /// off the expectation for the intrinsic's result (F42).
     ///
@@ -18504,6 +20465,9 @@ impl<'a, 'src> Emitter<'a, 'src> {
                 let subject_text = self.mutable_place(subject, depth)?;
                 let field = self.field_name(subject, index, self.span_of(id))?;
                 Ok(format!("{subject_text}.{field}"))
+            }
+            Some(Expr::Index(subject, index)) if self.program.key_subscripts.contains(&id) => {
+                self.key_subscript_place(subject, index, depth, self.span_of(id))
             }
             Some(Expr::Index(subject, index)) => {
                 let subject_text = self.mutable_place(subject, depth)?;
@@ -18707,6 +20671,10 @@ impl<'a, 'src> Emitter<'a, 'src> {
             // receiver is the VALUE, not a place, so it is borrowed rather than
             // moved: a `Map::insert` hashes the key and then stores it.
             Intrinsic::CanonicalHash => format!("vilan_rt::canonical_hash(&{})", next()),
+            // B711 S3b: an entry step's `Hash` as JSON text.
+            Intrinsic::HashSpelling => {
+                format!("vilan_rt::str_new(&vilan_rt::Json::json(&{}))", next())
+            }
             // `hashes_equal(a, b)` — `===` on the two canonical keys, which is
             // NOT the map's own key equality. `vilan_rt::Hash` says why.
             Intrinsic::HashEq => {
@@ -19377,4 +21345,38 @@ struct AccessLog {
     /// The `for` loops being walked: where each began, and the tracked
     /// bindings declared before it that its body touched.
     loops: Vec<(usize, HashSet<Id>)>,
+}
+
+/// B711 S4: this emitter's type arithmetic for a key shape
+/// (`vilan_core::key_shape`): concrete type ids, resolved under the instance's
+/// substitution, a declaration's fields and payload slots read under its
+/// arguments, and two types one when their keys are.
+struct NativeShapeTypes<'e, 'a, 'src> {
+    emitter: &'e mut Emitter<'a, 'src>,
+}
+
+impl vilan_core::key_shape::ShapeTypes for NativeShapeTypes<'_, '_, '_> {
+    type Handle = TypeId;
+
+    fn head(&mut self, handle: &TypeId) -> vilan_core::key_shape::Head<TypeId> {
+        use vilan_core::key_shape::Head;
+        let resolved = self.emitter.deeply_resolved(*handle);
+        match self.emitter.resolve(resolved).cloned() {
+            Some(Type::Struct(id, arguments)) => Head::Struct(id, arguments),
+            Some(Type::Enum(id, arguments)) => Head::Enum(id, arguments),
+            Some(Type::Array(element, length)) => {
+                Head::Array(element, self.emitter.array_length(length))
+            }
+            Some(Type::Tuple(..)) => Head::Tuple,
+            _ => Head::Other,
+        }
+    }
+
+    fn declared(&mut self, generics: &[TypeId], arguments: &[TypeId], declared: TypeId) -> TypeId {
+        self.emitter.declared_under(generics, arguments, declared)
+    }
+
+    fn key(&mut self, handle: &TypeId) -> String {
+        self.emitter.type_key(*handle)
+    }
 }

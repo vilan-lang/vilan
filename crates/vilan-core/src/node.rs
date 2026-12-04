@@ -155,6 +155,12 @@ pub struct Func<'src> {
     // web `view("row")` chain. The parser holds it to a free, bodied function
     // with no parameters.
     pub element: bool,
+    // Declared `[field_syntax]` (B711 S2a, `proposal/struct-keys.md` §3.5,
+    // R6): on a receiver whose type has this method, a member that is no
+    // member of the receiver and names a field of the struct `T` the method's
+    // `Key<T, _>` parameter is over reads as the call `receiver.method(T.name)`.
+    // The parser holds it to a method; the analyzer checks the signature.
+    pub field_syntax: bool,
     pub generic_parameters: Option<GenericParameters<'src>>,
     pub parameters: Spanned<Vec<Parameter<'src>>>,
     pub return_type: Option<Box<Spanned<Node<'src>>>>,
@@ -1035,6 +1041,12 @@ pub enum Node<'src> {
     // A match expression: subject and legs of `patterns (if guard)? => body`.
     Match(Box<Spanned<Self>>, Spanned<Vec<MatchLeg<'src>>>),
     MemberAccessor(Box<Spanned<Self>>, Box<Spanned<Self>>),
+    // B711 S3a: the MEMBER of a `MemberAccessor` written `::Variant` (and its
+    // optional payload position, `.0`) — a variant step of a key literal,
+    // `Doc.title::Some`, `Doc.shape::Rect.0`. The name and its span (empty for
+    // the half-typed `Doc.title::`), then the position's digits and span.
+    // Only a key's path admits it; name resolution refuses it anywhere else.
+    KeyVariant(Spanned<&'src str>, Option<Spanned<&'src str>>),
     // `subject[index]` — a subscript into a `List` (element access / assignment,
     // and `&mut list[i]` element views). Subject and index expressions.
     Index(Box<Spanned<Self>>, Box<Spanned<Self>>),
@@ -1294,6 +1306,7 @@ impl<'src> Node<'src> {
         match self {
             // Leaves.
             Node::Accessor(_)
+            | Node::KeyVariant(..)
             | Node::StdItem(..)
             | Node::Bool(_)
             | Node::Error

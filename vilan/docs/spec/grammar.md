@@ -87,7 +87,8 @@ export      = { lead-attribute }   (* the item's own prefix, in THE order below 
 lead-attribute = deprecated-label | internal-label | hint-label | platform-attr
                | resource-attr | extern-attr | "[" "must_use" "]"
                | "[" "track_caller" "]" | "[" "rpc" "]"
-               | "[" "trait_only" "]" | "[" "element" "]" | derive-attr | service-attr
+               | "[" "trait_only" "]" | "[" "element" "]" | "[" "field_syntax" "]"
+               | derive-attr | service-attr
                | client-service-attr | macro-attr ;
 ```
 
@@ -128,8 +129,8 @@ each on its own line:
 4. the checks — `[must_use]`, then `[track_caller]`, then `[rpc]`, then
    `[trait_only]`;
 5. the fence — `[platform(..)]`;
-6. the class — `[resource]` on a type, `[element]` on a function (no
-   declaration takes both).
+6. the class — `[resource]` on a type, `[element]` on a free function,
+   `[field_syntax]` on a method (no declaration takes two).
 
 So `[derive(Wire)]` ⏎ `export struct Handle { … }`, `[platform("browser")]`
 ⏎ `export impl …`, `[deprecated("use g")]` ⏎ `[must_use]` ⏎ `export async
@@ -224,6 +225,7 @@ function = [ "[" "deprecated" "(" STRING ")" "]" ]
            [ "[" "rpc" "]" ] [ "[" "trait_only" "]" ]
            [ "[" "platform" "(" STRING { "," STRING } [ "," ] ")" "]" ]
            [ "[" "element" "]" ]             (* a free, bodied, parameterless fun: §3.6's typed element *)
+           [ "[" "field_syntax" "]" ]        (* a bodied method of an inherent impl: types.md §5.13's handle door *)
            [ "async" ] [ "external" ]
            "fun" MEMBER [ generic-params ]   (* IDENT unless an impl/trait member *)
            "(" [ parameter { "," parameter } [ "," ] ] ")"
@@ -577,8 +579,10 @@ attribute names (`derive`, `service`, `client_service`, `extern`,
 
 `[reactive(..)]` is a field's store knobs, read by `[derive(Storable)]`
 (`std::reactive::store`) and by nothing else: `coarse` makes the field one slot,
-compared whole, and `name = "x"` generates its projection as `x()`. The
-`name` must be an identifier. It may stand on either side of `[expose]`.
+compared whole. `name = "x"` still parses (it must be an identifier), and the
+derive refuses it on a struct field: it renamed a field's projection until
+v0.56, and a store handle reads every field through one `[field_syntax]` door
+(B711 S2b). It may stand on either side of `[expose]`.
 
 `[service(..)]` and `[client_service]` may be written in either order
 on one struct; a struct carrying both is peer-to-peer and expands
@@ -695,7 +699,8 @@ postfix = "." member                     (* span-adjacent: `.` then the member *
                                           (* direct call on the chain result *)
         | "?." member                    (* lift link, §5.10 *)
         | "?"                            (* expression lift, §5.10 *)
-        | "as" ascribed-type ;           (* ascription, §5.8 *)
+        | "as" ascribed-type             (* ascription, §5.8 *)
+        | variant-step ;                 (* a key's variant step, §3.6 below *)
 ascribed-type = type ;   (* every generic list in it span-adjacent, below *)
 
 atom    = literal | IDENT | IDENT generic-args | struct-init
@@ -754,6 +759,45 @@ BEFORE each dot — `value` on one line, `.name()` opening the next — which
 the rule leaves exactly as it was. A space on the dot's own line is refused
 with the member still read; a line break after the dot takes nothing from
 the next line.
+
+A **key expression** is a member access whose subject names a struct TYPE
+rather than a value: `Task.title`, a path `Task.meta.owner`, or a root written
+through its module, `model::Task.title` (B711). The grammar is the member
+access's own; name resolution decides. Where the subject's name resolves to a
+value — a binding, a parameter, a module binding — the access is the ordinary
+field read, so no program that names a value changes meaning (R9); where it
+resolves to a struct declaration, the access is a key of type `Key<S, F>`
+(types §5.13). A member written after a key expression continues its path: it
+names a field of the field type, never a member of `Key` (`Task.title.name()`
+is a method call on the key; `Task.title.erased` is a step into `str`, and
+refused). The generic arguments of a key's root are not written —
+`Pair<i32>.left` reads `<` as a comparison — they come from the expected type.
+
+A **variant step** (B711 S3a) continues a key's path into an `Option` or an
+enum's payload: `::` and a variant's name, then optionally its payload
+position, `Doc.title::Some`, `Doc.shape::Rect.0`:
+
+```text
+variant-step = "::" MEMBER [ "." NUMBER ] ;   (* only after a member, a variant step or a subscript *)
+```
+
+It is admitted only directly after a member (`.name`, `.0`), another
+variant step or a subscript (B711 S3b: `Doc.notes[i]::Some`, a variant step
+past a value step), so a `::` path stays the base's (`a::b::C`, written
+before any postfix) and `::` after any other postfix (`f()::x`) is still the
+parse error it was; no program changes meaning. The name must start on the `::`'s
+line (E142's rule). The position is an integer literal against its dot, with
+no fraction and no suffix, folded into the step. Name resolution decides the
+rest: on a key literal's path the step is a key step (types §5.13); after a
+field-syntax read through a handle with a partial door it is that door's key
+step (B711 S3c, types §5.13); on any other value it is refused. A half-typed `Doc.title::` parses with an empty name, so
+the subject still analyzes and completion offers the variants.
+
+A key's VALUE step (B711 S3b), `Doc.tags[i]`, `Doc.scores["ada"]`, is the
+ordinary subscript postfix: no new syntax. Name resolution makes it a step
+when its subject is a key literal's path, or a field-syntax read through a
+handle with a partial door (B711 S3c); any other subscript keeps its
+meaning.
 
 `Name<Args>` is read as a generic path head only when `::` immediately
 follows (`List<str>::new()`); otherwise `<` is a comparison. A fixed-array

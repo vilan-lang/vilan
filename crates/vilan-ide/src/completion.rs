@@ -28,6 +28,33 @@ use crate::analysis::{
 };
 
 /// N115: the engine's own pins, driven without a protocol layer.
+/// B711 S3a: where a key literal's steps arrive, for its completions.
+#[derive(Clone, Copy)]
+enum KeyReached {
+    /// A struct whose fields are its next steps.
+    Struct(Id),
+    /// An enum whose payload variants are its next (variant) steps.
+    Enum(Id),
+    /// A variant step's payload of this many slots, awaiting its position.
+    Positions(usize),
+    /// S3b: a `List`, a fixed array or a `HashMap` (this type), whose next
+    /// step is a value step (`[i]`, `[key]`).
+    Collection(TypeId),
+    /// A type no step goes into.
+    Leaf,
+}
+
+/// B711: a key literal read off the live tokens ([`Analysis::key_chain`]).
+struct KeyChain {
+    /// The struct it is rooted at.
+    root: Id,
+    reached: KeyReached,
+    /// Whether a step may miss (a variant step): a `MaybeKey`.
+    partial: bool,
+    /// How many steps follow the root.
+    steps: usize,
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -1765,7 +1792,9 @@ impl<'a, 'src> Analysis<'a, 'src> {
                 receiver_end,
                 lifted: false,
             } => self.member_completions(&tokens, receiver_end),
-            CursorContext::Path { path_start } => self.code_path_completions(text, path_start),
+            CursorContext::Path { path_start } => self
+                .key_variant_completions(&tokens, path_start)
+                .unwrap_or_else(|| self.code_path_completions(text, path_start)),
             _ => {
                 // An ordinary expression position: the cursor's own scope,
                 // resolved in ANALYZED space (E52) — `path_completions` needs
@@ -1982,7 +2011,9 @@ impl<'a, 'src> Analysis<'a, 'src> {
                 }
             }
             for item in &mut items {
-                item.admission = steers.get(item.label.as_str()).cloned();
+                if let Some(steer) = steers.get(item.label.as_str()) {
+                    item.admission = Some(steer.clone());
+                }
             }
             if !chain {
                 // Undotted: the chain form is offered in its own spelling, dot
@@ -2267,6 +2298,10 @@ impl<'a, 'src> Analysis<'a, 'src> {
         tokens: &[(Token<'_>, Span)],
         receiver_end: usize,
     ) -> Vec<Completion> {
+        // B711 S1c: `Task.` and `Task.meta.` — a key literal's next step.
+        if let Some(items) = self.key_literal_completions(tokens, receiver_end) {
+            return items;
+        }
         // E249: the receiver's whole TYPE, where it can be had — the blanket
         // impls admit a type, not a nominal (`Flow<Option<T>>`'s members are
         // `MemoCell<Option<i32>>`'s and not `MemoCell<i32>`'s).
@@ -2284,26 +2319,520 @@ impl<'a, 'src> Analysis<'a, 'src> {
         items
     }
 
-    /// A149 S4: on a store handle, the fields of the struct it handles, offered
-    /// the way field syntax reads them (`app.user`). Each REPLACES its
-    /// projection's method candidate of the same name: the two are one member,
-    /// and the field spelling is the one a reader writes. The answer is
-    /// `vilan_core::field_syntax`'s, the analyzer's own reader, so the list
-    /// cannot offer a field the analysis would refuse.
-    fn push_field_syntax(&self, receiver: TypeId, items: &mut Vec<Completion>) {
+    /// B711 S1c: the candidates after a key literal's `.` — `Task.`,
+    /// `model::Task.`, `Task.meta.` — read off the LIVE tokens, the receiver
+    /// being a chain of names whose root names a struct TYPE. `None` for any
+    /// other receiver, which is then the ordinary member position: a root
+    /// that names a VALUE in scope is that value (R9: the value wins, as in
+    /// the language).
+    ///
+    /// The step the chain has reached offers the fields of the struct it
+    /// names, each with its key's type as detail (`Key<Task, str>`), under the
+    /// checker's rule for a step (`resolve_key_step`): a struct's own fields,
+    /// not std's `[internal]` ones outside std, and none of an `external` or
+    /// resource struct. Past a field whose type is no such struct there are no
+    /// steps to offer. A chain of at least one step is a key VALUE, so its
+    /// methods (`then`, `name`, `path`, `starts_with`) follow the fields.
+    fn key_literal_completions(
+        &self,
+        tokens: &[(Token<'_>, Span)],
+        receiver_end: usize,
+    ) -> Option<Vec<Completion>> {
         let program = self.program;
-        let Some(receiver) = program.type_id_to_type_map.get(&receiver) else {
-            return;
+        let last = self.live_receiver_index(tokens, receiver_end)?;
+        let chain = self.key_chain(tokens, last)?;
+        let key_struct = match chain.partial {
+            true => program.maybe_key_struct_id?,
+            false => program.key_struct_id?,
         };
-        for (name, projection) in program.field_syntax().projected_fields(receiver) {
-            items.retain(|item| !(item.label == name && item.kind == CompletionKind::Method));
-            let mut completion = Completion::bare(name.to_string(), CompletionKind::Field);
-            if let Some(target) = self.function_target(projection) {
-                completion.detail = signature_label(program, target);
-                completion.documentation = self.doc_first_paragraph(target);
+        let root_label = self.struct_head_label(chain.root);
+        let key_name = if chain.partial { "MaybeKey" } else { "Key" };
+        let mut items = Vec::new();
+        match chain.reached {
+            KeyReached::Struct(struct_id) => {
+                if let Some(structure) = program.structs.get(&struct_id) {
+                    let source = program.source_of(struct_id);
+                    for (index, field) in structure.fields.iter().enumerate() {
+                        if !self.field_is_a_member(struct_id, field) {
+                            continue;
+                        }
+                        let mut completion =
+                            Completion::bare(field.name.to_string(), CompletionKind::Field);
+                        completion.detail = self
+                            .field_type_label(struct_id, index, field.name)
+                            .map(|field_type| format!("{key_name}<{root_label}, {field_type}>"));
+                        completion.documentation = source.and_then(|source| {
+                            self.doc_first_paragraph_at(source, field.name_span.into_range().start)
+                        });
+                        completion.internal = field.internal.map(str::to_string);
+                        items.push(completion);
+                    }
+                }
             }
+            // S3a: `Doc.shape::Rect.` — the payload's positions, one slot at
+            // a time.
+            KeyReached::Positions(width) => {
+                for position in 0..width {
+                    let mut completion =
+                        Completion::bare(position.to_string(), CompletionKind::Field);
+                    completion.detail = Some(format!("payload position {position}"));
+                    items.push(completion);
+                }
+            }
+            KeyReached::Enum(_) | KeyReached::Collection(_) | KeyReached::Leaf => {}
+        }
+        if chain.steps > 0 && !matches!(chain.reached, KeyReached::Positions(_)) {
+            let offered: HashSet<String> = items.iter().map(|item| item.label.clone()).collect();
+            items.extend(
+                self.nominal_member_completions(key_struct, None)
+                    .into_iter()
+                    .filter(|item| !offered.contains(&item.label)),
+            );
+        }
+        Some(items)
+    }
+
+    /// B711 S3a: the candidates after a key literal's `::` — `Doc.title::`,
+    /// `Doc.shape::` — the reached enum's variants that hold a value, each a
+    /// variant step (`MaybeKey`). `None` where the `::` ends no key chain,
+    /// which is then the ordinary path position.
+    fn key_variant_completions(
+        &self,
+        tokens: &[(Token<'_>, Span)],
+        path_start: usize,
+    ) -> Option<Vec<Completion>> {
+        let separator = tokens.iter().rposition(|(token, span)| {
+            matches!(token, Token::Op("::")) && span.into_range().start == path_start
+        })?;
+        let last = separator.checked_sub(1)?;
+        // A variant step follows a member or another variant step: a chain
+        // of at least one step.
+        let Some(chain) = self.key_chain(tokens, last) else {
+            // B711 S3c: `app.owner::` on a handle — a field-syntax read
+            // through a partial door's receiver.
+            return self.handle_variant_completions(tokens, last);
+        };
+        if chain.steps == 0 {
+            return None;
+        }
+        let KeyReached::Enum(enum_id) = chain.reached else {
+            return Some(Vec::new());
+        };
+        Some(self.variant_step_items(enum_id))
+    }
+
+    /// B711 S3c: the candidates after `h.member::` where `h` is a handle
+    /// whose type has a PARTIAL `[field_syntax]` door over the struct the
+    /// member's field is read from: the variants of the field's enum that
+    /// hold a value — the steps the door's key can take there. `None` for any
+    /// other `::`.
+    fn handle_variant_completions(
+        &self,
+        tokens: &[(Token<'_>, Span)],
+        last: usize,
+    ) -> Option<Vec<Completion>> {
+        let program = self.program;
+        let Token::Ident(member) = tokens.get(last)?.0 else {
+            return None;
+        };
+        if last < 2 || !matches!(tokens[last - 1].0, Token::Ctrl('.')) {
+            return None;
+        }
+        let receiver = self.live_receiver_type_id(tokens, last - 2, 0)?;
+        let receiver_type = program.type_id_to_type_map.get(&receiver)?;
+        let surface = program.field_syntax();
+        let (_, (subject, _)) = surface.partial_method(receiver_type)?;
+        let vilan_core::field_syntax::Reading::Keyed(keyed) = surface.read(receiver_type, member)
+        else {
+            return None;
+        };
+        if keyed.subject != subject {
+            return None;
+        }
+        let field_type = program
+            .structs
+            .get(&keyed.subject)?
+            .fields
+            .get(keyed.field)?
+            .type_id;
+        match program.type_id_to_type_map.get(&field_type) {
+            Some(Type::Enum(enum_id, _)) => Some(self.variant_step_items(*enum_id)),
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// The variants of `enum_id` that hold a value and are members here, each
+    /// as a variant step's candidate.
+    fn variant_step_items(&self, enum_id: Id) -> Vec<Completion> {
+        let program = self.program;
+        let Some(enumeration) = program.enums.get(&enum_id) else {
+            return Vec::new();
+        };
+        let label = program.declaration_labels.get(&enum_id);
+        let mut items = Vec::new();
+        for (index, variant) in enumeration.variants.iter().enumerate() {
+            if variant.data_type_ids.is_empty() || !self.variant_is_a_member(enum_id, variant) {
+                continue;
+            }
+            let mut completion =
+                Completion::bare(variant.name.to_string(), CompletionKind::EnumVariant);
+            completion.detail = label
+                .and_then(|label| label.lines().nth(index + 1))
+                .map(|line| format!("variant step: {}", line.trim().trim_end_matches(',')));
             items.push(completion);
         }
+        items
+    }
+
+    /// Whether `variant` of `enum_id` is a member here: std's `[internal]`
+    /// variants are none outside std.
+    fn variant_is_a_member(
+        &self,
+        enum_id: Id,
+        variant: &vilan_core::analyzer::EnumVariantDeclaration<'_>,
+    ) -> bool {
+        vilan_core::labels::internal_field_out_of_reach(
+            variant.internal,
+            self.program.source_of(enum_id),
+            Some(self.focus),
+            &self.program.std_sources,
+        )
+        .is_none()
+    }
+
+    /// B711: the key literal whose LAST token is `tokens[last]`, read off the
+    /// live tokens — `Ident ( . Ident | . Number | :: Ident )*` whose root
+    /// names a struct TYPE (not a value in scope, R9; `model::Task` too) —
+    /// and where its steps arrive, under the checker's rules for a step
+    /// (`resolve_key_step`, `resolve_key_variant_step`). `None` for any other
+    /// receiver.
+    fn key_chain(&self, tokens: &[(Token<'_>, Span)], last: usize) -> Option<KeyChain> {
+        let program = self.program;
+        // The steps, last first; the root is the first identifier not led by
+        // a `.` or a step's `::`.
+        enum Written<'t> {
+            Field(&'t str),
+            Position(usize),
+            Variant(&'t str),
+            // S3b: `[..]`, a value step (whatever the bracket holds).
+            Value,
+        }
+        let mut written = Vec::new();
+        let mut at = last;
+        let root = loop {
+            match &tokens[at].0 {
+                Token::Ident(name) => {
+                    let joined_by_dot = at >= 2 && matches!(tokens[at - 1].0, Token::Ctrl('.'));
+                    // `x.a::V`: a `::` after a step's member is a variant
+                    // step; after a bare root it is a path (`model::Task`).
+                    let joined_by_path = at >= 2
+                        && matches!(tokens[at - 1].0, Token::Op("::"))
+                        && self.key_step_before_path(tokens, at - 1);
+                    if joined_by_dot {
+                        written.push(Written::Field(name));
+                        at -= 2;
+                    } else if joined_by_path {
+                        written.push(Written::Variant(name));
+                        at -= 2;
+                    } else {
+                        break (at, *name);
+                    }
+                }
+                Token::Number(whole, None, None)
+                    if at >= 2 && matches!(tokens[at - 1].0, Token::Ctrl('.')) =>
+                {
+                    written.push(Written::Position(whole.parse().ok()?));
+                    at -= 2;
+                }
+                // S3b: `[..]` after a step is a value step; the walk resumes
+                // at what the bracket follows.
+                Token::Ctrl(']') => {
+                    let open = matching_open_bracket(tokens, at)?;
+                    written.push(Written::Value);
+                    at = open.checked_sub(1)?;
+                }
+                _ => return None,
+            }
+        };
+        let (root_index, root_name) = root;
+        written.reverse();
+        // A value step follows a step, never the bare root (`Doc[0]` is a
+        // type subscripted).
+        if matches!(written.first(), Some(Written::Value)) {
+            return None;
+        }
+        let declared = |binding: Id| match program.entity_map.get(&binding) {
+            Some(Expr::Struct(id)) => Some(*id),
+            _ if program.structs.contains_key(&binding) => Some(binding),
+            _ => None,
+        };
+        let root_struct = match root_index.checked_sub(1).map(|before| &tokens[before].0) {
+            // A member of something else (`f().Task.`), never a root.
+            Some(Token::Ctrl('.')) => return None,
+            Some(Token::Op("::")) => {
+                let namespace = self.live_namespace_id(tokens, root_index.checked_sub(2)?, 0)?;
+                declared(self.namespace_entry_id(namespace, root_name)?)?
+            }
+            _ => {
+                let offset = self.to_analyzed_offset(tokens[root_index].1.into_range().end);
+                let binding = self.binding_in_scope(root_name, offset)?;
+                // R9: a value of the name is the value.
+                if self.same_file_variable(root_name, offset).is_some() {
+                    return None;
+                }
+                declared(binding)?
+            }
+        };
+        let step_struct = |struct_id: Id| {
+            program
+                .structs
+                .get(&struct_id)
+                .filter(|structure| !structure.external && !structure.resource)
+                .map(|_| struct_id)
+        };
+        let mut reached = match step_struct(root_struct) {
+            Some(struct_id) => KeyReached::Struct(struct_id),
+            None => KeyReached::Leaf,
+        };
+        // A variant step whose payload has several slots waits for its
+        // position: the enum and variant it named.
+        let mut pending: Option<(Id, usize)> = None;
+        let mut partial = false;
+        // The reached declaration's parameters and the arguments it is at, so
+        // a generic field or payload (`Option<User>`'s `T`) reads as its
+        // argument.
+        let mut generics: Vec<TypeId> = Vec::new();
+        let mut arguments: Vec<TypeId> = Vec::new();
+        for step in &written {
+            let type_id = match (step, &reached, pending.take()) {
+                (Written::Position(position), _, Some((enum_id, variant))) => program
+                    .enums
+                    .get(&enum_id)?
+                    .variants
+                    .get(variant)?
+                    .data_type_ids
+                    .get(*position)
+                    .copied(),
+                (Written::Field(name), KeyReached::Struct(struct_id), None) => program
+                    .structs
+                    .get(struct_id)?
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *name && self.field_is_a_member(*struct_id, field))
+                    .map(|field| field.type_id),
+                // S3b: a list's or an array's element, a map's value.
+                (Written::Value, KeyReached::Collection(collection), None) => {
+                    partial = true;
+                    match program.type_id_to_type_map.get(collection) {
+                        Some(Type::Array(element, _)) => Some(*element),
+                        Some(Type::Struct(_, collection_arguments)) => {
+                            collection_arguments.last().copied()
+                        }
+                        _ => None,
+                    }
+                }
+                (Written::Variant(name), KeyReached::Enum(enum_id), None) => {
+                    let enum_id = *enum_id;
+                    let (index, variant) = program
+                        .enums
+                        .get(&enum_id)?
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, variant)| {
+                            variant.name == *name && self.variant_is_a_member(enum_id, variant)
+                        })?;
+                    partial = true;
+                    match variant.data_type_ids.as_slice() {
+                        [] => None,
+                        [only] => Some(*only),
+                        many => {
+                            pending = Some((enum_id, index));
+                            reached = KeyReached::Positions(many.len());
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let type_id = type_id.map(|type_id| match program.type_id_to_type_map.get(&type_id) {
+                Some(Type::Generic(constraint)) => generics
+                    .iter()
+                    .position(|parameter| parameter == constraint || *parameter == type_id)
+                    .and_then(|at| arguments.get(at).copied())
+                    .unwrap_or(type_id),
+                _ => type_id,
+            });
+            // Not a step the checker accepts: nothing to continue.
+            let Some(type_id) = type_id else {
+                return Some(KeyChain {
+                    root: root_struct,
+                    reached: KeyReached::Leaf,
+                    partial,
+                    steps: written.len(),
+                });
+            };
+            (reached, generics, arguments) = match program.type_id_to_type_map.get(&type_id) {
+                // S3b: a collection keeps the declaration's parameters, which
+                // its element is written in.
+                Some(Type::Array(..)) => (KeyReached::Collection(type_id), generics, arguments),
+                Some(Type::Struct(next, _))
+                    if program.structs.get(next).is_some_and(|structure| {
+                        matches!(structure.name, "List" | "HashMap")
+                            && program
+                                .source_of(*next)
+                                .is_some_and(|source| program.std_sources.contains(&source))
+                    }) =>
+                {
+                    (KeyReached::Collection(type_id), generics, arguments)
+                }
+                Some(Type::Struct(next, next_arguments)) => match step_struct(*next) {
+                    Some(struct_id) => (
+                        KeyReached::Struct(struct_id),
+                        program
+                            .structs
+                            .get(&struct_id)
+                            .map(|structure| structure.generic_parameter_constraint_ids.clone())
+                            .unwrap_or_default(),
+                        next_arguments.clone(),
+                    ),
+                    None => (KeyReached::Leaf, Vec::new(), Vec::new()),
+                },
+                Some(Type::Enum(next, next_arguments)) => (
+                    KeyReached::Enum(*next),
+                    program
+                        .enums
+                        .get(next)
+                        .map(|enumeration| enumeration.generic_parameter_constraint_ids.clone())
+                        .unwrap_or_default(),
+                    next_arguments.clone(),
+                ),
+                _ => (KeyReached::Leaf, Vec::new(), Vec::new()),
+            };
+        }
+        Some(KeyChain {
+            root: root_struct,
+            reached,
+            partial,
+            steps: written.len(),
+        })
+    }
+
+    /// Whether the `::` at `tokens[separator]` follows a key step's member
+    /// (`.title::`, `.0::`, `::Some::`) rather than a path's segment.
+    fn key_step_before_path(&self, tokens: &[(Token<'_>, Span)], separator: usize) -> bool {
+        let Some(before) = separator.checked_sub(1) else {
+            return false;
+        };
+        // S3b: `.rows[i]::` — a value step's bracket closes a step when what
+        // it opens after does.
+        if matches!(tokens[before].0, Token::Ctrl(']')) {
+            return matching_open_bracket(tokens, before)
+                .is_some_and(|open| self.key_step_before_path(tokens, open));
+        }
+        let led = |index: usize, token: &Token<'_>| {
+            index >= 1
+                && matches!(token, Token::Ident(_) | Token::Number(_, None, None))
+                && matches!(tokens[index - 1].0, Token::Ctrl('.') | Token::Op("::"))
+        };
+        led(before, &tokens[before].0)
+            && (matches!(tokens[before - 1].0, Token::Ctrl('.'))
+                || self.key_step_before_path(tokens, before - 1))
+    }
+
+    /// Whether `field` of `struct_id` is a member here: std's `[internal]`
+    /// fields are none outside std (A149 S4).
+    fn field_is_a_member(&self, struct_id: Id, field: &vilan_core::analyzer::Field<'_>) -> bool {
+        vilan_core::labels::internal_field_out_of_reach(
+            field.internal,
+            self.program.source_of(struct_id),
+            Some(self.focus),
+            &self.program.std_sources,
+        )
+        .is_none()
+    }
+
+    /// A struct's name as its declaration writes it, with its parameters
+    /// (`Pair<T>`) — line 0 of its declaration label, `struct Pair<T> {`.
+    fn struct_head_label(&self, struct_id: Id) -> String {
+        let name = self
+            .program
+            .structs
+            .get(&struct_id)
+            .map_or("", |structure| structure.name);
+        self.program
+            .declaration_labels
+            .get(&struct_id)
+            .and_then(|label| label.lines().next())
+            .and_then(|head| {
+                let at = head.find(&format!("struct {name}"))? + "struct ".len();
+                Some(
+                    head[at..]
+                        .trim_end()
+                        .trim_end_matches('{')
+                        .trim_end()
+                        .to_string(),
+                )
+            })
+            .filter(|head| !head.is_empty())
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    /// B711: on a receiver whose type has a `[field_syntax]` method (std's
+    /// store handles among them, S2b), the
+    /// fields of the struct its key is over, AFTER the receiver's own members
+    /// and never in place of one (a member of the receiver shadows the field,
+    /// as the analysis reads it). Each carries the read's RESULT type, the
+    /// method's return at that field (`Optic<Profile, str>`), and the field's
+    /// own `///`. A field a key literal cannot name here (std's `[internal]`
+    /// one) is not offered.
+    fn push_field_syntax(&self, receiver_type_id: TypeId, items: &mut Vec<Completion>) {
+        let program = self.program;
+        let Some(receiver) = program.type_id_to_type_map.get(&receiver_type_id) else {
+            return;
+        };
+        let keyed = program.field_syntax().keyed_fields(receiver);
+        for (name, keyed) in keyed {
+            if items.iter().any(|item| item.label == name) {
+                continue;
+            }
+            let Some(field) = program
+                .structs
+                .get(&keyed.subject)
+                .and_then(|structure| structure.fields.get(keyed.field))
+            else {
+                continue;
+            };
+            let source = program.source_of(keyed.subject);
+            if vilan_core::labels::internal_field_out_of_reach(
+                field.internal,
+                source,
+                Some(self.focus),
+                &program.std_sources,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let mut completion = Completion::bare(name.to_string(), CompletionKind::Field);
+            completion.detail = program.keyed_result_label(receiver_type_id, keyed);
+            completion.documentation = source.and_then(|source| {
+                self.doc_first_paragraph_at(source, field.name_span.into_range().start)
+            });
+            completion.internal = field.internal.map(str::to_string);
+            items.push(completion);
+        }
+    }
+
+    /// B711 S2a: whether `name` is a member (a method, inherited or blanket)
+    /// of a receiver of type `receiver` — what shadows a keyed field-syntax
+    /// read, as the analysis decides it. The editor's member table answers.
+    fn receiver_has_member(&self, nominal: Id, receiver: TypeId, name: &str) -> bool {
+        let mut members = self.nominal_member_completions(nominal, Some(receiver));
+        self.push_blanket_methods(receiver, &mut members);
+        members
+            .iter()
+            .any(|member| member.label == name && member.kind == CompletionKind::Method)
     }
 
     /// The receiver's resolved type — its live-token walk (E131) first, then
@@ -2349,6 +2878,16 @@ impl<'a, 'src> Analysis<'a, 'src> {
     /// traits (and their supertraits) declare, under the analyzer's admission
     /// rule — and a name already offered (a field, the nominal's own member)
     /// keeps its first answer.
+    ///
+    /// E371: where several applying blankets DECLARE one name (`impl type T
+    /// with MaybeSignal<T>` and `impl type F: Flow<type T> with
+    /// MaybeSignal<T>` on a `SignalCell<i32>`), the candidate is the member of
+    /// the most specific of them — the solver's own order
+    /// ([`vilan_core::impl_select::declaring_maxima`], what a call dispatches
+    /// through), so the signature, doc and definition the popup shows are the
+    /// ones the call reaches. An unranked set keeps the first in declaration
+    /// order, as before. And a member of a UNIVERSAL trait is admitted only to
+    /// a typed prefix ([`Self::universal_admission`]).
     fn push_blanket_methods(&self, type_id: TypeId, items: &mut Vec<Completion>) {
         let program = self.program;
         let mut offered: HashSet<String> = items.iter().map(|item| item.label.clone()).collect();
@@ -2362,16 +2901,28 @@ impl<'a, 'src> Analysis<'a, 'src> {
             .into_iter()
             .filter(|implementation| nominal_type_id(program, implementation.subject).is_none())
             .collect();
+        // Every blanket that declares each name, names in first-declared order.
+        let mut declaring: Vec<(&str, Vec<(&Implementation, Id)>)> = Vec::new();
         for implementation in &blankets {
             for (name, member_id) in &implementation.declarations {
-                if is_self_method(program, *member_id) && offered.insert(name.to_string()) {
-                    items.push(self.entity_completion(
-                        name.to_string(),
-                        *member_id,
-                        CompletionKind::Method,
-                    ));
+                if !is_self_method(program, *member_id) || offered.contains(*name) {
+                    continue;
+                }
+                match declaring.iter_mut().find(|(seen, _)| seen == name) {
+                    Some((_, declarers)) => declarers.push((implementation, *member_id)),
+                    None => declaring.push((name, vec![(implementation, *member_id)])),
                 }
             }
+        }
+        for (name, declarers) in declaring {
+            let (implementation, member_id) =
+                self.most_specific_declarer(type_id, name, &declarers);
+            offered.insert(name.to_string());
+            let mut completion =
+                self.entity_completion(name.to_string(), member_id, CompletionKind::Method);
+            completion.admission =
+                self.universal_admission(declaring_trait(program, implementation, name));
+            items.push(completion);
         }
         for implementation in &blankets {
             for trait_id in &implementation.trait_ids {
@@ -2385,16 +2936,68 @@ impl<'a, 'src> Analysis<'a, 'src> {
                             && is_self_method(program, *member_id)
                             && offered.insert(name.to_string())
                         {
-                            items.push(self.entity_completion(
+                            let mut completion = self.entity_completion(
                                 name.to_string(),
                                 *member_id,
                                 CompletionKind::Method,
-                            ));
+                            );
+                            completion.admission = self.universal_admission(Some(home_id));
+                            items.push(completion);
                         }
                     }
                 }
             }
         }
+    }
+
+    /// E371 rule 2: of the blankets that declare `name` for `receiver`, the one
+    /// the solver's specificity order ranks above the rest
+    /// ([`vilan_core::impl_select::declaring_maxima`] — the maxima a call
+    /// dispatches among). Where it finds no unique maximum among them, the
+    /// first in declaration order, which is the answer before the order was
+    /// read here.
+    fn most_specific_declarer(
+        &self,
+        receiver: TypeId,
+        name: &str,
+        declarers: &[(&'a Implementation<'src>, Id)],
+    ) -> (&'a Implementation<'src>, Id) {
+        if let [only] = declarers {
+            return *only;
+        }
+        let maxima = vilan_core::impl_select::declaring_maxima(
+            self.program,
+            Some(self.focus),
+            receiver,
+            name,
+        );
+        if let [winner] = maxima.as_slice()
+            && let Some(declarer) = declarers
+                .iter()
+                .find(|(implementation, _)| std::ptr::eq(*implementation, *winner))
+        {
+            return *declarer;
+        }
+        declarers[0]
+    }
+
+    /// E371 rule 1: the admission reason for a member of `trait_id` when that
+    /// trait is UNIVERSAL — implemented for every type through a blanket over
+    /// a bare binder ([`vilan_core::impl_select::is_universal_trait`]), so its
+    /// members are members of every value and would otherwise open every
+    /// popup (`.bind`, `.store_diff` on an `i32`). Offered to a typed prefix
+    /// alone, by E213's rule, like a B620 head method. `None` for a member of
+    /// no trait (an inherent blanket's `derive`, `track`) or of a trait the
+    /// analysis cannot prove universal.
+    fn universal_admission(&self, trait_id: Option<Id>) -> Option<String> {
+        let trait_id = trait_id?;
+        if !vilan_core::impl_select::is_universal_trait(self.program, trait_id) {
+            return None;
+        }
+        let name = self.program.traits.get(&trait_id)?.name;
+        Some(format!(
+            "every type has this: `{name}` is implemented for all types"
+        ))
     }
 
     /// The fields + methods of one nominal type — the member-completion list.
@@ -2412,8 +3015,9 @@ impl<'a, 'src> Analysis<'a, 'src> {
     /// (`Store<App>`), and the methods offered are those of the impls that
     /// APPLY to it — the solver's selection
     /// ([`vilan_core::impl_select::applying_implementations`]), so an inherent
-    /// impl at other type arguments (`impl Store<Address>`'s projections on a
-    /// `Store<App>`) is not offered, where every impl of the nominal was.
+    /// impl at other type arguments (`impl Store<Presence>`'s variant
+    /// projections on a `Store<App>`) is not offered, where every impl of the
+    /// nominal was.
     fn nominal_member_completions(&self, type_id: Id, receiver: Option<TypeId>) -> Vec<Completion> {
         let program = self.program;
         let mut items = Vec::new();
@@ -2688,8 +3292,8 @@ impl<'a, 'src> Analysis<'a, 'src> {
             return None;
         };
         match index.checked_sub(1).map(|before| &tokens[before].0) {
-            // `x.f` — a field read; on a store handle, field syntax (A149 S4):
-            // the projection's result, grounded through the handle's type.
+            // `x.f` — a field read; on a handle, field syntax (B711): the door
+            // method's result at the field, grounded through the handle's type.
             Some(Token::Ctrl('.')) => {
                 let receiver = self.live_receiver_type_id(tokens, index - 2, depth + 1)?;
                 let nominal = nominal_type_id(program, receiver)?;
@@ -2710,13 +3314,17 @@ impl<'a, 'src> Analysis<'a, 'src> {
                     .map(|field| field.type_id);
                 field.or_else(|| {
                     let receiver_type = program.type_id_to_type_map.get(&receiver)?;
-                    let vilan_core::field_syntax::Reading::Projection(member) =
-                        program.field_syntax().read(receiver_type, name)
-                    else {
-                        return None;
-                    };
-                    self.receiver_grounded_result_type_id(member, receiver)
-                        .or_else(|| self.declared_result_type_id(member))
+                    match program.field_syntax().read(receiver_type, name) {
+                        // B711 S2a: a keyed read is the method's result at
+                        // the field — unless a member of the receiver shadows
+                        // it, which the analysis reads instead (and refuses).
+                        vilan_core::field_syntax::Reading::Keyed(keyed)
+                            if !self.receiver_has_member(nominal, receiver, name) =>
+                        {
+                            program.keyed_result_type_id(receiver, keyed)
+                        }
+                        _ => None,
+                    }
                 })
             }
             // `a::B` names a namespace, not a value.
@@ -3443,6 +4051,16 @@ impl<'a, 'src> Analysis<'a, 'src> {
             }
             scope_id = scope.parent_id;
         }
+        // M211: an ambient name whose module this program never needed
+        // (`Key`, before the file writes a key) is bound nowhere, yet it is in
+        // scope as far as the author can tell: writing it loads the module.
+        // Offered as the bound name is — a struct candidate with no detail,
+        // which is what a struct's `entity_completion` renders.
+        for name in &program.prelude_deferred_names {
+            if seen.insert(*name) {
+                items.push(Completion::bare(name.to_string(), CompletionKind::Struct));
+            }
+        }
         // The offered keywords are exactly the lexer's, drawn from the one
         // documented table [`KEYWORD_DOCS`] (kept in lockstep with the lexer by
         // [`keyword_lexeme`]) — no separate hand-list to drift (WO-3).
@@ -3650,11 +4268,12 @@ impl<'a, 'src> Analysis<'a, 'src> {
                 continue;
             }
             if offered.insert(&member.name) {
-                items.push(self.entity_completion(
-                    member.name.clone(),
-                    member.id,
-                    CompletionKind::Method,
-                ));
+                let mut completion =
+                    self.entity_completion(member.name.clone(), member.id, CompletionKind::Method);
+                // E371: a NOMINAL impl of a universal trait (a derive's `impl
+                // User with Storable`) offers what every type already has.
+                completion.admission = self.universal_admission(member.home_trait);
+                items.push(completion);
             }
         }
     }
@@ -4438,6 +5057,10 @@ struct TableMember {
     name: String,
     id: Id,
     subject: TypeId,
+    /// The trait the member belongs to — the impl's trait that declares it, or
+    /// the trait whose default it inherits — or `None` for an inherent
+    /// member. What E371's universal-trait admission is read from.
+    home_trait: Option<Id>,
 }
 
 impl MemberTable {
@@ -4472,6 +5095,7 @@ impl MemberTable {
                         name: name.to_string(),
                         id: *member_id,
                         subject,
+                        home_trait: declaring_trait(program, implementation, name),
                     };
                     if is_self_method(program, *member_id) {
                         if instance_names.insert((name, subject)) {
@@ -4513,6 +5137,7 @@ impl MemberTable {
                                     name: name.to_string(),
                                     id: *member_id,
                                     subject,
+                                    home_trait: Some(home_id),
                                 });
                             }
                         }
@@ -4587,6 +5212,23 @@ fn trait_with_supertraits(program: &Program, trait_id: Id) -> Vec<Id> {
         }
     }
     result
+}
+
+/// The trait whose member an impl's declaration `name` is (E371): the first of
+/// the impl's `with` traits, supertraits included, that declares the name.
+/// `None` for an inherent impl, which implements no trait — its members belong
+/// to no trait at all.
+fn declaring_trait(program: &Program, implementation: &Implementation, name: &str) -> Option<Id> {
+    implementation
+        .trait_ids
+        .iter()
+        .flat_map(|trait_id| trait_with_supertraits(program, *trait_id))
+        .find(|home_id| {
+            program
+                .traits
+                .get(home_id)
+                .is_some_and(|home| home.declarations.contains_key(name))
+        })
 }
 
 /// Whether a trait member has a source-provided body — a DEFAULT method,

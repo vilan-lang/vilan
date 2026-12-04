@@ -13551,9 +13551,9 @@ fn b509_a_through_variant_write_copies_nothing() {
                 i += 1;
             }}
             let presence = Store::new(Presence::Online(Device {{ since = 0, big }}));
-            let since = presence.online().since();
+            let since = presence.online().since;
             let maybe = Store::new(Some(Device {{ since = 0, big = [1, 2, 3] }}));
-            let other = maybe.some().since();
+            let other = maybe.some().since;
             mut n = 0;
             for n < {writes} {{
                 let _variant = since.patch(n);
@@ -15004,6 +15004,208 @@ fn b649_a_view_at_a_generic_parameter_over_a_view_holder_still_compiles() {
     );
 }
 
+// --- B684: a READONLY view at a `&mut` parameter -----------------------------
+//
+// A `&mut` parameter was asked only whether its argument IS a view, never
+// whether it is a WRITABLE one, so `bump(&x)` over `fun bump(a: &mut i32)`
+// checked clean: JS wrote `x` through the `&` (a `&` and a `&mut` view are one
+// runtime form) and the native emission was refused by rustc (E0308). One pin
+// per readonly form; each is refused exactly once, by one message.
+
+const B684_PRELUDE: &str = "struct Counter { n: i32 }
+fun bump(a: &mut i32) { a += 1; }
+fun put<T>(slot: &mut T, value: T) { slot = value; }
+fun peek(counter: &Counter): &i32 borrows counter { &counter.n }
+fun slot(counter: &mut Counter): &mut i32 borrows counter { &mut counter.n }
+";
+
+/// The program `B684_PRELUDE` + `main_body` fails with exactly one diagnostic,
+/// and it contains `message_part`.
+#[track_caller]
+fn b684_refused_once(main_body: &str, message_part: &str) {
+    let source = format!("{B684_PRELUDE}fun main() {{\n{main_body}\n}}\n");
+    let errors = failure_diagnostics(&source);
+    assert_eq!(errors.len(), 1, "expected one diagnostic, got {errors:#?}");
+    assert!(
+        errors[0].0.contains(message_part),
+        "the diagnostic does not contain {message_part:?}: {errors:#?}"
+    );
+}
+
+#[test]
+fn b684_a_shared_borrow_at_a_mut_parameter_is_refused() {
+    b684_refused_once(
+        "\tmut x = 1;\n\tbump(&x);\n\tprint(x);",
+        "`bump` takes `a` as `&mut`: write `&mut x`; a `&` view cannot be written through",
+    );
+}
+
+#[test]
+fn b684_a_shared_borrow_of_an_immutable_binding_names_the_mut_spelling() {
+    // The binding is immutable too: the first fix is the `&mut`, and taking it
+    // then meets the existing "declare it `mut`" (`check_mutable_references`).
+    b684_refused_once("\tlet x = 1;\n\tbump(&x);\n\tprint(x);", "write `&mut x`");
+}
+
+#[test]
+fn b684_a_shared_view_binding_at_a_mut_parameter_is_refused() {
+    // A view BINDING was already refused, by the root walk; it stays one
+    // diagnostic, not two.
+    b684_refused_once(
+        "\tmut x = 1;\n\tlet view = &x;\n\tbump(view);\n\tprint(x);",
+        "cannot mutate immutable 'view'; declare it `&mut view`",
+    );
+}
+
+#[test]
+fn b684_a_shared_parameter_passed_on_to_a_mut_parameter_is_refused() {
+    let source = format!(
+        "{B684_PRELUDE}fun pass(value: &i32) {{ bump(value); }}\nfun main() {{\n\tmut x = 1;\n\tpass(&x);\n}}\n"
+    );
+    let errors = failure_diagnostics(&source);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0]
+            .0
+            .contains("cannot mutate immutable 'value'; declare it `&mut value`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn b684_a_borrows_call_answering_a_shared_view_is_refused() {
+    b684_refused_once(
+        "\tmut counter = Counter { n = 1 };\n\tbump(peek(&counter));\n\tprint(counter.n);",
+        "`bump` takes `a` as `&mut`, and this view is readonly (`&`): pass a writable one, `&mut <place>`",
+    );
+}
+
+#[test]
+fn b684_a_shared_borrow_of_a_field_is_refused() {
+    b684_refused_once(
+        "\tmut counter = Counter { n = 1 };\n\tbump(&counter.n);\n\tprint(counter.n);",
+        "write `&mut counter.n`; a `&` view cannot be written through",
+    );
+}
+
+#[test]
+fn b684_a_field_of_a_shared_view_is_refused_either_way() {
+    // `&view.n` is a readonly view of the field; `&mut view.n` is refused by
+    // the existing root walk, since `view` is a `&` view.
+    b684_refused_once(
+        "\tmut counter = Counter { n = 1 };\n\tlet view = &counter;\n\tbump(&view.n);",
+        "write `&mut view.n`",
+    );
+    b684_refused_once(
+        "\tmut counter = Counter { n = 1 };\n\tlet view = &counter;\n\tbump(&mut view.n);",
+        "cannot take a writable view of immutable 'view'",
+    );
+}
+
+#[test]
+fn b684_a_mut_self_receiver_on_a_shared_view_or_an_immutable_binding_is_refused() {
+    // The receiver is borrowed implicitly; the root walk already refuses it,
+    // and B684 adds nothing beside it.
+    let methods = "impl Counter { fun inc(&mut self) { self.n += 1; } }\n";
+    for (body, message) in [
+        (
+            "\tmut counter = Counter { n = 1 };\n\tlet view = &counter;\n\tview.inc();",
+            "cannot mutate immutable 'view'; declare it `&mut view`",
+        ),
+        (
+            "\tlet counter = Counter { n = 1 };\n\tcounter.inc();",
+            "cannot mutate immutable 'counter'; declare it `mut`",
+        ),
+    ] {
+        let source = format!("{B684_PRELUDE}{methods}fun main() {{\n{body}\n}}\n");
+        let errors = failure_diagnostics(&source);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(errors[0].0.contains(message), "{errors:#?}");
+    }
+}
+
+#[test]
+fn b684_a_shared_borrow_at_a_methods_mut_parameter_is_refused() {
+    let source = format!(
+        "{B684_PRELUDE}impl Counter {{ fun add_to(&self, total: &mut i32) {{ total += self.n; }} }}
+fun main() {{\n\tlet counter = Counter {{ n = 1 }};\n\tmut total = 0;\n\tcounter.add_to(&total);\n}}\n"
+    );
+    let errors = failure_diagnostics(&source);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0]
+            .0
+            .contains("`add_to` takes `total` as `&mut`: write `&mut total`"),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn b684_a_shared_borrow_at_a_generic_mut_parameter_is_refused() {
+    b684_refused_once(
+        "\tmut x = 1;\n\tput(&x, 2);\n\tprint(x);",
+        "`put` takes `slot` as `&mut`: write `&mut x`",
+    );
+}
+
+#[test]
+fn b684_a_shared_view_at_a_closures_mut_parameter_is_refused() {
+    // A closure literal bound to a local, a `&` view binding at it, and a
+    // closure-typed PARAMETER: the closure path has no root walk, so every
+    // readonly form is B684's.
+    b684_refused_once(
+        "\tmut x = 1;\n\tlet add = |a: &mut i32| { a += 1; };\n\tadd(&x);\n\tprint(x);",
+        "this parameter takes `&mut`: write `&mut x`",
+    );
+    b684_refused_once(
+        "\tmut x = 1;\n\tlet add = |a: &mut i32| { a += 1; };\n\tlet view = &x;\n\tadd(view);\n\tprint(x);",
+        "this parameter takes `&mut`, and this view is readonly (`&`)",
+    );
+    let source = format!(
+        "{B684_PRELUDE}fun apply(f: |&mut i32|, value: &i32) {{ f(value); }}\nfun main() {{\n\tmut x = 1;\n\tapply(|a| {{ a += 1; }}, &x);\n}}\n"
+    );
+    let errors = failure_diagnostics(&source);
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    assert!(
+        errors[0]
+            .0
+            .contains("this parameter takes `&mut`, and this view is readonly (`&`)"),
+        "{errors:#?}"
+    );
+}
+
+/// B684: the writable forms still compile and write — `&mut place`, a `&mut`
+/// view binding and parameter passed on, a `borrows` call answering `&mut T`,
+/// a field of a `&mut` view, a generic and a closure `&mut`, a method's.
+#[test]
+fn b684_a_writable_view_at_a_mut_parameter_still_runs() {
+    assert_compiles_and_runs(
+        &format!(
+            "{B684_PRELUDE}impl Counter {{ fun add_to(&self, total: &mut i32) {{ total += self.n; }} }}
+fun again(a: &mut i32) {{ bump(a); }}
+fun main() {{
+\tmut x = 1;
+\tbump(&mut x);
+\tlet view = &mut x;
+\tbump(view);
+\tagain(&mut x);
+\tput(&mut x, x + 10);
+\tlet add = |a: &mut i32| {{ a += 100; }};
+\tadd(&mut x);
+\tmut counter = Counter {{ n = 1 }};
+\tbump(slot(&mut counter));
+\tlet held = &mut counter;
+\tbump(&mut held.n);
+\tcounter.add_to(&mut x);
+\tprint(x);
+\tprint(counter.n);
+}}
+"
+        ),
+        "117\n3\n",
+    );
+}
+
 // --- B647: a module-level `mut` binding lent to a callee that writes it -----
 
 /// B647 (R-k, spec §6.4 rule 4): lending a module-level `mut` binding — a
@@ -15380,6 +15582,209 @@ fun main() {
         copies < 100,
         "a derived `==` over an enum and a fresh `None` copied {copies} values"
     );
+}
+
+// --- B748: a payload-less enum is a value at every seam too ------------------
+//
+// A plain (unbacked) enum with no payload is the same `[index]` array, and B691
+// left it SHARED on the reasoning that a write through a view replaces the
+// whole value. That replacement is `__replace(target, value)`, an in-place
+// assignment into the array every copy shares, so `let copy = a; set(&mut a)`
+// moved `copy`. One pin per sharing seam, each written through a `&mut`; the
+// native half is `native_differential`'s
+// `b748_a_payload_less_enum_is_a_value_at_every_seam_on_both_backends`.
+
+const B748_PRELUDE: &str = "[derive(PartialEq)]
+enum Plain { X, Y }
+struct Holder { plain: Plain }
+fun set(slot: &mut Plain) { slot = Plain::Y; }
+fun shown(value: Plain): str { if value == Plain::X { \"X\" } else { \"Y\" } }
+";
+
+fn b748_runs(main_body: &str, expected: &str) {
+    assert_compiles_and_runs(
+        &format!("{B748_PRELUDE}fun main() {{\n{main_body}\n}}\n"),
+        expected,
+    );
+}
+
+#[test]
+fn b748_a_let_copy_of_a_payload_less_enum_keeps_its_value() {
+    // The item's repro.
+    b748_runs(
+        "\tmut a = Plain::X;\n\tlet copy = a;\n\tset(&mut a);\n\tprint(i\"{shown(a)} {shown(copy)}\");",
+        "Y X\n",
+    );
+}
+
+#[test]
+fn b748_an_assignment_copies_a_payload_less_enum() {
+    b748_runs(
+        "\tmut a = Plain::X;\n\tmut b = Plain::Y;\n\tb = a;\n\tset(&mut a);\n\tprint(i\"{shown(a)} {shown(b)}\");",
+        "Y X\n",
+    );
+}
+
+#[test]
+fn b748_a_struct_literal_field_copies_a_payload_less_enum() {
+    b748_runs(
+        "\tlet a = Plain::X;\n\tmut holder = Holder { plain = a };\n\tset(&mut holder.plain);\n\tprint(i\"{shown(a)} {shown(holder.plain)}\");",
+        "X Y\n",
+    );
+}
+
+#[test]
+fn b748_a_field_read_out_of_a_holder_keeps_its_value() {
+    b748_runs(
+        "\tmut holder = Holder { plain = Plain::X };\n\tlet taken = holder.plain;\n\tset(&mut holder.plain);\n\tprint(i\"{shown(taken)} {shown(holder.plain)}\");",
+        "X Y\n",
+    );
+}
+
+#[test]
+fn b748_a_list_element_copies_a_payload_less_enum() {
+    b748_runs(
+        "\tlet a = Plain::X;\n\tmut many = [a];\n\tset(&mut many[0]);\n\tmut read = many[0];\n\tset(&mut read);\n\tlet kept = [Plain::X];\n\tmut out = kept[0];\n\tset(&mut out);\n\tprint(i\"{shown(a)} {shown(many[0])} {shown(kept[0])}\");",
+        "X Y X\n",
+    );
+}
+
+#[test]
+fn b748_a_return_copies_a_payload_less_enum() {
+    assert_compiles_and_runs(
+        &format!(
+            "{B748_PRELUDE}fun keep(value: Plain): Plain {{ value }}
+fun main() {{
+\tmut a = Plain::X;
+\tlet returned = keep(a);
+\tset(&mut a);
+\tprint(i\"{{shown(a)}} {{shown(returned)}}\");
+}}
+"
+        ),
+        "Y X\n",
+    );
+}
+
+#[test]
+fn b748_a_closure_capture_keeps_a_payload_less_enums_value() {
+    b748_runs(
+        "\tmut a = Plain::X;\n\tlet seen = a;\n\tlet read = || shown(seen);\n\tset(&mut a);\n\tprint(i\"{shown(a)} {read()}\");",
+        "Y X\n",
+    );
+}
+
+#[test]
+fn b748_a_mut_parameter_copies_a_payload_less_enum_argument() {
+    assert_compiles_and_runs(
+        &format!(
+            "{B748_PRELUDE}fun through(mut value: Plain): str {{
+\tset(&mut value);
+\tshown(value)
+}}
+fun main() {{
+\tlet c = Plain::X;
+\tprint(i\"{{through(c)}} {{shown(c)}}\");
+}}
+"
+        ),
+        "Y X\n",
+    );
+}
+
+#[test]
+fn b748_a_mut_capture_and_a_destructure_copy_a_payload_less_enum() {
+    b748_runs(
+        "\tlet held: Option<Plain> = Some(Plain::X);\n\tmatch held {\n\t\tSome(mut p) => set(&mut p),\n\t\tNone => {},\n\t}\n\tlet pair = (Plain::X, 1);\n\tmut (q, _n) = pair;\n\tset(&mut q);\n\tprint(i\"{held == Some(Plain::X)} {shown(pair.0)} {shown(q)}\");",
+        "true X Y\n",
+    );
+}
+
+#[test]
+fn b748_a_mut_self_write_on_a_payload_less_enum_keeps_its_copies() {
+    // Direct, through a trait's generic `&mut self` (std's derived
+    // `store_apply_at` writes a field's enum this way), and a generic `&mut T`.
+    assert_compiles_and_runs(
+        &format!(
+            "{B748_PRELUDE}impl Plain {{ fun flip(&mut self) {{ self = Plain::Y; }} }}
+trait Reset {{ fun reset(&mut self); }}
+impl Plain with Reset {{ fun reset(&mut self) {{ self = Plain::Y; }} }}
+fun reset_any<T: Reset>(slot: &mut T) {{ slot.reset(); }}
+fun put<T>(slot: &mut T, value: T) {{ slot = value; }}
+fun main() {{
+\tmut f = Plain::X;
+\tlet f_copy = f;
+\tf.flip();
+\tmut g = Plain::X;
+\tlet g_copy = g;
+\treset_any(&mut g);
+\tmut h = Plain::X;
+\tlet h_copy = h;
+\tput(&mut h, Plain::Y);
+\tprint(i\"{{shown(f)}}{{shown(f_copy)}} {{shown(g)}}{{shown(g_copy)}} {{shown(h)}}{{shown(h_copy)}}\");
+}}
+"
+        ),
+        "YX YX YX\n",
+    );
+}
+
+#[test]
+fn b748_an_enum_with_a_payload_written_whole_keeps_its_copies() {
+    // B691 already copied these; the whole-value write is `__replace` the same.
+    assert_compiles_and_runs(
+        "[derive(PartialEq)]
+enum Kind { A, B(i32) }
+fun set_kind(slot: &mut Kind) { slot = Kind::B(2); }
+fun main() {
+\tmut k = Kind::A;
+\tlet copy = k;
+\tset_kind(&mut k);
+\tprint(i\"{copy == Kind::A} {k == Kind::B(2)}\");
+}
+",
+        "true true\n",
+    );
+}
+
+/// B748's cost, bounded: a payload-less enum is copied where it is SHARED, not
+/// where it is made. A bare variant (`mut out = Plain::X`), a derived `==` and
+/// a `match` over one copy nothing.
+#[test]
+fn b748_a_fresh_payload_less_variant_and_a_comparison_copy_nothing() {
+    let js = compile(&format!(
+        "{B748_PRELUDE}fun main() {{
+\tmut same = 0;
+\tmut round = 0;
+\tfor round < 100 {{
+\t\tmut out = Plain::X;
+\t\tif round > 50 {{
+\t\t\tout = Plain::Y;
+\t\t}}
+\t\tif out == Plain::Y {{
+\t\t\tsame += 1;
+\t\t}}
+\t\tmatch out {{
+\t\t\tPlain::X => same += 0,
+\t\t\tPlain::Y => same += 1,
+\t\t}}
+\t\tround += 1;
+\t}}
+\tprint(same);
+}}
+"
+    ))
+    .unwrap_or_else(|errors| panic!("{errors:#?}"));
+    let counted = js.replace(
+        "function __clone(value) {",
+        "function __clone(value) { globalThis.__copies = (globalThis.__copies ?? 0) + 1;",
+    );
+    let counted = format!(
+        "process.on('exit', () => console.log('copies=' + (globalThis.__copies ?? 0)));\n{counted}"
+    );
+    let stdout = run_js(&counted).unwrap_or_else(|errors| panic!("{errors:#?}"));
+    assert!(stdout.starts_with("98\n"), "{stdout}");
+    assert!(stdout.contains("copies=0\n"), "{stdout}");
 }
 
 // --- M199: a pattern over a `Shared` read copies only when it must ----------
@@ -16085,5 +16490,1115 @@ fn a_match_or_is_over_a_scalar_view_tests_the_value_not_the_pair() {
         }
         "#,
         "t\na\none\n10\n3\ntrue\nf\nf\na\n",
+    );
+}
+
+// --- B749: a scalar view at a condition or a unary operand ------------------
+
+/// The refusal B749 adds, in full (spec §6.3).
+const B749_WRITE_STAR: &str =
+    "a view can't be read as a value here; write `*` to copy the value out";
+
+/// B749: each condition position and unary operand over a scalar view, the
+/// view spelled three ways — a `&bool` (or `&i32`) PARAMETER, a local view
+/// binding, and a view of a struct FIELD. `{v}` is the view; every position
+/// reads it as a value, so each is refused at the view with the sentence an
+/// operator's operand gets, and `*v` is the spelling (the next pin). On JS
+/// `if x` tested the `(base, key)` pair, an array, so it was always true, and
+/// `!x` always false; natively `if x` was rustc E0308 (B750).
+fn b749_view_sources(read: &str) -> [String; 3] {
+    let body = |prelude: &str, view: &str| {
+        format!(
+            "struct Holder {{\n\tflag: bool,\n\tcount: i32,\n}}\n\nfun read(flag: &bool, count: &i32): str {{\n{}\n}}\n\nfun main() {{\n{prelude}\tprint(read({view}));\n}}\n",
+            read
+        )
+    };
+    [
+        // A parameter.
+        body("\tlet off = false;\n\tlet three = 3;\n", "&off, &three"),
+        // A local view binding: `read`'s parameters re-bound.
+        format!(
+            "fun read(flag_value: bool, count_value: i32): str {{\n\tlet flag = &flag_value;\n\tlet count = &count_value;\n{read}\n}}\n\nfun main() {{\n\tprint(read(false, 3));\n}}\n"
+        ),
+        // A view of a field.
+        format!(
+            "struct Holder {{\n\tflag: bool,\n\tcount: i32,\n}}\n\nfun read(holder: Holder): str {{\n\tlet flag = &holder.flag;\n\tlet count = &holder.count;\n{read}\n}}\n\nfun main() {{\n\tprint(read(Holder {{ flag = false, count = 3 }}));\n}}\n"
+        ),
+    ]
+}
+
+/// Each of `b749_view_sources(read)` refused with B749's sentence spanning
+/// exactly the view: the name that `locator` (a snippet of `read`) starts with.
+fn b749_assert_refused_at(read: &str, locator: &str) {
+    let view = locator
+        .split(|character: char| !character.is_alphanumeric() && character != '_')
+        .next()
+        .expect("the locator starts with the view's name");
+    for source in b749_view_sources(read) {
+        let start = source.find(read).expect("the read is in the source")
+            + read.find(locator).expect("the locator is in the read");
+        let diagnostics = failure_diagnostics(&source);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|(message, range)| message.contains(B749_WRITE_STAR)
+                    && *range == (start..start + view.len())),
+            "no {B749_WRITE_STAR:?} at {view:?} ({locator:?}) in\n{source}\ngot: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn b749_a_bool_view_as_an_if_condition_is_refused() {
+    b749_assert_refused_at("\tif flag { \"yes\" } else { \"no\" }", "flag {");
+}
+
+#[test]
+fn b749_a_bool_view_as_an_else_if_condition_is_refused() {
+    b749_assert_refused_at(
+        "\tif *count > 5 { \"big\" } else if flag { \"yes\" } else { \"no\" }",
+        "flag {",
+    );
+}
+
+#[test]
+fn b749_a_bool_view_before_then_is_refused() {
+    b749_assert_refused_at("\tflag then \"yes\" else \"no\"", "flag then");
+}
+
+#[test]
+fn b749_a_bool_view_under_not_is_refused() {
+    b749_assert_refused_at("\tlet negated = !flag;\n\ti\"{negated}\"", "flag;");
+}
+
+#[test]
+fn b749_a_number_view_under_negation_is_refused() {
+    b749_assert_refused_at("\tlet negated = -count;\n\ti\"{negated}\"", "count;");
+}
+
+#[test]
+fn b749_a_bool_view_as_a_loop_condition_is_refused() {
+    b749_assert_refused_at(
+        "\tmut turns = 0;\n\tfor flag {\n\t\tturns += 1;\n\t}\n\ti\"{turns}\"",
+        "flag {",
+    );
+}
+
+#[test]
+fn b749_a_bool_view_as_a_match_guard_is_refused() {
+    b749_assert_refused_at(
+        "\tmatch *count {\n\t\t3 if flag => \"guarded\",\n\t\t_ => \"other\",\n\t}",
+        "flag =>",
+    );
+}
+
+#[test]
+fn b749_a_bool_view_as_an_and_operand_is_refused() {
+    b749_assert_refused_at(
+        "\tif flag && *count > 1 { \"yes\" } else { \"no\" }",
+        "flag &&",
+    );
+}
+
+#[test]
+fn b749_a_bool_view_as_an_or_operand_is_refused() {
+    b749_assert_refused_at(
+        "\tif *count > 5 || flag { \"yes\" } else { \"no\" }",
+        "flag {",
+    );
+}
+
+/// B749: `*` is the spelling at every position the refusals above name, and
+/// it reads the VALUE on JS: a `false` flag takes every `else`, its negation
+/// holds, a loop over it never runs, and a guard over it falls through.
+#[test]
+fn b749_the_star_reads_the_value_at_every_condition() {
+    for source in b749_view_sources(concat!(
+        "\tlet branch = if *flag { \"if\" } else { \"else\" };\n",
+        "\tlet chained = if *count > 5 { \"big\" } else if *flag { \"flag\" } else { \"neither\" };\n",
+        "\tlet sugar = *flag then \"then\" else \"else\";\n",
+        "\tlet negated = !*flag;\n",
+        "\tlet minus = -*count;\n",
+        "\tmut turns = 0;\n",
+        "\tfor *flag && turns < 3 {\n\t\tturns += 1;\n\t}\n",
+        "\tlet guard = match *count {\n\t\t3 if *flag => \"guarded\",\n\t\t_ => \"fell\",\n\t};\n",
+        "\tlet both = *flag && *count > 1;\n",
+        "\tlet either = *count > 5 || *flag;\n",
+        "\ti\"{branch} {chained} {sugar} {negated} {minus} {turns} {guard} {both} {either}\"",
+    )) {
+        assert_eq!(
+            compile_and_run(&source).unwrap_or_else(|errors| panic!("{errors:?}\n{source}")),
+            "else neither else true -3 0 fell false false\n",
+            "{source}"
+        );
+    }
+}
+
+/// B749: a `borrows` call answering a scalar view is a view the checker does
+/// not see (B444's class), so at a condition and a unary operand it is READ
+/// THROUGH, as at a binary operand: `if flag(&holder)` over a `false` field
+/// tested the pair (always true) and `!flag(&holder)` printed `false`.
+#[test]
+fn b749_a_borrows_call_answering_a_scalar_view_reads_the_value_at_a_condition() {
+    assert_compiles_and_runs(
+        r#"
+        struct Holder {
+            flag: bool,
+            count: i32,
+        }
+
+        fun flag(holder: &Holder): &bool {
+            &holder.flag
+        }
+
+        fun count(holder: &Holder): &i32 {
+            &holder.count
+        }
+
+        fun main() {
+            let holder = Holder { flag = false, count = 3 };
+            if flag(&holder) {
+                print("if: wrong");
+            } else {
+                print("if: right");
+            }
+            if *count(&holder) > 5 {
+                print("else if: wrong");
+            } else if flag(&holder) {
+                print("else if: wrong");
+            } else {
+                print("else if: right");
+            }
+            print(flag(&holder) then "then: wrong" else "then: right");
+            print(!flag(&holder));
+            print(-count(&holder));
+            // Bounded, so a regression is a wrong count rather than a hang.
+            mut turns = 0;
+            for flag(&holder) && turns < 3 {
+                turns += 1;
+            }
+            print(turns);
+            print(match *count(&holder) {
+                3 if flag(&holder) => "guard: wrong",
+                _ => "guard: right",
+            });
+            print(flag(&holder) && true);
+            print(false || flag(&holder));
+        }
+        "#,
+        "if: right\nelse if: right\nthen: right\ntrue\n-3\n0\nguard: right\nfalse\nfalse\n",
+    );
+}
+
+/// B749 beside B746: a backed enum's view is a scalar view, so read as a
+/// value — an interpolation hole, an operand — it is refused with the same
+/// sentence, while a `match` or an `is` over it tests the value (B746).
+#[test]
+fn b749_a_backed_enum_view_read_as_a_value_is_refused() {
+    let source = r#"
+        enum Named {
+            A = "a",
+            B = "b",
+        }
+
+        fun shown(x: &Named): str {
+            i"{x}"
+        }
+
+        fun main() {
+            let named = Named::B;
+            print(shown(&named));
+        }
+        "#;
+    assert_fails_spanning_nth(source, "x", 1, B749_WRITE_STAR);
+}
+
+// --- B685: a view fallback beside an option whose payload is read out -------
+
+/// B685: `shelf.count(5).unwrap_or(&0) + 1` over an `Option<&i32>` that is
+/// `None` handed the FALLBACK — a view, which B649 admits at a generic `T`
+/// over a view holder — on as its `(base, key)` pair: `0,01` on JS where
+/// native printed `1`. B577 reads a `Some` payload out where the option is
+/// consumed; the fallback is read out beside it, at a by-value parameter as
+/// B444 reads any scalar view there, `lazy` included. One line per consumer,
+/// over `Some` and over `None`.
+#[test]
+fn b685_a_view_fallback_is_read_out_where_the_option_is_consumed() {
+    assert_compiles_and_runs(
+        r#"
+        struct Shelf {
+            counts: List<i32>,
+        }
+
+        impl Shelf {
+            fun count(&self, index: usize): Option<&i32> {
+                if index < self.counts.len() {
+                    Some(&self.counts[index])
+                } else {
+                    None
+                }
+            }
+        }
+
+        fun main() {
+            let shelf = Shelf { counts = [3, 4] };
+            let zero = 0;
+            print(shelf.count(0).unwrap_or(&0) + 1);
+            print(shelf.count(5).unwrap_or(&0) + 1);
+            print(shelf.count(5).unwrap_or(&zero) + 1);
+            print(shelf.count(1).unwrap_or_else(|| 0) + 1);
+            print(shelf.count(5).unwrap_or_else(|| 0) + 1);
+            print(shelf.count(1).map(|value| value * 10).unwrap_or(0));
+            print(shelf.count(5).map(|value| value * 10).unwrap_or(0));
+            print(i"{shelf.count(1).unwrap_or(&0)}");
+            print(i"{shelf.count(5).unwrap_or(&0)}");
+            print(shelf.count(5).unwrap_or(&0));
+            let found = shelf.count(5).unwrap_or(&zero);
+            print(found + 1);
+        }
+        "#,
+        "4\n1\n1\n5\n1\n40\n0\n4\n0\n0\n1\n",
+    );
+}
+
+// --- B753: a view return's place leaf is the view of that place --------------
+
+/// The shared declarations of B753's pins: a struct with scalar, nested,
+/// tuple and aggregate fields, and the `set`/`bump` writers a view made at the
+/// call site is handed to.
+const B753_PRELUDE: &str = r#"
+struct Meta {
+    owner: str,
+    n: i32,
+}
+
+struct Task {
+    title: str,
+    status: str,
+    meta: Meta,
+    pair: (i32, str),
+}
+
+fun task(): Task {
+    Task { title = "a", status = "open", meta = Meta { owner = "x", n = 1 }, pair = (1, "one") }
+}
+
+fun set(place: &mut str, value: str) {
+    place = value;
+}
+
+fun bump(n: &mut i32) {
+    n += 1;
+}
+"#;
+
+fn b753_runs(body: &str, expected_stdout: &str) {
+    assert_compiles_and_runs(&format!("{B753_PRELUDE}\n{body}"), expected_stdout);
+}
+
+/// B753, the item's repro: a scalar field returned through `borrows`, handed
+/// to a `&mut` parameter. JS returned the field's VALUE and the write threw
+/// `TypeError: Cannot create property 'undefined' on string 'a'`.
+#[test]
+fn b753_a_scalar_field_view_return_is_written_through_a_mut_parameter() {
+    b753_runs(
+        r#"
+        fun title_of(t: &mut Task): &mut str borrows t {
+            t.title
+        }
+
+        fun main() {
+            mut t = task();
+            set(title_of(&mut t), "b");
+            print(t.title);
+        }
+        "#,
+        "b\n",
+    );
+}
+
+/// B753: the same view assigned through directly, as `meta_of(&mut t).owner
+/// = ..` is through an aggregate one, read with `*`, and bound to a view
+/// binding that is written.
+#[test]
+fn b753_a_scalar_field_view_return_is_assigned_read_and_bound() {
+    b753_runs(
+        r#"
+        fun title_of(t: &mut Task): &mut str borrows t {
+            t.title
+        }
+
+        fun main() {
+            mut t = task();
+            title_of(&mut t) = "c";
+            print(t.title);
+            print(*title_of(&mut t));
+            let view = title_of(&mut t);
+            view = "d";
+            print(t.title);
+        }
+        "#,
+        "c\nc\nd\n",
+    );
+}
+
+/// B753: a readonly scalar view return read at the value positions of B749's
+/// rule: `*`, a `&str` parameter, an interpolation hole, a comparison and an
+/// arithmetic operand (a call's view is read through where it is not named).
+#[test]
+fn b753_a_readonly_scalar_view_return_reads_at_every_value_position() {
+    b753_runs(
+        r#"
+        fun title_of(t: &Task): &str borrows t {
+            t.title
+        }
+
+        fun n_of(t: &Task): &i32 borrows t {
+            t.meta.n
+        }
+
+        fun show(text: &str) {
+            print(*text);
+        }
+
+        fun main() {
+            let t = task();
+            print(*title_of(&t));
+            show(title_of(&t));
+            print(i"[{title_of(&t)}]");
+            print(title_of(&t) == "a");
+            print(n_of(&t) + 1);
+        }
+        "#,
+        "a\na\n[a]\ntrue\n2\n",
+    );
+}
+
+/// B753: a scalar reached through a nested path, through a tuple position,
+/// and through another view-returning call (a projection of a projection).
+#[test]
+fn b753_a_nested_a_tuple_and_a_projected_scalar_view_return() {
+    b753_runs(
+        r#"
+        fun meta_of(t: &mut Task): &mut Meta borrows t {
+            t.meta
+        }
+
+        fun owner_deep(t: &mut Task): &mut str borrows t {
+            t.meta.owner
+        }
+
+        fun owner_of(t: &mut Task): &mut str borrows t {
+            meta_of(t).owner
+        }
+
+        fun second_of(t: &mut Task): &mut str borrows t {
+            t.pair.1
+        }
+
+        fun main() {
+            mut t = task();
+            owner_deep(&mut t) = "y";
+            print(t.meta.owner);
+            owner_of(&mut t) = "z";
+            print(t.meta.owner);
+            set(owner_of(&mut t), "w");
+            print(t.meta.owner);
+            second_of(&mut t) = "two";
+            print(t.pair.1);
+        }
+        "#,
+        "y\nz\nw\ntwo\n",
+    );
+}
+
+/// B753: a list element returned as a view (`xs[0]` meaning `&mut xs[0]`,
+/// the checked mint), and a `*n` leaf re-lending the view a parameter holds.
+#[test]
+fn b753_an_element_and_a_deref_view_return() {
+    b753_runs(
+        r#"
+        fun first(xs: &mut List<i32>): &mut i32 borrows xs {
+            xs[0]
+        }
+
+        fun through(n: &mut i32): &mut i32 borrows n {
+            *n
+        }
+
+        fun main() {
+            mut xs = [1, 2, 3];
+            first(&mut xs) = 10;
+            bump(first(&mut xs));
+            print(xs);
+            print(*first(&mut xs));
+            mut count = 5;
+            through(&mut count) = 6;
+            bump(through(&mut count));
+            print(count);
+        }
+        "#,
+        "[11, 2, 3]\n11\n7\n",
+    );
+}
+
+/// B753: the explicit `&mut *n` the `*n` leaf abbreviates. It handed back the
+/// value on JS too (the analyzer read `*n` as "not a scalar"), so the
+/// caller's write through the pair threw.
+#[test]
+fn b753_an_explicit_reborrow_of_a_scalar_view_returns_the_view() {
+    b753_runs(
+        r#"
+        fun through(n: &mut i32): &mut i32 borrows n {
+            &mut *n
+        }
+
+        fun main() {
+            mut count = 5;
+            through(&mut count) = 6;
+            print(count);
+            print(*through(&mut count));
+        }
+        "#,
+        "6\n6\n",
+    );
+}
+
+/// B753: every return leaf is a view, a mid-body `ret`'s as the tail's, and
+/// each arm of an `if` or `match` tail choosing between places of one type.
+#[test]
+fn b753_a_ret_and_a_conditional_tail_return_views_of_their_places() {
+    b753_runs(
+        r#"
+        fun early(t: &mut Task, flag: bool): &mut str borrows t {
+            if flag {
+                ret t.title;
+            }
+            t.status
+        }
+
+        fun pick(t: &mut Task, flag: bool): &mut str borrows t {
+            if flag { t.title } else { t.status }
+        }
+
+        fun chosen(t: &mut Task, which: i32): &mut str borrows t {
+            match which {
+                0 => t.title,
+                1 => t.status,
+                _ => t.meta.owner,
+            }
+        }
+
+        fun main() {
+            mut t = task();
+            early(&mut t, true) = "e1";
+            early(&mut t, false) = "e2";
+            print(i"{t.title} {t.status}");
+            pick(&mut t, true) = "p1";
+            pick(&mut t, false) = "p2";
+            print(i"{t.title} {t.status}");
+            chosen(&mut t, 0) = "m0";
+            chosen(&mut t, 1) = "m1";
+            chosen(&mut t, 2) = "m2";
+            print(i"{t.title} {t.status} {t.meta.owner}");
+        }
+        "#,
+        "e1 e2\np1 p2\nm0 m1 m2\n",
+    );
+}
+
+/// B753: a method returning a view of a scalar field of `self`, written
+/// through its call, passed on, and read.
+#[test]
+fn b753_a_method_returning_a_scalar_field_view() {
+    b753_runs(
+        r#"
+        impl Task {
+            fun title(&mut self): &mut str borrows self {
+                self.title
+            }
+
+            fun status(&self): &str borrows self {
+                self.status
+            }
+        }
+
+        fun main() {
+            mut t = task();
+            t.title() = "b";
+            print(t.title);
+            set(t.title(), "c");
+            print(*t.title());
+            print(*t.status());
+        }
+        "#,
+        "b\nc\nopen\n",
+    );
+}
+
+/// B753: the aggregate field view that worked on JS keeps working, and a
+/// generic forwarding its parameter keeps working at a struct.
+#[test]
+fn b753_an_aggregate_field_view_return_still_writes_through() {
+    b753_runs(
+        r#"
+        fun meta_of(t: &mut Task): &mut Meta borrows t {
+            t.meta
+        }
+
+        fun same<T>(x: &mut T): &mut T borrows x {
+            x
+        }
+
+        fun main() {
+            mut t = task();
+            meta_of(&mut t).owner = "y";
+            meta_of(&mut t).n += 1;
+            print(i"{t.meta.owner} {t.meta.n}");
+            same(&mut t.meta).n = 7;
+            print(t.meta.n);
+        }
+        "#,
+        "y 2\n7\n",
+    );
+}
+
+/// B753: a by-value return of the same place still copies (rule 1): only the
+/// signature's `&`/`&mut` makes the leaf a view.
+#[test]
+fn b753_a_by_value_return_of_a_field_still_copies() {
+    b753_runs(
+        r#"
+        fun meta_copy(t: &Task): Meta {
+            t.meta
+        }
+
+        fun main() {
+            let t = task();
+            mut copy = meta_copy(&t);
+            copy.owner = "changed";
+            print(t.meta.owner);
+        }
+        "#,
+        "x\n",
+    );
+}
+
+/// B753's refusals. The leaf is the `&mut place` it abbreviates, so it meets
+/// the checks that one meets; each was accepted before, and handed out a view
+/// of a dying local, of a by-value parameter's copy, or a writable view of a
+/// readonly root.
+#[test]
+fn b753_a_view_return_of_a_local_field_is_refused_as_an_escape() {
+    assert_fails_with(
+        &format!(
+            "{B753_PRELUDE}\nfun local_title(t: &mut Task): &mut str borrows t {{\n    mut other = task();\n    other.title\n}}\n\nfun main() {{\n    mut t = task();\n    set(local_title(&mut t), \"b\");\n}}\n"
+        ),
+        "a view cannot escape its scope",
+    );
+}
+
+#[test]
+fn b753_a_view_return_of_a_scalar_local_is_refused_as_an_escape() {
+    assert_fails_with(
+        "fun local_count(n: &mut i32): &mut i32 borrows n {\n    mut other = 1;\n    other\n}\n\nfun main() {\n    mut n = 1;\n    print(*local_count(&mut n));\n}\n",
+        "a view cannot escape its scope",
+    );
+}
+
+#[test]
+fn b753_a_view_return_of_a_by_value_parameter_is_refused_as_an_escape() {
+    assert_fails_with(
+        &format!(
+            "{B753_PRELUDE}\nfun title_of(t: Task): &str {{\n    t.title\n}}\n\nfun main() {{\n    print(*title_of(task()));\n}}\n"
+        ),
+        "a view cannot escape its scope",
+    );
+}
+
+#[test]
+fn b753_a_writable_view_return_of_a_readonly_root_is_refused() {
+    assert_fails_with(
+        &format!(
+            "{B753_PRELUDE}\nfun title_of(t: &Task): &mut str borrows t {{\n    t.title\n}}\n\nfun main() {{\n    let t = task();\n    set(title_of(&t), \"b\");\n}}\n"
+        ),
+        "cannot take a writable view of immutable 't'",
+    );
+}
+
+#[test]
+fn b753_a_writable_view_return_forwarding_a_readonly_view_is_refused() {
+    assert_fails_with(
+        "fun widen(n: &i32): &mut i32 borrows n {\n    n\n}\n\nfun main() {\n    let n = 1;\n    print(*widen(&n));\n}\n",
+        "cannot take a writable view of immutable 'n'",
+    );
+}
+
+/// B753: one arm of a conditional tail naming a local is refused there, while
+/// the other arm's place would be admitted.
+#[test]
+fn b753_a_conditional_tail_arm_naming_a_local_is_refused() {
+    assert_fails_with(
+        &format!(
+            "{B753_PRELUDE}\nfun pick(t: &mut Task, flag: bool): &mut str borrows t {{\n    mut other = task();\n    if flag {{ t.title }} else {{ other.status }}\n}}\n\nfun main() {{\n    mut t = task();\n    set(pick(&mut t, true), \"b\");\n}}\n"
+        ),
+        "a view cannot escape its scope",
+    );
+}
+
+// --- B758: a generic view return is decided at the instance -------------------
+
+/// The shared declarations of B758's pins: the identity view returns over a
+/// bare `T` (the tail `x`, the written `&mut x`, and the readonly pair), a
+/// generic container reached into, and a concrete `&mut i32` writer a
+/// returned view is handed on to.
+const B758_PRELUDE: &str = r#"
+fun same<T>(x: &mut T): &mut T borrows x {
+    x
+}
+
+fun same_w<T>(x: &mut T): &mut T borrows x {
+    &mut x
+}
+
+fun look<T>(x: &T): &T borrows x {
+    x
+}
+
+fun look_w<T>(x: &T): &T borrows x {
+    &x
+}
+
+struct Box<T> {
+    value: T,
+}
+
+fun inner<T>(b: &mut Box<T>): &mut T borrows b {
+    b.value
+}
+
+fun inner_w<T>(b: &mut Box<T>): &mut T borrows b {
+    &mut b.value
+}
+
+fun inner_ro<T>(b: &Box<T>): &T borrows b {
+    b.value
+}
+
+fun set_to(n: &mut i32, value: i32) {
+    n = value;
+}
+"#;
+
+fn b758_runs(body: &str, expected_stdout: &str) {
+    assert_compiles_and_runs(&format!("{B758_PRELUDE}\n{body}"), expected_stdout);
+}
+
+/// B758, the item's repro: `same<T>` at `T = i32` and `T = str`. The callee
+/// handed back the `(base, key)` pair it was lent, and the caller read the
+/// result by the DECLARED pointee `T` (never a scalar), as an aggregate: the
+/// write was lost (`1`, `a`, `3`) and `*same(..)` printed the pair (`1,0`).
+#[test]
+fn b758_the_item_repro_writes_and_reads_through_a_generic_view_at_a_scalar() {
+    b758_runs(
+        r#"
+        fun main() {
+            mut n = 1;
+            same(&mut n) = 2;
+            print(n);
+            print(*same(&mut n));
+            mut s = "a";
+            same(&mut s) = "b";
+            print(s);
+            mut k = 3;
+            same_w(&mut k) = 4;
+            print(k);
+        }
+        "#,
+        "2\n2\nb\n4\n",
+    );
+}
+
+/// B758: every scalar pointee the view machinery pairs — an integer, `str`,
+/// `bool`, a float and a backed enum — written (assignment, compound
+/// assignment) and read, through the tail `x` and the written `&mut x`, the
+/// readonly `&T` as well.
+#[test]
+fn b758_a_generic_view_return_at_each_scalar_pointee() {
+    b758_runs(
+        r#"
+        enum Mode { Off = "off", On = "on" }
+
+        fun main() {
+            mut i = 1;
+            same(&mut i) = 2;
+            same_w(&mut i) += 3;
+            print(*look(&i) + *look_w(&i));
+            mut s = "a";
+            same(&mut s) = "b";
+            same_w(&mut s) += "c";
+            print(*look(&s));
+            mut flag = false;
+            same(&mut flag) = true;
+            print(*look(&flag));
+            same_w(&mut flag) = !*look_w(&flag);
+            print(flag);
+            mut f = 1.5;
+            same(&mut f) += 0.25;
+            print(*look(&f));
+            mut m = Mode::Off;
+            same(&mut m) = Mode::On;
+            print(*look(&m) == Mode::On);
+            same_w(&mut m) = Mode::Off;
+            print(m == Mode::Off);
+        }
+        "#,
+        "10\nbc\ntrue\nfalse\n1.75\ntrue\ntrue\n",
+    );
+}
+
+/// B758: a readonly generic view at a scalar is read at every value position
+/// — an operand, a by-value argument, an interpolation hole, a comparison, a
+/// bare `print`, a condition through `*` — and a BY-VALUE return of one reads
+/// it at the seam (`get`), into a generic container too (`get_b`).
+#[test]
+fn b758_a_readonly_generic_view_at_a_scalar_reads_at_every_value_position() {
+    b758_runs(
+        r#"
+        fun takes(x: i32): i32 {
+            x + 100
+        }
+
+        fun get<T>(x: &T): T {
+            look(x)
+        }
+
+        fun get_b<T>(b: &Box<T>): T {
+            inner_ro(b)
+        }
+
+        fun main() {
+            let n = 6;
+            print(look(&n) + 1);
+            print(takes(look(&n)));
+            print(i"{look(&n)}");
+            print(look(&n) == 6);
+            print(look(&n));
+            let b = Box { value = 3 };
+            print(inner_ro(&b) * 2);
+            print(get(&n));
+            print(get_b(&b));
+            let s = "q";
+            print(look(&s));
+            let flag = true;
+            if *look(&flag) {
+                print("yes");
+            }
+        }
+        "#,
+        "7\n106\n6\ntrue\n6\n6\n6\n3\nq\nyes\n",
+    );
+}
+
+/// B758: an AGGREGATE instance keeps the aggregate protocol — the view is the
+/// value's own reference — for a struct (a field written through the result,
+/// the whole replaced), a tagged enum, a `List` (a method through it, an
+/// element of it) and an `Option`.
+#[test]
+fn b758_a_generic_view_return_at_an_aggregate_still_writes_through() {
+    b758_runs(
+        r#"
+        enum Shape { Dot, Line(i32) }
+
+        struct User {
+            name: str,
+            age: i32,
+        }
+
+        fun main() {
+            mut u = User { name = "a", age = 1 };
+            same(&mut u).name = "z";
+            same_w(&mut u).age += 2;
+            print(look(&u).name);
+            print(u.age);
+            same(&mut u) = User { name = "y", age = 7 };
+            print(u.name);
+            mut sh = Shape::Dot;
+            same(&mut sh) = Shape::Line(4);
+            match *look(&sh) {
+                Shape::Line(let k) => print(k),
+                Shape::Dot => print("dot"),
+            }
+            mut xs = [1, 2, 3];
+            same(&mut xs).push(4);
+            same_w(&mut xs)[0] = 9;
+            print(look(&xs).len());
+            print(xs[0]);
+            mut o: Option<i32> = None;
+            same(&mut o) = Some(5);
+            print(look(&o).unwrap_or(0));
+        }
+        "#,
+        "z\n3\ny\n4\n4\n9\n5\n",
+    );
+}
+
+/// B758: a generic reaching INTO a generic container — `inner<T>(b: &mut
+/// Box<T>): &mut T` — the accessor shape struct keys rest on (B711 S1). At a
+/// scalar `T` the callee handed back the field's VALUE and the write was
+/// lost; at a struct, a `List` and an `Option` it is the field's reference.
+/// Also two levels deep, a second type parameter's field, a list's element,
+/// and a conditional tail choosing between two fields.
+#[test]
+fn b758_a_generic_view_into_a_generic_container() {
+    b758_runs(
+        r#"
+        struct Pair<A, B> {
+            left: A,
+            right: B,
+        }
+
+        struct User {
+            name: str,
+            age: i32,
+        }
+
+        fun deep<T>(b: &mut Box<Box<T>>): &mut T borrows b {
+            inner(&mut b.value)
+        }
+
+        fun right<A, B>(p: &mut Pair<A, B>): &mut B borrows p {
+            p.right
+        }
+
+        fun first<T>(xs: &mut List<T>): &mut T borrows xs {
+            xs[0]
+        }
+
+        fun choose<T>(p: &mut Pair<T, T>, left: bool): &mut T borrows p {
+            if left { p.left } else { p.right }
+        }
+
+        fun main() {
+            mut bi = Box { value = 1 };
+            inner(&mut bi) = 2;
+            inner_w(&mut bi) += 3;
+            print(*inner_ro(&bi));
+            mut bs = Box { value = "a" };
+            inner(&mut bs) += "b";
+            print(bs.value);
+            mut bu = Box { value = User { name = "a", age = 1 } };
+            inner(&mut bu).age = 30;
+            inner_w(&mut bu).name = "n";
+            print(inner_ro(&bu).name);
+            print(bu.value.age);
+            inner(&mut bu) = User { name = "w", age = 2 };
+            print(bu.value.name);
+            mut bl = Box { value = [1, 2] };
+            inner(&mut bl).push(3);
+            inner(&mut bl)[0] = 7;
+            print(bl.value.len());
+            print(bl.value[0]);
+            mut bo: Box<Option<str>> = Box { value = None };
+            inner(&mut bo) = Some("x");
+            print(bo.value.unwrap_or("none"));
+            mut bb = Box { value = Box { value = 5 } };
+            deep(&mut bb) = 6;
+            print(bb.value.value);
+            mut p = Pair { left = "l", right = 1 };
+            right(&mut p) += 41;
+            print(p.right);
+            mut xs = [1, 2];
+            first(&mut xs) = 8;
+            print(xs[0]);
+            mut q = Pair { left = 1, right = 2 };
+            choose(&mut q, false) = 20;
+            choose(&mut q, true) += 10;
+            print(q.left + q.right);
+        }
+        "#,
+        "5\nab\nn\n30\nw\n3\n7\nx\n6\n42\n8\n31\n",
+    );
+}
+
+/// B758: a generic calling a generic forwards what its own instance makes
+/// (`outer` over `same`); a concrete `&mut i32` call under a generic outer
+/// keeps its pair (`pick`); a mid-body `ret` and the tail agree (`early`).
+#[test]
+fn b758_a_generic_view_return_through_a_generic_and_a_concrete_call() {
+    b758_runs(
+        r#"
+        fun outer<T>(x: &mut T): &mut T borrows x {
+            same(x)
+        }
+
+        fun same_c(x: &mut i32): &mut i32 borrows x {
+            x
+        }
+
+        fun pick<T>(x: &mut T, n: &mut i32): &mut i32 borrows n {
+            same_c(n)
+        }
+
+        fun early<T>(x: &mut T, flag: bool): &mut T borrows x {
+            if flag {
+                ret x;
+            }
+            same(x)
+        }
+
+        fun main() {
+            mut n = 1;
+            outer(&mut n) = 2;
+            print(n);
+            mut s = "a";
+            outer(&mut s) += "b";
+            print(s);
+            mut z = 0;
+            pick(&mut z, &mut n) = 3;
+            print(n);
+            early(&mut n, true) = 8;
+            print(n);
+            early(&mut n, false) += 1;
+            print(n);
+        }
+        "#,
+        "2\nab\n3\n8\n9\n",
+    );
+}
+
+/// B758: a generic METHOD on a generic type (`Box<T>::get`, and one generic
+/// in a type parameter of its own), and a trait method whose return is the
+/// trait's type parameter, called statically, through a bound inside
+/// another generic (at a scalar and at a struct impl), and through `dyn`.
+#[test]
+fn b758_a_generic_method_and_a_trait_view_method() {
+    b758_runs(
+        r#"
+        impl Box<type T> {
+            fun get(&mut self): &mut T borrows self {
+                self.value
+            }
+
+            fun peek(&self): &T borrows self {
+                self.value
+            }
+
+            fun at<U>(&mut self, other: &mut U): &mut U borrows other {
+                other
+            }
+        }
+
+        fun via<T>(b: &mut Box<T>): &mut T borrows b {
+            b.get()
+        }
+
+        trait Cell<T> {
+            fun cell(&mut self): &mut T borrows self;
+        }
+
+        struct Counter {
+            count: i32,
+        }
+
+        impl Counter with Cell<i32> {
+            fun cell(&mut self): &mut i32 borrows self {
+                self.count
+            }
+        }
+
+        impl Box<type T> with Cell<T> {
+            fun cell(&mut self): &mut T borrows self {
+                self.value
+            }
+        }
+
+        fun set_through<T, C: Cell<T>>(c: &mut C, value: T) {
+            c.cell() = value;
+        }
+
+        fun bump_through<C: Cell<i32>>(c: &mut C) {
+            c.cell() += 1;
+        }
+
+        fun set_dyn(c: &mut dyn Cell<i32>) {
+            c.cell() = 3;
+        }
+
+        fun main() {
+            mut b = Box { value = 10 };
+            b.get() = 11;
+            b.get() += 1;
+            print(*b.peek());
+            mut n = 1;
+            b.at(&mut n) = 4;
+            print(n);
+            via(&mut b) = 13;
+            print(b.value);
+            mut c = Counter { count = 0 };
+            c.cell() = 5;
+            c.cell() += 1;
+            print(c.count);
+            bump_through(&mut c);
+            print(c.count);
+            set_through(&mut c, 40);
+            print(c.count);
+            set_through(&mut b, 77);
+            bump_through(&mut b);
+            print(b.value);
+            mut sb = Box { value = "a" };
+            set_through(&mut sb, "q");
+            print(sb.value);
+            set_dyn(&mut c);
+            set_dyn(&mut b);
+            print(c.count + b.value);
+        }
+        "#,
+        "12\n4\n13\n6\n7\n40\n78\nq\n6\n",
+    );
+}
+
+/// B758: the result's uses at a scalar — handed on to a concrete `&mut i32`
+/// parameter, bound to a view binding that is written and read, a field of
+/// a struct result handed on — and a list element or a tuple position as
+/// the lent place.
+#[test]
+fn b758_uses_of_a_generic_view_result_and_element_and_tuple_places() {
+    b758_runs(
+        r#"
+        struct User {
+            name: str,
+            age: i32,
+        }
+
+        fun main() {
+            mut n = 1;
+            set_to(same(&mut n), 5);
+            print(n);
+            let v = same(&mut n);
+            v += 1;
+            print(*v);
+            print(n);
+            mut b = Box { value = 2 };
+            set_to(inner(&mut b), 9);
+            print(b.value);
+            let w = inner(&mut b);
+            w = 10;
+            print(b.value);
+            mut u = User { name = "a", age = 1 };
+            set_to(&mut same(&mut u).age, 99);
+            print(u.age);
+            mut xs = [1, 2, 3];
+            same(&mut xs[0]) = 9;
+            same_w(&mut xs[1]) += 10;
+            print(*look(&xs[0]) + *look(&xs[1]));
+            mut t = (1, "q");
+            same(&mut t.0) = 4;
+            same(&mut t.1) = "r";
+            print(t.0);
+            print(t.1);
+        }
+        "#,
+        "5\n6\n6\n9\n10\n99\n21\n4\nr\n",
     );
 }

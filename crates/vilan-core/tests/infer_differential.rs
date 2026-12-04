@@ -150,7 +150,7 @@ fn compare(program: &str) -> Compared {
 }
 
 /// The corpus programs the inference sweep CHANGES — 29 of them when this gate
-/// was written (const-eval.md §9.1), 44 today.
+/// was written (const-eval.md §9.1), 46 today.
 ///
 /// `crypto.vl` joined at A108, and it is the additive direction the headnote
 /// asks to be noticed: the Wire visitor's state moved out of `Shared` cells
@@ -166,6 +166,7 @@ fn compare(program: &str) -> Compared {
 /// check is free, and it names the program that moved instead of reporting a
 /// number that got smaller.
 const FOLDS: &[&str] = &[
+    "any-keys.vl",
     "arena.vl",
     "b735.vl",
     "backed-enum-keys.vl",
@@ -178,6 +179,7 @@ const FOLDS: &[&str] = &[
     "derive-json.vl",
     "element-clones.vl",
     "expression-lift.vl",
+    "field-family.vl",
     "fixed-arrays.vl",
     "generic-adapter-dispatch.vl",
     "generic-equality.vl",
@@ -189,20 +191,25 @@ const FOLDS: &[&str] = &[
     "lens-laws.vl",
     "lens-rope.vl",
     "lens-set.vl",
+    "list-map-keys.vl",
     "list-sort.vl",
     "macro-block.vl",
     "map.vl",
     "match-ergonomics.vl",
     "math.vl",
+    "maybe-keys.vl",
     "mut-parameters.vl",
     "number-math.vl",
     "numeric-types.vl",
     "operator-overload.vl",
+    "partial-door.vl",
     "remainder.vl",
     "resource_take.vl",
     "set.vl",
+    "struct-keys.vl",
     "time.vl",
     "tuple-access.vl",
+    "tuple-keys.vl",
     "tuple-spread.vl",
     "unary-minus.vl",
     "unsigned-saturate.vl",

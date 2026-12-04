@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tower_lsp::lsp_types::{Position, Range};
-use vilan_core::analyzer::{DERIVED_SOURCE, Expr, ExprIfBranch, Parameter, SourceId};
+use vilan_core::analyzer::{
+    DERIVED_SOURCE, Expr, ExprIfBranch, KeyLiteralStep, Parameter, SourceId,
+};
 use vilan_core::cancel::CancelToken;
 use vilan_core::formatter::{ModuleRescue, STYLE_BREAKPOINT_WIDTHS, STYLE_CONDITION_METHODS};
 use vilan_core::fx::{FxHashMap as HashMap, FxHashSet};
@@ -264,8 +266,12 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
         // Each color with the REASON it was chosen (E119) — the same function
         // `vilan check <file>` calls, so the two surfaces cannot come to two
         // conclusions about why a file is colored either.
-        let choices = vilan_core::platform_color::file_platform_choices_for(
-            &pkg_root, &manifest, entry_path, text,
+        let choices = vilan_core::platform_color::file_platform_choices_reached_by(
+            &pkg_root,
+            &manifest,
+            entry_path,
+            text,
+            &mut crate::world::package_reaches,
         );
         let platform_reasons: Vec<(BuildPlatform, String)> = choices
             .iter()
@@ -279,8 +285,13 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
         // choice with reason `ReachedBy` means an entry loads this file, so for
         // a multi-entry package the answer is already in hand and the slice is
         // free. See `dead_items::unreached_module_entries`.
-        let unloaded_by_entries =
-            vilan_core::dead_items::unreached_module_entries(root, &manifest, entry_path, &choices);
+        let unloaded_by_entries = vilan_core::dead_items::unreached_module_entries_reached_by(
+            root,
+            &manifest,
+            entry_path,
+            &choices,
+            &mut crate::world::package_reaches,
+        );
         let generated = vilan_core::dead_items::is_generated(root, &manifest, entry_path);
         let mut platforms = choices.into_iter().map(|choice| choice.platform);
         let platform = platforms.next();
@@ -1983,10 +1994,11 @@ impl Document {
         // Timed for the same reason the core pipeline's phases are (E106): this
         // is not a lookup. `platform_color::file_platforms` walks the loader's
         // `pkg::` graph from EVERY entry of the manifest until one reaches this
-        // file (E113), and the walk resolves and parses each module it reaches
-        // — per analysis, so per keystroke — while `resolve_dependencies`
-        // re-reads the manifest closure beside it. The core line cannot see any
-        // of it: it starts inside `analyze`.
+        // file (E113) — remembered since M209 (`world::package_reach`), so a
+        // keystroke re-reads each reached module and re-probes each import
+        // path, and walks only when one of them moved — while
+        // `resolve_dependencies` re-reads the manifest closure beside it. The
+        // core line cannot see any of it: it starts inside `analyze`.
         let phase_context_start = vilan_core::PhaseClock::now();
         let mut context = resolve_project_context(entry_path, text);
         context.workspace.hot_seeds = hot_seeds;
@@ -3871,6 +3883,11 @@ impl Document {
         // attribute of `title(..)` — is a string the desugar minted from the
         // written token, and answers for the link it lowers to.
         let id = self.markup_name_link(program, id).unwrap_or(id);
+        // B711 S2a: a field read through `[field_syntax]` hovers as the field
+        // it names, at the type the read answers (the method's result).
+        if let Some(rendered) = self.field_syntax_hover(program, id) {
+            return Some(rendered);
+        }
         // E298: a module segment in VALUE position (`model::global()`'s
         // `model`) answers as it does in an import.
         if let Some(Expr::Module(module)) = program.entity_map.get(&id)
@@ -5057,6 +5074,11 @@ impl Document {
         }
         let name = self.analyzed_text().get(member_span.into_range())?;
         let type_label = self.analysis(program).hover_label(id)?;
+        // B711 S1c: a key literal's STEP — the key it spells, with its type,
+        // then the field the step names (its declaration and `///`).
+        if let Some(Expr::Key(steps)) = program.entity_map.get(&id) {
+            return self.key_step_hover(program, id, steps, &type_label);
+        }
         let mut out = HoverBlocks::new();
         // E307: a FIELD read names the struct it belongs to, as its
         // declaration and an initializer key do.
@@ -5093,6 +5115,160 @@ impl Document {
                 .and_then(|type_id| definition_paragraph(program, *type_id)),
         );
         Some(out)
+    }
+
+    /// B711 S1c: the hover of a key literal's step `id` — `Task.meta` in
+    /// `Task.meta.owner` hovers as the key `Task.meta: Key<Task, Meta>`, then
+    /// `meta`'s declaration in `Task` and its `///`.
+    fn key_step_hover(
+        &self,
+        program: &Program,
+        id: Id,
+        steps: &[KeyLiteralStep],
+        type_label: &str,
+    ) -> Option<HoverBlocks> {
+        let written = program
+            .span_map
+            .get(&id)
+            .and_then(|span| self.analyzed_text().get(span.into_range()))
+            .map(|text| text.split_whitespace().collect::<String>())?;
+        let (owner, index) = match *steps.last()? {
+            KeyLiteralStep::Field(owner, index) => (owner, index),
+            // S3a: a variant step hovers as its key, then the variant's `///`.
+            KeyLiteralStep::Variant(enum_id, variant, _) => {
+                let mut out = HoverBlocks::new();
+                out.push_code(Block::Signature, &format!("{written}: {type_label}"));
+                out.push_some(
+                    Block::Doc,
+                    program
+                        .variant_entity(enum_id, variant)
+                        .and_then(|declaration| self.analysis(program).doc_comment_of(declaration)),
+                );
+                return Some(out);
+            }
+            // S3b: a value step has no member to hover; its bracket hovers
+            // as itself.
+            KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => return None,
+        };
+        let field = program.structs.get(&owner)?.fields.get(index)?;
+        let field_line = self
+            .analysis(program)
+            .field_type_label(owner, index, field.name)
+            .map(|field_type| {
+                owned_field_line(program, owner, &format!("{}: {field_type}", field.name))
+            });
+        let mut out = HoverBlocks::new();
+        out.push_code(
+            Block::Signature,
+            &match field_line {
+                Some(field_line) => format!("{written}: {type_label}\n\n{field_line}"),
+                None => format!("{written}: {type_label}"),
+            },
+        );
+        out.push_some(Block::Doc, self.struct_field_docs(program, owner, index));
+        Some(out)
+    }
+
+    /// B711 S2a: the hover of a keyed field-syntax read `user.name` — the
+    /// member at the type the read answers (`name: Optic<Profile, str>`),
+    /// the call it is (`user.at(User.name)`), then the field's declaration in
+    /// its struct and its `///`.
+    fn field_syntax_hover(&self, program: &Program, id: Id) -> Option<String> {
+        // B711 S3c: a read past a partial step, and a member FOLDED into
+        // the partial key that step completes.
+        if let Some(rendered) = self.partial_door_hover(program, id) {
+            return Some(rendered);
+        }
+        program.field_syntax_keyed.get(&id)?;
+        let &(owner, index) = program.field_syntax_fields.get(&id)?;
+        let structure = program.structs.get(&owner)?;
+        let field = structure.fields.get(index)?;
+        let type_label = self.analysis(program).hover_label(id)?;
+        let method = program
+            .function_calls
+            .get(&id)
+            .and_then(|call| self.analysis(program).function_target(call.subject_id))
+            .or_else(|| self.analysis(program).function_target(id))
+            .and_then(|target| program.functions.get(&target))
+            .map(|function| function.name);
+        let field_line = self
+            .analysis(program)
+            .field_type_label(owner, index, field.name)
+            .map(|field_type| {
+                owned_field_line(program, owner, &format!("{}: {field_type}", field.name))
+            });
+        let mut signature = format!("{}: {type_label}", field.name);
+        if let Some(method) = method {
+            signature.push_str(&format!(
+                "\n// field syntax: .{method}({}.{})",
+                structure.name, field.name
+            ));
+        }
+        if let Some(field_line) = field_line {
+            signature.push_str(&format!("\n\n{field_line}"));
+        }
+        let mut out = HoverBlocks::new();
+        out.push_code(Block::Signature, &signature);
+        out.push_some(Block::Doc, self.struct_field_docs(program, owner, index));
+        out.rendered()
+    }
+
+    /// B711 S3c: the hover of a field-syntax read through a PARTIAL door.
+    /// The read past a variant step (`Online` in `r.presence::Online`) is
+    /// the door's call: the step at the type the read answers, the call it
+    /// is (`.maybe(Profile.presence::Online)`), then the variant's `///`. A
+    /// member before such a step (`presence`) is the start of that call's
+    /// key and calls nothing itself: it hovers as the field it names.
+    fn partial_door_hover(&self, program: &Program, id: Id) -> Option<String> {
+        match program.field_syntax_keyed.get(&id) {
+            Some(key) => {
+                let Some(Expr::Key(steps)) = program.entity_map.get(key) else {
+                    return None;
+                };
+                let KeyLiteralStep::Variant(enum_id, variant, _) = *steps.last()? else {
+                    return None;
+                };
+                let name = program.enums.get(&enum_id)?.variants.get(variant)?.name;
+                let type_label = self.analysis(program).hover_label(id)?;
+                let method = program
+                    .function_calls
+                    .get(&id)
+                    .and_then(|call| self.analysis(program).function_target(call.subject_id))
+                    .or_else(|| self.analysis(program).function_target(id))
+                    .and_then(|target| program.functions.get(&target))
+                    .map(|function| function.name);
+                let mut signature = format!("{name}: {type_label}");
+                if let (Some(method), Some(spelled)) = (method, key_spelling(program, steps)) {
+                    signature.push_str(&format!("\n// field syntax: .{method}({spelled})"));
+                }
+                let mut out = HoverBlocks::new();
+                out.push_code(Block::Signature, &signature);
+                out.push_some(
+                    Block::Doc,
+                    program
+                        .variant_entity(enum_id, variant)
+                        .and_then(|declaration| self.analysis(program).doc_comment_of(declaration)),
+                );
+                out.rendered()
+            }
+            None => {
+                let &(owner, index) = program.field_syntax_fields.get(&id)?;
+                let Some(Expr::Key(_)) = program.entity_map.get(&id) else {
+                    return None;
+                };
+                let field = program.structs.get(&owner)?.fields.get(index)?;
+                let field_type = self
+                    .analysis(program)
+                    .field_type_label(owner, index, field.name)?;
+                let mut out = HoverBlocks::new();
+                out.push_code(
+                    Block::Signature,
+                    &owned_field_line(program, owner, &format!("{}: {field_type}", field.name)),
+                );
+                out.push_some(Block::Doc, self.struct_field_docs(program, owner, index));
+                out.rendered()
+            }
+        }
     }
 
     /// The `///` block above the struct field `id` reads, or `None` when `id`
@@ -6396,6 +6572,26 @@ impl Document {
         // the same guard as `hover_label` and `function_target` (E73): the
         // chain is data a lowering can rewire, and a cycle must answer `None`
         // rather than recurse off the stack.
+        // B711 S3c: a partial door's read past a variant step names its
+        // variant, the last step of the key it minted.
+        if let Some(key) = program.field_syntax_keyed.get(&id)
+            && let Some(Expr::Key(steps)) = program.entity_map.get(key)
+            && let Some(&KeyLiteralStep::Variant(enum_id, variant, _)) = steps.last()
+        {
+            let declaration = program.variant_entity(enum_id, variant)?;
+            return Some((
+                program.source_of(declaration)?,
+                span_of(program, declaration)?,
+            ));
+        }
+        // B711 S2a: a keyed field-syntax read names its field, not the method
+        // the read calls.
+        if program.field_syntax_keyed.contains_key(&id)
+            && let Some(&(owner, index)) = program.field_syntax_fields.get(&id)
+        {
+            let field = program.structs.get(&owner)?.fields.get(index)?;
+            return Some((program.source_of(owner)?, field.name_span));
+        }
         let mut seen: Vec<Id> = Vec::new();
         let mut current = id;
         loop {
@@ -6447,6 +6643,23 @@ impl Document {
                     let field = program.structs.get(struct_id)?.fields.get(*index)?;
                     Some((program.source_of(*struct_id)?, field.name_span))
                 }
+                // B711 S1c: a key literal's step names the field it reaches.
+                Expr::Key(steps) => match *steps.last()? {
+                    KeyLiteralStep::Field(struct_id, index) => {
+                        let field = program.structs.get(&struct_id)?.fields.get(index)?;
+                        Some((program.source_of(struct_id)?, field.name_span))
+                    }
+                    // S3a: a variant step names its variant.
+                    KeyLiteralStep::Variant(enum_id, variant, _) => {
+                        let declaration = program.variant_entity(enum_id, variant)?;
+                        Some((
+                            program.source_of(declaration)?,
+                            span_of(program, declaration)?,
+                        ))
+                    }
+                    // S3b: a value step names no declaration.
+                    KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => None,
+                },
                 Expr::EnumVariant(enum_id, _) => {
                     Some((program.source_of(*enum_id)?, span_of(program, *enum_id)?))
                 }
@@ -33443,3 +33656,49 @@ mod auto_editor_tests {
 #[cfg(test)]
 #[path = "editor_review_tests.rs"]
 mod editor_review_tests;
+
+#[cfg(test)]
+#[path = "platform_reach_tests.rs"]
+mod platform_reach_tests;
+
+#[cfg(test)]
+#[path = "struct_key_tests.rs"]
+mod struct_key_tests;
+
+#[cfg(test)]
+#[path = "field_syntax_tests.rs"]
+mod field_syntax_tests;
+
+#[cfg(test)]
+#[path = "partial_door_tests.rs"]
+mod partial_door_tests;
+
+/// B711 S3c: a key literal's steps as source writes them, its root struct
+/// first (`Profile.presence::Online`) — what a partial door's read hovers as
+/// the call it is. A value step's bracket is `[..]`. `None` when a step names
+/// no declaration the program holds.
+fn key_spelling(program: &Program, steps: &[KeyLiteralStep]) -> Option<String> {
+    let mut spelled = match *steps.first()? {
+        KeyLiteralStep::Field(owner, _) => program.structs.get(&owner)?.name.to_string(),
+        KeyLiteralStep::Variant(owner, ..) => program.enums.get(&owner)?.name.to_string(),
+        KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => return None,
+    };
+    for step in steps {
+        match *step {
+            KeyLiteralStep::Field(owner, index) => {
+                spelled.push('.');
+                spelled.push_str(program.structs.get(&owner)?.fields.get(index)?.name);
+            }
+            KeyLiteralStep::Variant(owner, variant, slot) => {
+                let declared = program.enums.get(&owner)?.variants.get(variant)?;
+                spelled.push_str("::");
+                spelled.push_str(declared.name);
+                if declared.data_type_ids.len() > 1 {
+                    spelled.push_str(&format!(".{slot}"));
+                }
+            }
+            KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => spelled.push_str("[..]"),
+        }
+    }
+    Some(spelled)
+}

@@ -6641,6 +6641,10 @@ impl<'src> Printer<'src> {
             self.out.push_str("[element]");
             self.end_attribute_line();
         }
+        if func.field_syntax {
+            self.out.push_str("[field_syntax]");
+            self.end_attribute_line();
+        }
         if func.is_async {
             self.out.push_str("async ");
         }
@@ -8589,7 +8593,9 @@ impl<'src> Printer<'src> {
     fn print_postfix_suffix(&mut self, step: &Spanned<Node<'src>>) {
         match &step.0 {
             Node::MemberAccessor(_, member) => {
-                self.out.push('.');
+                if !matches!(member.0, Node::KeyVariant(..)) {
+                    self.out.push('.');
+                }
                 self.print_expr(member);
             }
             Node::Index(_, index) => {
@@ -9163,6 +9169,16 @@ impl<'src> Printer<'src> {
             return;
         }
         match &expr.0 {
+            // B711 S3a: a key's variant step, the member of its access —
+            // `::Rect.0` (the access prints no dot before it).
+            Node::KeyVariant((name, _), position) => {
+                self.out.push_str("::");
+                self.out.push_str(name);
+                if let Some((digits, _)) = position {
+                    self.out.push('.');
+                    self.out.push_str(digits);
+                }
+            }
             Node::Number(whole, fraction, suffix) => {
                 self.out.push_str(whole);
                 if let Some(fraction) = fraction {
@@ -9227,7 +9243,9 @@ impl<'src> Printer<'src> {
                 };
                 self.print_postfix_subject(subject);
                 self.leave_postfix_subject(entered);
-                self.out.push('.');
+                if !matches!(member.0, Node::KeyVariant(..)) {
+                    self.out.push('.');
+                }
                 // The callee of `list.push(…)` IS the member, so a permission
                 // dropped here never reaches the call's arguments — which made
                 // a method call's tail unreachable from statement level however
@@ -10279,6 +10297,48 @@ mod reformats {
         assert_eq!(format(source), expected);
         // The output must be a fixed point — formatting it again is a no-op.
         assert_eq!(format(expected), expected, "output is not idempotent");
+    }
+
+    /// B711 S3a: a key's variant step prints as written — `::` against its
+    /// field, the position against its variant — and spacing around the `::`
+    /// is normalized.
+    #[test]
+    fn a_key_variant_step_prints_against_its_field() {
+        let source = "fun main() {\n\tlet k = Doc.shape::Rect.0;\n\tlet n = Doc.owner::Some.name;\n\tprint(Doc.depth::Some::Some.get(&d));\n}\n";
+        assert_formats(source, source);
+        assert_formats(
+            "fun main() {\n\tlet k = Doc.shape :: Rect.0;\n}\n",
+            "fun main() {\n\tlet k = Doc.shape::Rect.0;\n}\n",
+        );
+    }
+
+    /// B711 S3b: a key's value steps print as subscripts do, against their
+    /// step, and a variant step after one prints against its bracket.
+    #[test]
+    fn a_key_value_step_prints_against_its_step() {
+        let source = "fun main() {\n\tlet a = Doc.tags[i];\n\tlet b = Doc.scores[\"ada\"];\n\
+                      \tlet c = Doc.rows[i].note::Some;\n\tlet d = Doc.matrix[i][j];\n\
+                      \tlet e = Doc.maybe_tags::Some[0];\n\tlet f = Doc.notes[i]::Some.name;\n}\n";
+        assert_formats(source, source);
+        assert_formats(
+            "fun main() {\n\tlet k = Doc.rows[ i ] :: Some;\n}\n",
+            "fun main() {\n\tlet k = Doc.rows[i]::Some;\n}\n",
+        );
+    }
+
+    /// B711 S3c: a partial step on a handle's field-syntax chain prints as
+    /// the key literal's does — a variant step against its member, a value
+    /// step against it, and the members after — on a value receiver.
+    #[test]
+    fn a_partial_step_on_a_handle_prints_against_its_member() {
+        let source = "fun main() {\n\tlet a = app.owner::Some.name;\n\tlet b = app.shape::Rect.1;\n\
+                      \tlet c = app.depth::Some::Some.get();\n\tlet d = app.scores[\"ada\"].patch(1);\n\
+                      \tlet e = app.owner::Some.nick::Some;\n}\n";
+        assert_formats(source, source);
+        assert_formats(
+            "fun main() {\n\tlet k = app.owner :: Some.name;\n}\n",
+            "fun main() {\n\tlet k = app.owner::Some.name;\n}\n",
+        );
     }
 
     /// N141: an identity expectation over a source the formatter DECLINES is
@@ -17974,6 +18034,16 @@ mod typed_element_head_layout {
         assert_construct(
             "[deprecated(\"x\")] [element] fun row(): i32 { 1 }\n",
             "[deprecated(\"x\")]\n[element]\nfun row(): i32 {\n\t1\n}\n",
+        );
+    }
+
+    /// B711 S2a: `[field_syntax]` is a method's class attribute, printed on a
+    /// line of its own after the checks band, as `[element]` is.
+    #[test]
+    fn the_field_syntax_attribute_prints_on_its_own_line_in_the_class_band() {
+        assert_construct(
+            "struct H {}\nimpl H {\n\t[field_syntax] [must_use] fun at<U>(self, key: Key<H, U>): i32 { 1 }\n}\n",
+            "struct H {}\nimpl H {\n\t[must_use]\n\t[field_syntax]\n\tfun at<U>(self, key: Key<H, U>): i32 {\n\t\t1\n\t}\n}\n",
         );
     }
 }

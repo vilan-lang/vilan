@@ -1,0 +1,72 @@
+// B711 S3b — keys with steps that hold a value (proposal/struct-keys.md
+// §3.4, R5): a list's or an array's position (`Doc.tags[i]`) and a map's
+// entry (`Doc.scores["ada"]`) as `MaybeKey<Doc, F>` steps, reached by
+// continuation, composed (`at`, `entry`) and compared. The corpus gate
+// compares emitted bytes, so what this pins is the emission: such a literal
+// is built where it is written (its constant steps one hoisted constant
+// each, a position `[2]`, an entry `[3, hash]`), a continuation through one
+// calls the accessor of its shape with the operands first, which tests the
+// length (or looks the hash up in the map's table) before it descends, and a
+// held key walks its steps through `__mkey_reach`.
+import std::hash_map::HashMap;
+import std::io::assert;
+
+struct Row {
+	name: str,
+	note: Option<str>,
+}
+
+struct Doc {
+	tags: List<str>,
+	scores: HashMap<str, i32>,
+	grid: [i32; 4],
+	rows: List<Row>,
+}
+
+fun nth<S>(key: Key<S, List<str>>, at: usize, subject: &S): Option<str> {
+	key.at(at).get(subject)
+}
+
+fun bump(d: &mut Doc, key: MaybeKey<Doc, i32>): bool {
+	key.change(d, |s| {
+		s += 1;
+	})
+}
+
+fun main() {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	mut d = Doc {
+		tags = ["a", "b", "c"],
+		scores,
+		grid = [1, 2, 3, 4],
+		rows = [Row { name = "r0", note = None }, Row { name = "r1", note = Some("n") }],
+	};
+	let i: usize = 1;
+	assert(Doc.tags[i].get(&d) == Some("b"), "a position");
+	assert(Doc.tags[7].get(&d) == None, "past the end misses");
+	assert(Doc.scores["ada"].get(&d) == Some(3), "an entry");
+	assert(Doc.scores["bo"].get(&d) == None, "an absent entry misses");
+	assert(Doc.rows[i].note::Some.get(&d) == Some("n"), "a variant step past a value step");
+	assert(Doc.grid[3].put(&mut d, 40), "an array position");
+	assert(!Doc.tags[3].put(&mut d, "x"), "a put never pushes");
+	assert(!Doc.scores["bo"].put(&mut d, 1), "a put never inserts");
+	assert(bump(&mut d, Doc.scores["ada"]), "a held key lends its place");
+	assert(Doc.rows[0].name.change(&mut d, |name| {
+		name = *name + "!";
+	}), "a change writes in place");
+	print(d.tags.len());
+	print(d.scores.len());
+	print(d.scores.get("ada"));
+	print(d.grid);
+	print(d.rows[0].name);
+	// methods and identity
+	print(nth(Doc.tags, 2, &d));
+	assert(Doc.tags.at(i) == Doc.tags[1], "equal positions, however written");
+	assert(Doc.scores.entry("ada") == Doc.scores["ada"], "equal entries");
+	assert(Doc.tags[1] != Doc.tags[2], "two positions are disjoint");
+	assert(Doc.rows[1].name.starts_with(Doc.rows[1]), "a path starts with its value step");
+	print(Doc.rows[i].name.name());
+	print(Doc.scores["ada"].name());
+	print(Doc.grid[2].debug());
+}

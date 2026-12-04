@@ -12861,6 +12861,28 @@ fn b691_an_enum_is_a_value_at_every_seam_on_both_backends() {
     );
 }
 
+/// B748: a payload-less plain enum is a value at every seam too — a binding,
+/// an assignment, a field in and out, a list element, a return, a closure
+/// capture, a `mut` parameter, a `mut` capture, a destructure — written through
+/// a `&mut` parameter, a `&mut self` method direct and generic, and a generic
+/// `&mut T`. JS shared the `[index]` array and the whole-value write
+/// (`__replace`) moved every copy; natively each was its own value.
+/// `inference::borrows`' `b748_*` pins hold the JS values per seam.
+#[test]
+fn b748_a_payload_less_enum_is_a_value_at_every_seam_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_payload_less_enum_value_seams.vl"),
+        include_str!("native/payload_less_enum_value_seams.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_payload_less_enum_value_seams.vl"),
+        Verdict::Identical,
+        "a payload-less enum must copy at every value seam on both backends"
+    );
+}
+
 /// B695: a cut inside a surrogate pair rounds to the code point on BOTH
 /// backends — `substring` at every position across `"a😀b"`, `code_at` of each
 /// half, `split("")`, `replace("", ..)` — where JS answered half a pair and the
@@ -13917,8 +13939,9 @@ fn a_deref_of_a_conditional_view_is_identical_on_both_backends() {
 /// A142 S7 S1 (`proposal/store.md`): a derived struct's store builds and wakes
 /// the same on both backends — a nested struct, a whole write that wakes only the
 /// changed spine, a handle write committed along the spine, a write of the value
-/// held, `notify`, a `[reactive(coarse)]` field, a `[reactive(name = "..")]`
-/// projection, an `Option` field through its `Some` (observed, read and patched), a generic
+/// held, `notify`, a `[reactive(coarse)]` field, a field a handle member shadows
+/// (`get`, reached as `user.field(User.get)` since B711 S2b), an `Option` field
+/// through its `Some` (observed, read and patched), a generic
 /// struct, and the slot census through subscribe and dispose.
 #[test]
 fn a142_s7_a_struct_store_builds_and_wakes_the_same_on_both_backends() {
@@ -13936,10 +13959,10 @@ fn a142_s7_a_struct_store_builds_and_wakes_the_same_on_both_backends() {
 }
 
 /// A149 S4: field syntax on store handles reads, writes and subscribes the same
-/// on both backends — `app.address.city` is the projection call, a field named
-/// like a handle internal (`root`, `path`) reads the struct's field, a
-/// `StoreSome` reads through its projections, and a generic struct's
-/// projection is reached by its field name.
+/// on both backends — `app.address.city` is the door's call (B711 S2b:
+/// `app.field(App.address).field(Address.city)`), a field named like a handle
+/// internal (`root`, `path`) reads the struct's field, a `StoreSome` reads
+/// through its door, and a generic struct's field is reached by its name.
 #[test]
 fn a149_s4_field_syntax_reads_and_writes_the_same_on_both_backends() {
     let staged = stage();
@@ -13952,6 +13975,116 @@ fn a149_s4_field_syntax_reads_and_writes_the_same_on_both_backends() {
         compare(&staged, "native_probe_store_field_syntax.vl"),
         Verdict::Identical,
         "field syntax must read and write the same on both backends"
+    );
+}
+
+/// B711 S3c: the store handles' partial door, `reach`, on both backends — field
+/// syntax past a variant step, a payload slot and a map entry reaches the node the
+/// old steps reach (one identity, one slot, the wakes both ways, the liveness), and
+/// a remote page read through the new steps puts the old steps' frames on the
+/// wire, both ways, byte for byte.
+#[test]
+fn b711_s3c_the_partial_door_reads_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_store_partial.vl"),
+        include_str!("native/store_partial.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_store_partial.vl"),
+        Verdict::Identical,
+        "the partial door must read, write, wake and mirror the same on both backends"
+    );
+}
+
+/// B711 S4: `AnyKey<S>` on both backends — `parse` reads back every name a
+/// literal writes and refuses text that names no place; the keys `typed` and
+/// `maybe_typed` answer equal the literals and reach their places (natively the
+/// access walks the root's shape); keys on the wire by step index through both
+/// codecs, the bytes and the hostile decodes the same; stored data by name; a
+/// recursive root, generic code, a `[field_syntax]` door and a store handle;
+/// entries under key types the program declares (a hand-written `Hashable`,
+/// an enum, an `Option`) and a position past the wire's `i32` lane
+/// (`any_keys_entries.vl`); and the corpus program `any-keys.vl`.
+#[test]
+fn b711_s4_any_keys_read_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_any_keys.vl"),
+        include_str!("native/any_keys.vl"),
+    )
+    .expect("write the probe program");
+    std::fs::write(
+        staged.join("native_probe_any_keys_entries.vl"),
+        include_str!("native/any_keys_entries.vl"),
+    )
+    .expect("write the entries probe program");
+    let programs = vec![
+        "native_probe_any_keys.vl",
+        "native_probe_any_keys_entries.vl",
+        "any-keys.vl",
+    ];
+    let verdicts = legs_in_parallel("any-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: `AnyKey`, its typed keys and keys on the wire must read the same on \
+             both backends"
+        );
+    }
+}
+
+/// B711 S5: `Key::fields<S>()`, a struct's field family, on both backends —
+/// each element the literal of its field (natively a literal's projections,
+/// R11), field-wise equality and a debug printer written once over a family at
+/// arity 0, 1, 2 and more and at generic structs' instances, tuple, closure and
+/// recursive fields, the family erased against `AnyKey<S>::all()`, and family
+/// keys through `&mut`, a `[field_syntax]` door and a store handle
+/// (`field_family.vl`); and the corpus program `field-family.vl`.
+#[test]
+fn b711_s5_field_families_read_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_field_family.vl"),
+        include_str!("native/field_family.vl"),
+    )
+    .expect("write the probe program");
+    let programs = vec!["native_probe_field_family.vl", "field-family.vl"];
+    let verdicts = legs_in_parallel("field-family", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: a struct's field family and generic code over it must read the same \
+             on both backends"
+        );
+    }
+}
+
+/// B711 S2b: the store handles' `[field_syntax]` door on both backends — a
+/// chain, a PATH key (one slot, one identity and the same wakes as the chain of
+/// its steps), a `StoreSome` through an enum payload and through an `Option`, a
+/// field a handle member shadows reached by the written call, a generic struct,
+/// and a remote handle's door over a mirrored store, chained, by a path key and
+/// through `assume()` (the wire path one field longer per step).
+#[test]
+fn b711_s2b_the_store_door_reads_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_store_door.vl"),
+        include_str!("native/store_door.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_store_door.vl"),
+        Verdict::Identical,
+        "the store door must read, write and wake the same on both backends"
     );
 }
 
@@ -19374,5 +19507,631 @@ fn b746_a_mirrored_record_with_backed_enum_fields_lands_the_same_on_both_backend
         compare(&staged, "native_probe_store_mirror_backed_enum.vl"),
         Verdict::Identical,
         "a whole-record set over backed-enum fields must land on both backends"
+    );
+}
+
+/// B749/B750: a scalar view read at a condition (`if`, `else if`, `then`, a
+/// `for` loop's, a `match` guard) or as a unary or `&&`/`||` operand — `*`
+/// over a parameter, a local view and a field view, and a `borrows` call
+/// answering `&bool`/`&i32` read through — the same on both backends. JS
+/// tested the call's pair (always true); natively `if flag(&holder)` was
+/// rustc E0308.
+#[test]
+fn b749_a_scalar_view_at_a_condition_reads_the_value_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_scalar_view_conditions.vl"),
+        include_str!("native/scalar_view_conditions.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_scalar_view_conditions.vl"),
+        Verdict::Identical,
+        "a scalar view at a condition or a unary operand must read the value on both backends"
+    );
+}
+
+/// B685: a view fallback beside an `Option<&i32>` whose payload is read out
+/// (`unwrap_or(&0)`, `unwrap_or_else`, `map`, interpolation, a binding), over
+/// `Some` and `None`, the same on both backends. JS printed `0,01`.
+#[test]
+fn b685_a_view_fallback_is_read_out_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_view_fallback_reads.vl"),
+        include_str!("native/view_fallback_reads.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_view_fallback_reads.vl"),
+        Verdict::Identical,
+        "a view fallback must be read out on both backends"
+    );
+}
+
+/// B750: `is` over a `str`-backed enum or a `str` (a view or a value), and an
+/// inline `match &place` over one, build natively and answer what JS answers.
+/// Each was rustc E0308 (`Rc<str>` or `&Rc<str>` against a `&str` literal).
+#[test]
+fn b750_a_str_tested_through_a_view_or_by_is_builds_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_str_view_tests.vl"),
+        include_str!("native/str_view_tests.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_str_view_tests.vl"),
+        Verdict::Identical,
+        "a str tested by `is` or an inline `match &place` must build and agree on both backends"
+    );
+}
+
+/// B753: a view return whose leaf NAMES a place hands back the view of it —
+/// a scalar field passed on, assigned, read with `*` and bound; a readonly one
+/// at every value position; a nested path, a projection of a projection, a
+/// tuple position, a list element, a `*v` leaf; a mid-body `ret`; `if` and
+/// `match` tails over different places; methods; a generic at a struct; the
+/// aggregate field view — the same on both backends. JS returned the scalar's
+/// value where the caller reads a pair (a TypeError at the write); natively
+/// the leaf was a value against the `&mut` signature (rustc E0308).
+#[test]
+fn b753_a_view_return_of_a_named_place_is_its_view_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_view_return_places.vl"),
+        include_str!("native/view_return_places.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_view_return_places.vl"),
+        Verdict::Identical,
+        "a view return's place leaf must hand back its view on both backends"
+    );
+}
+
+/// B758: a GENERIC view return is decided at the instance — `same<T>` at each
+/// scalar pointee and at the aggregates, tail and written `&mut x`, readonly
+/// too; the result read at every value position and returned by value; a
+/// generic reaching into a generic container; a generic calling a generic; a
+/// mid-body `ret`; a generic method; a trait method through a bound; a view
+/// binding of the result; an element and a tuple position lent. JS read the
+/// result by the declared pointee `T` (never a scalar) while the callee handed
+/// back its instance's pair or value: writes were lost and `*` printed the
+/// pair. Natively it was already right.
+#[test]
+fn b758_a_generic_view_return_agrees_at_every_instance_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_generic_view_returns.vl"),
+        include_str!("native/generic_view_returns.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_generic_view_returns.vl"),
+        Verdict::Identical,
+        "a generic view return must hand back, and its caller read, the same view at every instance"
+    );
+}
+
+/// B711 S1b: struct keys natively (R11) — every shape S1a pinned on JS, built
+/// both ways and compared: the places (`s[k]` read, assigned, compound
+/// assigned, written into, lent, over a view and a type-parameter subject,
+/// through a literal and a held key, the generic accessor at scalar and struct
+/// fields, paths, generic structs), the values (stored, captured, passed,
+/// returned, composed, compared, hashed, named, erased, printed, folded in a
+/// `const`, K1-K5), the places the backend lowers its own way (`self`, a
+/// mutating call, a pattern subject, a captured `mut` binding, a `Shared`
+/// cell, a module binding), B760's lifetime as a two-view key accessor meets
+/// it, and the corpus program `struct-keys.vl`.
+#[test]
+fn keys_struct_keys_build_the_same_on_both_backends() {
+    let staged = stage();
+    let mut programs = Vec::new();
+    for (name, program) in [
+        (
+            "native_probe_keys_places.vl",
+            include_str!("native/keys_places.vl"),
+        ),
+        (
+            "native_probe_keys_values.vl",
+            include_str!("native/keys_values.vl"),
+        ),
+        (
+            "native_probe_keys_edges.vl",
+            include_str!("native/keys_edges.vl"),
+        ),
+        (
+            "native_probe_keys_borrowed_lifetime.vl",
+            include_str!("native/keys_borrowed_lifetime.vl"),
+        ),
+    ] {
+        std::fs::write(staged.join(name), program).expect("write the probe program");
+        programs.push(name);
+    }
+    programs.push("struct-keys.vl");
+    let verdicts = legs_in_parallel("keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: struct keys must build and answer the same on both backends"
+        );
+    }
+}
+
+/// B711 S1c (R10): tuple keys natively — every shape the JS pins hold, built
+/// both ways and compared: `t[k]` read, assigned, compound assigned, written
+/// into at a struct element, lent `&` and `&mut`, handed back by the generic
+/// accessor at a scalar and a struct element; a tuple-bounded parameter walked
+/// by its keys and a tuple mapped from the family indexed by them; K2 through
+/// a generic; a captured `mut` tuple, a module binding, a `Shared` cell, a
+/// key held in a struct and in a list; loans into two tuples through held
+/// keys; identity (`==`, `index`, a `HashMap` and a `HashSet` key); a nested
+/// tuple element read and written whole; and `Debug` for every key type (the
+/// struct key's hidden access appears nowhere). The corpus program
+/// `tuple-keys.vl` is the first shape set.
+#[test]
+fn tuple_keys_build_the_same_on_both_backends() {
+    let staged = stage();
+    let mut programs = Vec::new();
+    for (name, program) in [
+        (
+            "native_probe_tuple_keys_generic.vl",
+            include_str!("native/tuple_keys_generic.vl"),
+        ),
+        (
+            "native_probe_tuple_keys_values.vl",
+            include_str!("native/tuple_keys_values.vl"),
+        ),
+        (
+            "native_probe_keys_debug.vl",
+            include_str!("native/keys_debug.vl"),
+        ),
+    ] {
+        std::fs::write(staged.join(name), program).expect("write the probe program");
+        programs.push(name);
+    }
+    programs.push("tuple-keys.vl");
+    let verdicts = legs_in_parallel("tuple-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: tuple keys must build and answer the same on both backends"
+        );
+    }
+}
+
+/// B711 S2a (struct-keys.md §3.5, R6): field syntax through `[field_syntax]`
+/// methods natively — a read is the method call with a key literal argument,
+/// so it builds wherever the call does: a handle answering the field's value,
+/// a `&self` handle over a plain struct, a cursor composing keys with `then`
+/// (read and written, in a list, in a closure, behind a view), and a generic
+/// struct at two instantiations. The corpus program `field-syntax-keys.vl`
+/// is the first shape set.
+#[test]
+fn field_syntax_builds_the_same_on_both_backends() {
+    let staged = stage();
+    let probe = "native_probe_field_syntax_handles.vl";
+    std::fs::write(
+        staged.join(probe),
+        include_str!("native/field_syntax_handles.vl"),
+    )
+    .expect("write the probe program");
+    let mut programs = vec![probe];
+    programs.push("field-syntax-keys.vl");
+    let verdicts = legs_in_parallel("field-syntax", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: field syntax must build and answer the same on both backends"
+        );
+    }
+}
+
+/// M211: a program whose keys are literals only — `Key` never written, a
+/// lower-case struct rooting one, an upper-case binding's field read — builds
+/// and answers the same on both backends with `std::key` loaded on demand.
+#[test]
+fn keys_loaded_on_demand_build_the_same_on_both_backends() {
+    let staged = stage();
+    let probe = "native_probe_key_on_demand.vl";
+    std::fs::write(staged.join(probe), include_str!("native/key_on_demand.vl"))
+        .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, probe),
+        Verdict::Identical,
+        "{probe}: keys loaded on demand must build and answer the same on both backends"
+    );
+}
+
+/// B711 S1c: a call handed two loans into one tuple, one `&mut` and one
+/// through a tuple key (always held in a value), is refused by name natively,
+/// as the struct-key form is: the position is chosen at run time.
+#[test]
+fn tuple_keys_two_loans_into_one_tuple_are_refused_by_name() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_tuple_keys_aliased.vl"),
+        concat!(
+            "import std::tuple::Tuple;\n",
+            "\n",
+            "fun both(x: &mut i32, y: &mut i32) {\n",
+            "\tx += 1;\n",
+            "\ty += 10;\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tmut t = (1, 2);\n",
+            "\tlet (j, k) = t.keys();\n",
+            "\tboth(&mut t[j], &mut t[k]);\n",
+            "\tprint(t);\n",
+            "}\n",
+        ),
+    )
+    .expect("write the aliased probe");
+    match compare(&staged, "native_probe_tuple_keys_aliased.vl") {
+        Verdict::Refused(reason) => assert!(
+            reason.contains("through a tuple key held in a value"),
+            "refused for another reason: {reason}"
+        ),
+        other => panic!("expected a refusal by name, got {other:?}"),
+    }
+}
+
+/// B711 S1b: a key rooted through its module (`model::Task.title`) natively,
+/// its step owned by the declaring file.
+#[test]
+fn keys_a_module_qualified_root_builds_the_same_on_both_backends() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_keys_model.vl"),
+        include_str!("native/keys_model.vl"),
+    )
+    .expect("write the model module");
+    std::fs::write(
+        staged.join("native_probe_keys_module_root.vl"),
+        include_str!("native/keys_module_root.vl"),
+    )
+    .expect("write the probe program");
+    assert_eq!(
+        compare(&staged, "native_probe_keys_module_root.vl"),
+        Verdict::Identical,
+        "a module-qualified key root must build and answer the same on both backends"
+    );
+}
+
+/// B711 S1b, the aliasing decision. Vilan declines exclusivity, so two
+/// writable views into one value through two keys are accepted by the
+/// checker, as two `&mut p.a` are. Natively a key LITERAL is its field
+/// chain, so it is exactly the field form; a key HELD in a value names a place
+/// chosen at run time, so a call handed two loans into one value through one
+/// is refused by name (rustc would refuse the emitted call, E0499) — while
+/// loans into two different values through the same keys build, and a
+/// `&mut` place through a held key beside a by-value read of it settles the
+/// read first.
+#[test]
+fn keys_two_loans_into_one_value_through_a_held_key_are_refused_by_name() {
+    let staged = stage();
+    let shared = concat!(
+        "struct P {\n",
+        "\ta: i32,\n",
+        "\tb: i32,\n",
+        "}\n",
+        "\n",
+        "fun both(x: &mut i32, y: &mut i32) {\n",
+        "\tx += 1;\n",
+        "\ty += 10;\n",
+        "}\n",
+        "\n",
+        "fun take(x: &mut i32, y: i32) {\n",
+        "\tx += y;\n",
+        "}\n",
+        "\n",
+    );
+    std::fs::write(
+        staged.join("native_probe_keys_apart.vl"),
+        format!(
+            "{shared}{}",
+            concat!(
+                "fun main() {\n",
+                "\tmut p = P { a = 1, b = 2 };\n",
+                "\tmut q = P { a = 1, b = 2 };\n",
+                "\tlet j = P.a;\n",
+                "\tlet k = P.b;\n",
+                "\tboth(&mut p[j], &mut q[k]);\n",
+                "\tboth(&mut p[P.a], &mut p[P.b]);\n",
+                "\ttake(&mut p[j], p[j]);\n",
+                "\tprint(p.a + p.b + q.a + q.b);\n",
+                "}\n",
+            )
+        ),
+    )
+    .expect("write the apart probe");
+    std::fs::write(
+        staged.join("native_probe_keys_aliased.vl"),
+        format!(
+            "{shared}{}",
+            concat!(
+                "fun main() {\n",
+                "\tmut p = P { a = 1, b = 2 };\n",
+                "\tlet j = P.a;\n",
+                "\tlet k = P.b;\n",
+                "\tboth(&mut p[j], &mut p[k]);\n",
+                "\tprint(p.a + p.b);\n",
+                "}\n",
+            )
+        ),
+    )
+    .expect("write the aliased probe");
+    assert_eq!(
+        compare(&staged, "native_probe_keys_apart.vl"),
+        Verdict::Identical,
+        "loans into two values, a literal's field chains, and a read beside a held key's loan \
+         must build"
+    );
+    match compare(&staged, "native_probe_keys_aliased.vl") {
+        Verdict::Refused(reason) => assert!(
+            reason.contains("through a struct key held in a value"),
+            "refused for another reason: {reason}"
+        ),
+        other => panic!("expected a refusal by name, got {other:?}"),
+    }
+}
+
+/// B711 S1b, NOT BUILT: two `let` views into one value through two DIFFERENT
+/// keys held in values, both live at once. The field form (`&mut p.a` and
+/// `&mut p.b`) builds, because rustc sees two disjoint fields; a held key's
+/// place is chosen at run time, so rustc refuses the second borrow (E0499) and
+/// the program reads a backend defect. Two live views of the SAME field fail
+/// the same way through fields and through keys alike. Un-ignore when the
+/// emitter refuses this by name or lowers it (a liveness question the call
+/// form above does not need).
+#[test]
+#[ignore = "B711 S1b leaves two live local views through two held keys to rustc (E0499)"]
+fn keys_two_live_views_through_two_held_keys_build() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_keys_live_views.vl"),
+        concat!(
+            "struct P {\n",
+            "\ta: i32,\n",
+            "\tb: i32,\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tmut p = P { a = 1, b = 2 };\n",
+            "\tlet j = P.a;\n",
+            "\tlet k = P.b;\n",
+            "\tlet u = &mut p[j];\n",
+            "\tlet v = &mut p[k];\n",
+            "\tu += 1;\n",
+            "\tv += 10;\n",
+            "\tprint(p.a + p.b);\n",
+            "}\n",
+        ),
+    )
+    .expect("write the probe");
+    assert_eq!(
+        compare(&staged, "native_probe_keys_live_views.vl"),
+        Verdict::Identical
+    );
+}
+
+/// B711 S3a (R11): `MaybeKey` natively — a key's access answers `Option`,
+/// a literal's projections are plain functions with a `match` per variant
+/// step. `maybe_keys_places.vl` reaches places by continuation over every
+/// subject the backend lowers its own way (a binding, a view parameter, a
+/// generic subject, a key the subject holds, a captured `mut` binding, a
+/// `Shared` cell, a module binding), misses included; `maybe_keys_values.vl`
+/// composes and compares keys (`then` across total and partial, `maybe()`,
+/// `some()`, a map key, `starts_with`, names, `Debug`, steps' kinds, keys in
+/// a list and a struct, a generic root and enum, nested variant steps); and
+/// the corpus program `maybe-keys.vl`.
+#[test]
+fn maybe_keys_build_the_same_on_both_backends() {
+    let staged = stage();
+    let mut programs = Vec::new();
+    for (name, program) in [
+        (
+            "native_probe_maybe_keys_places.vl",
+            include_str!("native/maybe_keys_places.vl"),
+        ),
+        (
+            "native_probe_maybe_keys_values.vl",
+            include_str!("native/maybe_keys_values.vl"),
+        ),
+    ] {
+        std::fs::write(staged.join(name), program).expect("write the probe program");
+        programs.push(name);
+    }
+    programs.push("maybe-keys.vl");
+    let verdicts = legs_in_parallel("maybe-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: partial keys must build and answer the same on both backends"
+        );
+    }
+}
+
+/// B711 S3a: partial keys leave nothing live natively. `maybe_keys_leak.vl`
+/// composes a hundred partial keys in a loop (`some()`, then a field past
+/// it) and stores them in a list and a map; at exit none is live.
+#[test]
+fn maybe_keys_composed_partial_keys_leave_nothing_live_natively() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_maybe_keys_leak.vl"),
+        include_str!("native/maybe_keys_leak.vl"),
+    )
+    .expect("write the keyed probe");
+    assert_eq!(
+        compare(&staged, "native_probe_maybe_keys_leak.vl"),
+        Verdict::Identical,
+        "the partial-key probe must answer the same on both backends"
+    );
+    let output = vilan(&staged)
+        .env("VILAN_NATIVE_LEAK_CENSUS", "1")
+        .args([
+            "run",
+            "--backend",
+            "rust",
+            "native_probe_maybe_keys_leak.vl",
+        ])
+        .output()
+        .expect("run the program natively");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "vilan-native: key compositions minted=100 live=0"),
+        "a hundred compositions, none live at exit:\n{stderr}"
+    );
+}
+
+/// B711 S3b (R11): list and map steps natively — a literal holding a value
+/// carries one capturing access (`MaybeAccess::capturing`: two projections
+/// over the position or the entry's hash). `list_map_keys_places.vl`
+/// reaches positions and entries by continuation over every subject the
+/// backend lowers its own way, misses included; `list_map_keys_values.vl`
+/// compares, names and composes them (`at`, `entry`, a struct map key hashed
+/// by its own impl, keys in a table, `const` folds); and the corpus program
+/// `list-map-keys.vl`.
+#[test]
+fn list_map_keys_build_the_same_on_both_backends() {
+    let staged = stage();
+    let mut programs = Vec::new();
+    for (name, program) in [
+        (
+            "native_probe_list_map_keys_places.vl",
+            include_str!("native/list_map_keys_places.vl"),
+        ),
+        (
+            "native_probe_list_map_keys_values.vl",
+            include_str!("native/list_map_keys_values.vl"),
+        ),
+    ] {
+        std::fs::write(staged.join(name), program).expect("write the probe program");
+        programs.push(name);
+    }
+    programs.push("list-map-keys.vl");
+    let verdicts = legs_in_parallel("list-map-keys", programs.clone(), |program, target| {
+        compare_in(&staged, program, target)
+    });
+    for (program, verdict) in programs.iter().zip(verdicts) {
+        assert_eq!(
+            verdict,
+            Verdict::Identical,
+            "{program}: list and map keys must build and answer the same on both backends"
+        );
+    }
+}
+
+/// B711 S3b: value-step keys leave nothing live natively.
+/// `list_map_keys_leak.vl` makes fifty position literals and fifty `entry()`
+/// keys in a loop and stores them in a list and a map; at exit none of the
+/// hundred and fifty capturing accesses and compositions is live.
+#[test]
+fn list_map_keys_value_step_keys_leave_nothing_live_natively() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_list_map_keys_leak.vl"),
+        include_str!("native/list_map_keys_leak.vl"),
+    )
+    .expect("write the keyed probe");
+    assert_eq!(
+        compare(&staged, "native_probe_list_map_keys_leak.vl"),
+        Verdict::Identical,
+        "the value-step probe must answer the same on both backends"
+    );
+    let output = vilan(&staged)
+        .env("VILAN_NATIVE_LEAK_CENSUS", "1")
+        .args([
+            "run",
+            "--backend",
+            "rust",
+            "native_probe_list_map_keys_leak.vl",
+        ])
+        .output()
+        .expect("run the program natively");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "vilan-native: key compositions minted=150 live=0"),
+        "a hundred and fifty, none live at exit:\n{stderr}"
+    );
+}
+
+/// B711 S1b: keys leave nothing live natively. `keys_leak.vl` composes keys
+/// with `then` in a loop and stores them in a list, a struct, a map and a
+/// closure's capture; at exit no composition is live, and its counted cells
+/// are exactly those of its keyless twin.
+#[test]
+fn keys_composed_keys_leave_nothing_live_natively() {
+    let staged = stage();
+    std::fs::write(
+        staged.join("native_probe_keys_leak.vl"),
+        include_str!("native/keys_leak.vl"),
+    )
+    .expect("write the keyed probe");
+    std::fs::write(
+        staged.join("native_probe_keys_leak_twin.vl"),
+        include_str!("native/keys_leak_twin.vl"),
+    )
+    .expect("write the keyless twin");
+    assert_eq!(
+        compare(&staged, "native_probe_keys_leak.vl"),
+        Verdict::Identical,
+        "the keyed probe must answer the same on both backends"
+    );
+    let census = |program: &str| {
+        let output = vilan(&staged)
+            .env("VILAN_NATIVE_LEAK_CENSUS", "1")
+            .args(["run", "--backend", "rust", program])
+            .output()
+            .expect("run the program natively");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let counts = |prefix: &str| {
+            stderr
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .map(|line| {
+                    line[prefix.len()..]
+                        .split(|character: char| !character.is_ascii_digit())
+                        .filter(|piece| !piece.is_empty())
+                        .map(|piece| piece.parse::<u64>().expect("a count"))
+                        .collect::<Vec<_>>()
+                })
+        };
+        (
+            counts("vilan-native: cells minted=")
+                .unwrap_or_else(|| panic!("{program} reported no leak census:\n{stderr}")),
+            counts("vilan-native: key compositions minted="),
+        )
+    };
+    let (cells, compositions) = census("native_probe_keys_leak.vl");
+    let (twin_cells, twin_compositions) = census("native_probe_keys_leak_twin.vl");
+    assert_eq!(cells, twin_cells, "keys add no counted cell");
+    assert_eq!(
+        compositions,
+        Some(vec![100, 0]),
+        "a hundred compositions, none live at exit"
+    );
+    assert_eq!(
+        twin_compositions, None,
+        "a keyless program composes nothing"
     );
 }

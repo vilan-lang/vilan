@@ -2611,6 +2611,10 @@ pub const KNOWN_ATTRIBUTE_MARKERS: &[&str] = &[
     "reactive",
     // native-ui.md §12: an element constructor, `[element] fun row(): Row`.
     "element",
+    // B711 S2a (struct-keys.md §3.5, R6): the handle door, `[field_syntax] fun
+    // at<U>(self, key: Key<T, U>): ..` — `handle.name` reads as
+    // `handle.at(T.name)`.
+    "field_syntax",
 ];
 
 /// Whether `name` is one of [`KNOWN_ATTRIBUTE_MARKERS`]. Mirrors the chumsky
@@ -2632,7 +2636,7 @@ fn is_known_attribute_marker(name: &str) -> bool {
 ///   `[trait_only]` (8), and the retired `[doc(hidden)]` (9), refused where a
 ///   function's prefix reads it;
 /// - fence: `[platform]` (10);
-/// - class: `[resource]` and `[element]` (11).
+/// - class: `[resource]`, `[element]` and `[field_syntax]` (11).
 ///
 /// Ties keep the order they were written in (a `[service]` and a
 /// `[client_service]`, two `[hint]`s). The parser sorts a run into this
@@ -2650,9 +2654,10 @@ pub fn attribute_rank(name: &str) -> u8 {
         "trait_only" => 8,
         "doc" => 9,
         "platform" => 10,
-        // Both are the declaration's CLASS, and no declaration takes both:
-        // `[resource]` labels a type, `[element]` a function.
-        "resource" | "element" => 11,
+        // All three are the declaration's CLASS, and no declaration takes
+        // two: `[resource]` labels a type, `[element]` a free function and
+        // `[field_syntax]` a method.
+        "resource" | "element" | "field_syntax" => 11,
         _ => 0,
     }
 }
@@ -2760,6 +2765,25 @@ const ELEMENT_WITH_PARAMETERS: &str = "an `[element]` function is called by its 
      arguments (`<row>` is `row()`): it may declare no parameters; what varies is set through \
      the methods of what it returns, written as the tag's attributes";
 
+/// B711 S2a: `[field_syntax]` on a free function (see
+/// [`Parser::check_field_syntax_method`]).
+const FIELD_SYNTAX_ON_A_FREE_FUNCTION: &str = "`[field_syntax]` marks the method a handle's \
+     field syntax calls (`handle.name` is `handle.at(T.name)`): it may label only a method in an \
+     `impl`, and a free function has no receiver";
+
+/// `[field_syntax]` on an `external fun`.
+const FIELD_SYNTAX_ON_AN_EXTERNAL: &str = "`[field_syntax]` marks the method a handle's field \
+     syntax calls: it may label only a method with a body, and an `external fun` binds a host \
+     function, which a key cannot be handed to";
+
+/// `[field_syntax]` together with `[element]`.
+const FIELD_SYNTAX_WITH_ELEMENT: &str = "`[field_syntax]` labels a method and `[element]` a free \
+     function: no declaration takes both";
+
+/// `[field_syntax]` where no function is declared.
+const FIELD_SYNTAX_NOT_ON_A_FUNCTION: &str = "`[field_syntax]` marks the method a handle's field \
+     syntax calls (`handle.name` is `handle.at(T.name)`): it may label only a method in an `impl`";
+
 /// `[element]` where no function is declared.
 const ELEMENT_NOT_ON_A_FUNCTION: &str = "`[element]` marks the function a tag calls by name: it \
      may label only a free `fun`";
@@ -2842,7 +2866,8 @@ fn attribute_order_rule(canonical: &str) -> String {
     format!(
         "a declaration's attributes are written in one order — `[derive]` and the other \
          generators, `[deprecated]`, `[internal]`, `[hint]`, `[extern]`, `[must_use]`, `[rpc]`, \
-         `[trait_only]`, `[platform]`, `[resource]` or `[element]`: write `{canonical}`"
+         `[trait_only]`, `[platform]`, `[resource]`, `[element]` or `[field_syntax]`: write \
+         `{canonical}`"
     )
 }
 
@@ -3761,7 +3786,7 @@ impl<'a, 'src> Parser<'a, 'src> {
             // Every link of the chain. Each consumes at least its own leading
             // token, so the loop strictly advances; a following operator is then
             // taken by the arm above, under the refusal already pushed.
-            while matches!(self.parse_one_postfix(), Some(Some(_))) {}
+            while matches!(self.parse_one_postfix(&[]), Some(Some(_))) {}
         }
     }
 
@@ -4661,6 +4686,9 @@ impl<'a, 'src> Parser<'a, 'src> {
             return Some(item);
         }
         if let Some(item) = self.attempt(Self::parse_misplaced_element) {
+            return Some(item);
+        }
+        if let Some(item) = self.attempt(Self::parse_misplaced_field_syntax) {
             return Some(item);
         }
         if let Some(item) = self.attempt(Self::parse_impl) {
@@ -6032,7 +6060,7 @@ impl<'a, 'src> Parser<'a, 'src> {
         let mut postfixes: Vec<(Postfix<'src>, Span)> = Vec::new();
         loop {
             let start = self.position;
-            match self.parse_one_postfix()? {
+            match self.parse_one_postfix(&postfixes)? {
                 Some(postfix) => postfixes.push((postfix, self.span_from(start))),
                 None => break,
             }
@@ -6040,10 +6068,50 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some(group_postfixes(base, postfixes))
     }
 
+    /// B711 S3a: `::Variant` and its optional payload position (`.0`) after a
+    /// member — the cursor on the `::`. The name must start on the `::`'s
+    /// line (E142's rule); a missing one is the half-typed `Doc.title::`, kept
+    /// as an empty name so the subject still analyzes (completion offers the
+    /// variants there) and the analysis says what is missing.
+    fn parse_key_variant_step(&mut self) -> Spanned<Node<'src>> {
+        let start = self.position;
+        self.bump(); // `::`
+        let name_start = self.position;
+        let name = if self.separator_crosses_a_line() {
+            None
+        } else {
+            self.eat_member_name()
+        };
+        let Some(name) = name else {
+            let at = self.span_from(start);
+            let end = Span::from(at.end..at.end);
+            return (Node::KeyVariant(("", end), None), at);
+        };
+        let name = (name, self.span_from(name_start));
+        // `.0` straight after the variant is its payload position, folded into
+        // the step: one number, against its dot, no fraction and no suffix.
+        let mut position = None;
+        if self.peek_is_ctrl('.')
+            && let Some((Token::Number(whole, None, None), number_span)) =
+                self.tokens.get(self.position + 1)
+            && self.tokens[self.position].1.end == number_span.start
+        {
+            let whole = *whole;
+            let number_span = *number_span;
+            self.bump();
+            self.bump();
+            position = Some((whole, number_span));
+        }
+        (Node::KeyVariant(name, position), self.span_from(start))
+    }
+
     /// One postfix suffix, or `Some(None)` when none starts here (stop the loop).
     /// The outer `Option` is the clean-or-decline signal (a required inner element
     /// failed); the inner `Option` distinguishes "no postfix here".
-    fn parse_one_postfix(&mut self) -> Option<Option<Postfix<'src>>> {
+    fn parse_one_postfix(
+        &mut self,
+        before: &[(Postfix<'src>, Span)],
+    ) -> Option<Option<Postfix<'src>>> {
         // `.member` — with the mid-edit recovery to an `Error` member (silent at
         // parse; the receiver still analyzes, for LSP completion).
         if self.peek_is_ctrl('.') {
@@ -6102,6 +6170,27 @@ impl<'a, 'src> Parser<'a, 'src> {
         // with a name `as` is still reported as the missing `;`.
         if self.peek_is_word("as") && self.type_can_start_at(1) {
             return Some(self.attempt(Self::parse_ascription).map(Postfix::Ascribe));
+        }
+        // B711 S3a: `Doc.title::Some`, `Doc.shape::Rect.0` — a variant step
+        // of a key literal. `::` after a postfix is no form anything else
+        // reads (a `::` path is the BASE's, before any postfix), so the step
+        // is admitted only after a member (`.name`, `.0`), another variant
+        // step or a subscript (B711 S3b: `Doc.rows[i]::Some`, a value step
+        // then a variant step), and name resolution decides whether the
+        // chain is a key. Asked last, so a chain that ends anywhere else pays
+        // nothing for it.
+        if matches!(
+            before.last(),
+            Some((
+                Postfix::Member((
+                    Node::Accessor(_) | Node::Number(_, None, None) | Node::KeyVariant(..),
+                    _
+                )) | Postfix::Index(_),
+                _
+            ))
+        ) && self.peek_is_op("::")
+        {
+            return Some(Some(Postfix::Member(self.parse_key_variant_step())));
         }
         Some(None)
     }
@@ -9791,6 +9880,9 @@ impl<'a, 'src> Parser<'a, 'src> {
         let element_start = self.position;
         let element = self.eat_marker_attribute("element");
         let element_span = self.span_from(element_start);
+        let field_syntax_start = self.position;
+        let field_syntax = self.eat_marker_attribute("field_syntax");
+        let field_syntax_span = self.span_from(field_syntax_start);
         let is_async = self.eat(&Token::Async);
         let external = self.eat(&Token::External);
         self.expect(&Token::Fun)?;
@@ -9847,6 +9939,9 @@ impl<'a, 'src> Parser<'a, 'src> {
         self.reject_misplaced_spread(&parameters.0);
         if element {
             self.check_element_constructor(element_span, external, &parameters);
+        }
+        if field_syntax {
+            self.check_field_syntax_method(field_syntax_span, element, external);
         }
         // B520: `fun f() -> T` reads as `fun f(): T`, refused at the arrow.
         let mut return_type = if self.eat_op(":") || self.eat_foreign_arrow(ForeignSpelling::Arrow)
@@ -10003,6 +10098,7 @@ impl<'a, 'src> Parser<'a, 'src> {
                 rpc,
                 trait_only,
                 element,
+                field_syntax,
                 platform_fence,
                 generic_parameters,
                 parameters,
@@ -10043,6 +10139,29 @@ impl<'a, 'src> Parser<'a, 'src> {
         };
         self.errors.push(ParseError {
             span,
+            reason,
+            context: Vec::new(),
+            hint: None,
+        });
+    }
+
+    /// B711 S2a: where a `[field_syntax]` method may be declared, as far as
+    /// the parser can tell — a `fun` in an item list (an `impl` or a `trait`;
+    /// which one, and the signature, are the analyzer's to check, since a
+    /// trait's method is refused there with the reason), with a body. Each
+    /// refusal is reported and the declaration still parses.
+    fn check_field_syntax_method(&mut self, attribute: Span, element: bool, external: bool) {
+        let reason = if element {
+            ParseErrorReason::Rule(FIELD_SYNTAX_WITH_ELEMENT)
+        } else if !self.in_member_body {
+            ParseErrorReason::Rule(FIELD_SYNTAX_ON_A_FREE_FUNCTION)
+        } else if external {
+            ParseErrorReason::Rule(FIELD_SYNTAX_ON_AN_EXTERNAL)
+        } else {
+            return;
+        };
+        self.errors.push(ParseError {
+            span: attribute,
             reason,
             context: Vec::new(),
             hint: None,
@@ -11854,6 +11973,12 @@ impl<'a, 'src> Parser<'a, 'src> {
     }
 
     fn eat_marker_attribute(&mut self, marker: &str) -> bool {
+        // The common case, no attribute at all, answers without opening a
+        // backtrack: `expect_ctrl('[')` records nothing when it fails, so the
+        // answer and the parser's state are the attempt's.
+        if !self.peek_is_ctrl('[') {
+            return false;
+        }
         self.attempt(|parser| {
             parser.expect_ctrl('[')?;
             if parser.peek() != Some(&Token::Ident(marker)) {
@@ -12335,6 +12460,23 @@ impl<'a, 'src> Parser<'a, 'src> {
         Some((Node::Error, span))
     }
 
+    /// B711 S2a: `[field_syntax]` NOT followed by a function — the
+    /// misplaced-attribute steer, as [`Parser::parse_misplaced_element`].
+    fn parse_misplaced_field_syntax(&mut self) -> Option<Spanned<Node<'src>>> {
+        let start = self.position;
+        if !self.eat_marker_attribute("field_syntax") {
+            return None;
+        }
+        let span = self.span_from(start);
+        self.errors.push(ParseError {
+            span,
+            reason: ParseErrorReason::Rule(FIELD_SYNTAX_NOT_ON_A_FUNCTION),
+            context: Vec::new(),
+            hint: None,
+        });
+        Some((Node::Error, span))
+    }
+
     /// The `[resource]` kind of a struct or an enum (B413), or `false`. The
     /// RETIRED keyword spelling — `resource` as a word right before `struct`,
     /// `external` or `enum`, which only a declaration can be — is taken too, as
@@ -12561,6 +12703,107 @@ mod tests {
                 "the refusal must say who refused, got: {refusal}"
             );
         }
+    }
+
+    /// B711 S3a: a key's variant step is the MEMBER of its access —
+    /// `Doc.title::Some` is `MemberAccessor(Doc.title, KeyVariant(Some))` —
+    /// its payload position folds into the step, and steps continue past it.
+    #[test]
+    fn a_key_variant_step_is_a_member_with_its_position_folded_in() {
+        let variant = |node: &Spanned<Node<'_>>| match &node.0 {
+            Node::MemberAccessor(subject, member) => match &member.0 {
+                Node::KeyVariant((name, _), position) => Some((
+                    matches!(subject.0, Node::MemberAccessor(..)),
+                    name.to_string(),
+                    position.map(|(digits, _)| digits.to_string()),
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let title = expr("Doc.title::Some");
+        let (subject, name, position) = variant(&title).expect("a variant step");
+        assert!(subject, "the step's subject is the field access");
+        assert_eq!((name.as_str(), position), ("Some", None));
+        let width = expr("Doc.shape::Rect.0");
+        let (_, name, position) = variant(&width).expect("a variant step");
+        assert_eq!((name.as_str(), position.as_deref()), ("Rect", Some("0")));
+        // Steps continue: a field, and another variant step.
+        let name = expr("Doc.owner::Some.name");
+        let Node::MemberAccessor(inner, member) = &name.0 else {
+            panic!("a member after the step: {name:?}");
+        };
+        assert!(matches!(member.0, Node::Accessor("name")));
+        assert!(variant(inner).is_some(), "{inner:?}");
+        let twice = expr("Doc.depth::Some::Some");
+        let Node::MemberAccessor(inner, _) = &twice.0 else {
+            panic!("{twice:?}");
+        };
+        assert!(variant(inner).is_some() && variant(&twice).is_some());
+        let after_position = expr("Doc.shape::Rect.1::Some");
+        assert!(variant(&after_position).is_some());
+    }
+
+    /// B711 S3b: a variant step follows a value step's subscript —
+    /// `Doc.rows[i]::Some` is `MemberAccessor(Index(Doc.rows, i), KeyVariant)`
+    /// — and a subscript follows a variant step.
+    #[test]
+    fn a_key_variant_step_follows_a_subscript() {
+        let parsed = expr("Doc.rows[i]::Some");
+        let Node::MemberAccessor(subject, member) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::Index(..)), "{subject:?}");
+        assert!(
+            matches!(member.0, Node::KeyVariant(("Some", _), None)),
+            "{member:?}"
+        );
+        let parsed = expr("Doc.maybe::Some[0]");
+        let Node::Index(subject, _) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(matches!(subject.0, Node::MemberAccessor(..)), "{subject:?}");
+    }
+
+    /// A `::` path is the BASE's, before any postfix, and stays a path; `::`
+    /// after a postfix that is no member is no step; a half-typed step keeps
+    /// an empty name, and a name on the next line is not taken.
+    #[test]
+    fn a_key_variant_step_follows_only_a_member() {
+        assert!(matches!(expr("a::b::C").0, Node::StaticAccessor(..)));
+        assert!(matches!(
+            expr("Shape::Rect.0").0,
+            Node::MemberAccessor(ref subject, ref member)
+                if matches!(subject.0, Node::StaticAccessor(..)) && matches!(member.0, Node::Number(..))
+        ));
+        let source = "f()::Some";
+        let (mut tokens, _) = lexing::tokenize(source);
+        let count = tokens.len();
+        let mut parser = Parser::new(&mut tokens, source, false);
+        let parsed = parser.parse_expression();
+        assert!(
+            parsed.is_none() || parser.position < count,
+            "`::` after a call is no step: {parsed:?}"
+        );
+        let half = expr("Doc.title::");
+        let Node::MemberAccessor(_, member) = &half.0 else {
+            panic!("{half:?}");
+        };
+        assert!(
+            matches!(member.0, Node::KeyVariant(("", _), None)),
+            "{member:?}"
+        );
+        let source = "Doc.title::\nSome";
+        let (mut tokens, _) = lexing::tokenize(source);
+        let mut parser = Parser::new(&mut tokens, source, false);
+        let parsed = parser.parse_expression().expect("the half-typed step");
+        let Node::MemberAccessor(_, member) = &parsed.0 else {
+            panic!("{parsed:?}");
+        };
+        assert!(
+            matches!(member.0, Node::KeyVariant(("", _), None)),
+            "the next line's name is not taken: {member:?}"
+        );
     }
 
     /// Parse `source` as a bare expression, asserting a clean full-consumption

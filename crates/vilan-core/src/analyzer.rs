@@ -748,6 +748,17 @@ const AUTO_WHERE_NOTHING_IS_INFERRED: &str = "`auto` writes a type the toolchain
      or `mut` binding, or an ascription (`as auto T`) — nothing is inferred here, so write \
      the type";
 
+/// B711 S2a: `[field_syntax]` on a trait's method declaration.
+const FIELD_SYNTAX_IN_A_TRAIT: &str = "`[field_syntax]` marks the method a handle's field syntax \
+     calls, and field syntax reads through a concrete receiver's own surface: it may label a \
+     method of an inherent `impl`, not a trait's (a receiver known by a bound or as `dyn` has no \
+     fields to read through)";
+
+/// B711 S2a: `[field_syntax]` on a method of a trait impl.
+const FIELD_SYNTAX_IN_A_TRAIT_IMPL: &str = "`[field_syntax]` marks the method a handle's field \
+     syntax calls: it may label a method of an inherent `impl`, not one that implements a trait \
+     (declare the method in an `impl` without `with`)";
+
 /// B570 §2: a trait member's or an `external`'s return is not inferred — the
 /// trait, or the host, fixes it.
 const AUTO_WHERE_THE_RETURN_IS_FIXED: &str = "`auto` writes a return the toolchain infers, \
@@ -821,6 +832,84 @@ fn primed_binder_name(name: &str) -> &'static str {
     leaked
 }
 
+/// One step of a key literal ([`Expr::Key`], B711).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum KeyLiteralStep {
+    /// A struct's field: the struct that DECLARES it, and its position there.
+    Field(Id, usize),
+    /// A variant's payload slot (S3a, `::Rect.0`): the enum that declares the
+    /// variant, the variant's position, and the slot's. It may miss at run
+    /// time, so a path holding one is a `MaybeKey`.
+    Variant(Id, usize, usize),
+    /// A list's or a fixed array's POSITION (S3b, `Doc.tags[i]`, R5): the
+    /// bracket's entity, a `usize` evaluated where the literal is written and
+    /// held by the key. It misses past the end.
+    Position(Id),
+    /// A map's ENTRY (S3b, `Doc.scores[name]`, R5): the entity of the entry
+    /// key's `Hash` — the `hash()` call the analyzer mints on the bracket
+    /// ([`Analyzer::key_entry_hashes`]), evaluated where the literal is
+    /// written. The key holds the hash, which is the step's identity and what
+    /// the map is looked up by. It misses where the map holds no such key.
+    Entry(Id),
+}
+
+impl KeyLiteralStep {
+    /// The declaration the step belongs to: a struct, or an enum. A value
+    /// step belongs to no declaration.
+    pub fn owner(self) -> Option<Id> {
+        match self {
+            KeyLiteralStep::Field(owner, _) | KeyLiteralStep::Variant(owner, ..) => Some(owner),
+            KeyLiteralStep::Position(_) | KeyLiteralStep::Entry(_) => None,
+        }
+    }
+
+    /// The field's position for a field step.
+    pub fn field(self) -> Option<(Id, usize)> {
+        match self {
+            KeyLiteralStep::Field(owner, index) => Some((owner, index)),
+            _ => None,
+        }
+    }
+
+    /// Whether the place may be missing at run time.
+    pub fn is_partial(self) -> bool {
+        !matches!(self, KeyLiteralStep::Field(..))
+    }
+
+    /// The entity a value step evaluates where the literal is written: a
+    /// position's bracket, an entry's hash. `None` for a field or a variant
+    /// step, which hold nothing.
+    pub fn operand(self) -> Option<Id> {
+        match self {
+            KeyLiteralStep::Position(operand) | KeyLiteralStep::Entry(operand) => Some(operand),
+            KeyLiteralStep::Field(..) | KeyLiteralStep::Variant(..) => None,
+        }
+    }
+
+    /// The step with its operand forgotten: what two literals of one SHAPE
+    /// share (`Doc.tags[i]` and `Doc.tags[j]`), so an emitter can write one
+    /// accessor for both.
+    pub fn shape(self) -> KeyLiteralStep {
+        match self {
+            KeyLiteralStep::Position(_) => KeyLiteralStep::Position(Id(0)),
+            KeyLiteralStep::Entry(_) => KeyLiteralStep::Entry(Id(0)),
+            step => step,
+        }
+    }
+}
+
+/// Whether a key literal's steps make a `MaybeKey` (any step may miss).
+pub fn key_steps_are_partial(steps: &[KeyLiteralStep]) -> bool {
+    steps.iter().any(|step| step.is_partial())
+}
+
+/// B711 S3b: the entities a key literal evaluates where it is written, in
+/// step order — its value steps' operands. Empty for a literal of field and
+/// variant steps alone, which is a constant.
+pub fn key_operands(steps: &[KeyLiteralStep]) -> impl Iterator<Item = Id> + '_ {
+    steps.iter().filter_map(|step| step.operand())
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(bound(deserialize = "'de: 'static"))]
 pub enum Expr<'src> {
@@ -861,8 +950,16 @@ pub enum Expr<'src> {
     ExternalFunction(Id),
     Field(Id, Id, usize),
     // `subject[index]` — a `List` element place: subject and index expr ids. Its
-    // type is the list's element type (resolved like a field accessor).
+    // type is the list's element type (resolved like a field accessor). Also a
+    // struct field reached through a KEY (`s[k]`, B711): the same place shape
+    // rooted at the subject, told apart by `Program::key_subscripts`.
     Index(Id, Id),
+    /// A key literal (B711, `proposal/struct-keys.md`): `Task.meta.owner` as a
+    /// `Key<Task, str>`, `Doc.shape::Rect.0` as a `MaybeKey<Doc, f64>` (S3a).
+    /// Its steps, root first ([`KeyLiteralStep`]). A constant: it has no
+    /// operand to evaluate, and every emitter builds `std::key`'s layout from
+    /// the steps.
+    Key(Vec<KeyLiteralStep>),
     // A loop: the optional condition and the body (statements, trailing expr).
     For(Option<Id>, (Vec<Id>, Id)),
     // `for item in iterable` — the iterable, the optional element binding (None
@@ -1512,6 +1609,9 @@ pub struct Function<'src> {
     /// reachable only through a trait bound, never on a concrete type's own
     /// surface (`proposal/transport-rpc.md` §3.2).
     pub trait_only: bool,
+    /// Declared `[field_syntax]` (B711 S2a, struct-keys.md §3.5, R6): the
+    /// method a handle's field syntax calls (`crate::field_syntax`).
+    pub field_syntax: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3621,6 +3721,17 @@ pub struct FieldAccessorConstraint<'src> {
     pub id: Id,
     pub subject_id: Id,
     pub member_name: &'src str,
+    /// B711 S3a: `Some` when the member is a key's VARIANT step
+    /// (`::Some`, `::Rect.0`) — `member_name` is then the variant's name.
+    pub variant: Option<KeyVariantWritten<'src>>,
+}
+
+/// B711 S3a: a variant step as written after its `::` name: its payload
+/// position, when one was written (`.0`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "'de: 'static"))]
+pub struct KeyVariantWritten<'src> {
+    pub position: Option<(&'src str, Span)>,
 }
 
 /// A deferred type-inference task, resolved by `Analyzer::try_resolve`. This is
@@ -4206,6 +4317,20 @@ struct GuardContinuation<'src> {
     /// else set, which with no `else` has the continuation for a home — and
     /// for R15 what it binds by being TRUE.
     captures: Vec<(&'src str, Id, usize)>,
+}
+
+/// B753: whether an expression NAMES a place — a binding, a field or tuple
+/// position, an element, a `*v` — so that, as a view return's leaf, it is the
+/// view of that place (`Analyzer::walk_view_return_leaf`).
+fn names_a_place(node: &Node<'_>) -> bool {
+    match node {
+        Node::Accessor(_) | Node::Index(..) | Node::Dereference(_) => true,
+        Node::MemberAccessor(_, member) => matches!(
+            crate::node::unmark_head_link(member).0.0,
+            Node::Accessor(_) | Node::Number(..)
+        ),
+        _ => false,
+    }
 }
 
 /// Whether a node is part of an `if` condition's BOOLEAN SPINE — the operators
@@ -5470,6 +5595,14 @@ pub struct Analyzer<'src> {
     prelude_seeds: Vec<(Id, String, SourceId)>,
     /// What the ENTRY file's prelude bound, for `Program::prelude_bindings`.
     prelude_entry_bindings: Vec<Id>,
+    /// M211: the ambient names a prelude publishes whose on-demand module this
+    /// program did not load (`Key`, when nothing needs `std::key`), by the
+    /// prelude's scope — dropped from `prelude_exports` when its re-export is
+    /// deferred, so a glob of the prelude is ready without them.
+    prelude_deferred: HashMap<Id, Vec<&'src str>>,
+    /// M211: the deferred names of the ENTRY file's prelude, for
+    /// `Program::prelude_deferred_names` (completion offers them).
+    prelude_entry_deferred: Vec<&'src str>,
     /// The scope the entry file resolves in, so `seed_preludes` knows which of
     /// its seeds is the one Organize Imports acts on.
     prelude_entry_scope: Option<Id>,
@@ -5478,13 +5611,34 @@ pub struct Analyzer<'src> {
     // The built-in `std` structs that back scalar primitives, keyed by name
     // (`i32`, `str`, ...). Used to type literals and resolve primitive names.
     primitive_struct_ids: HashMap<&'static str, Id>,
-    // A149 S4: std's store handles (`Store`, `StoreSome`), when
-    // `std::reactive::store_core` loaded — the receivers field syntax reads
-    // through (`crate::field_syntax`).
-    field_syntax_handles: Vec<Id>,
-    // A149 S4: the member reads field syntax turned into projection calls
-    // (`app.user`), so an assignment to one is told how a handle is written.
-    field_syntax_reads: HashSet<Id>,
+    // B711 S2a: the `[field_syntax]` methods of inherent impls, each as
+    // (implementation index, member id) — what the keyed reading of
+    // `crate::field_syntax` consults. Empty for a program that declares none.
+    field_syntax_methods: Vec<(usize, Id)>,
+    // B711 S2a: the `[field_syntax]` functions an impl body's walk met, banked
+    // until the block registers (the walk knows the function, the block its
+    // member).
+    field_syntax_pending: Vec<Id>,
+    // B711 S2a: the member reads field syntax turned into a call, each with
+    // the field it reads (its struct and index) — both readings, the store
+    // projection and the keyed call — so the editor's references, rename,
+    // hover and definition treat the member as the field it names.
+    field_syntax_fields: HashMap<Id, (Id, usize)>,
+    // B711 S2a: the reads of the KEYED reading, each with the key literal the
+    // walk minted as its argument. The literal was not written, so the editor
+    // lists no reference for it; an assignment to the read is told it is a
+    // call's value.
+    field_syntax_keyed: HashMap<Id, Id>,
+    // B711 S3c: the member reads (and variant steps) that a variant step or
+    // a subscript follows — `app.owner` in `app.owner::Some`, `app.scores` in
+    // `app.scores["ada"]` — recorded when the walk meets the step, so the
+    // read can FOLD into the partial door's key rather than call the total
+    // door ([`Self::read_field_through_key`]).
+    field_syntax_step_subjects: HashSet<Id>,
+    // B711 S3c: the reads folded so far, each a key literal's path waiting
+    // for its partial step: the receiver the chain calls the partial door
+    // on, and the door's name.
+    field_syntax_folds: HashMap<Id, (Id, &'src str)>,
     // The source-defined `enum bool` (from `std/boolean.vl`), captured after the
     // module loads. `bool` literals, comparisons, and `is` tests all type as
     // this enum; the transformer lowers it to a native JS boolean.
@@ -5532,6 +5686,21 @@ pub struct Analyzer<'src> {
     // `Program`, because the re-read is also a second walk of the target's
     // SUBSCRIPT and the emission has to evaluate that only once (B105).
     compound_reread_ids: HashSet<Id>,
+    // B711: a bare name written as the subject of a member access (`Task` in
+    // `Task.title`), which may name a struct TYPE and so root a key literal.
+    // Asked when the name resolves: one that names a struct is no value error
+    // there, and its member access becomes the key (`resolve_key_step`).
+    key_root_uses: HashSet<Id>,
+    // B711: the subscripts that reach a struct field through a key (`s[k]`),
+    // an `Expr::Index` each. Published on `Program` as `key_subscripts`: every
+    // place analysis reads them as the element place they share a shape with,
+    // and each emitter walks the key's steps instead of indexing a list.
+    key_subscript_ids: HashSet<Id>,
+    // B711 S1c: the key subscripts whose key is a `TupleKey` (`t[k]` over a
+    // tuple family), by the INDEX expression, to the subscript. Every one is
+    // also in `key_subscript_ids`: a tuple key is always held in a value, so
+    // to the place analyses `t[k]` is "possibly any position of `t`".
+    tuple_key_subscripts: HashMap<Id, Id>,
     // Literal-element diagnostics already emitted (keyed by the offending item's
     // expr id, or the literal's own id for a count mismatch). These checks run
     // inside type INFERENCE, which the constraint fixpoint may re-run after a
@@ -5583,6 +5752,16 @@ pub struct Analyzer<'src> {
     // to an error entity without a second (misleading) message.
     #[serde(skip)]
     macro_failed_sites: HashSet<usize>,
+    /// B753: the return LEAVES of the function bodies being walked whose
+    /// declared return is a view (`&T` / `&mut T`), keyed by the leaf node's
+    /// address, each with the view's writability. A leaf that names a place
+    /// (`t.title`, `xs[0]`, `*v`, a binding) walks as the view of that place
+    /// the signature says it is — exactly the `&[mut] place` it abbreviates
+    /// (spec memory.md §6.5) — so every check and both emitters see one
+    /// spelling. Filled for a body's tail and each `ret` value just before
+    /// that node is walked; an entry is consumed when its node is.
+    #[serde(skip)]
+    view_return_leaves: HashMap<usize, bool>,
     // Scopes that are a module's top level: the entry file's global scope, each
     // loaded file's namespace scope, and every `mod { .. }` body. `export` is
     // legal exactly in these (a block-scoped `import` is not exportable, H2).
@@ -6709,6 +6888,27 @@ pub struct Analyzer<'src> {
     // `map`'s desugar keys on the trait, the key's family rule on the struct.
     tuple_trait_id: Option<Id>,
     tuple_key_struct_id: Option<Id>,
+    // B711: `std::key`'s `Key<S, F>`, by identity — the type of a key literal
+    // and of the index a struct subscript takes.
+    key_struct_id: Option<Id>,
+    /// B711 S3a: `std::key::MaybeKey`, when the module loaded.
+    maybe_key_struct_id: Option<Id>,
+    /// B711 S3a: the total key literals over a non-generic root whose type
+    /// waits for the expectation they land in (a `Key`, or a `MaybeKey`
+    /// where one is expected); `settle_key_literal_types` types the rest.
+    unsettled_key_literals: Vec<Id>,
+    /// B711 S3b: each map entry step's minted `hash()` call ([`KeyLiteralStep::Entry`]),
+    /// by its entity, to the bracket it hashes. Generated code: the call is
+    /// exempt from the trait-scope rule, since the author wrote no `hash()`.
+    key_entry_hashes: HashMap<Id, Id>,
+    /// B711 S5: the static accessors `Key::fields` that name a struct's field
+    /// family — the call they subject becomes the tuple of the struct's keys
+    /// ([`Analyzer::resolve_key_family_call`]).
+    key_family_accessors: HashSet<Id>,
+    /// B711 S5: the key literals a field family minted as its elements. No
+    /// source wrote them (they carry the call's span and no member span), so
+    /// the editor lists no reference for them ([`Program::key_family_elements`]).
+    key_family_elements: HashSet<Id>,
     /// The std `Callable` marker (B340), resolved by identity from
     /// `std::operators` after loading. `x(args)` on a receiver whose type
     /// implements it resolves as the method `call`; keyed on the real std
@@ -8475,12 +8675,18 @@ impl<'src> Analyzer<'src> {
             prelude_exports: HashMap::default(),
             prelude_seeds: Vec::new(),
             prelude_entry_bindings: Vec::new(),
+            prelude_deferred: HashMap::default(),
+            prelude_entry_deferred: Vec::new(),
             prelude_entry_scope: None,
             modules: IndexMap::default(),
             parameters: IndexMap::default(),
             primitive_struct_ids: HashMap::default(),
-            field_syntax_handles: Vec::new(),
-            field_syntax_reads: HashSet::default(),
+            field_syntax_methods: Vec::new(),
+            field_syntax_pending: Vec::new(),
+            field_syntax_fields: HashMap::default(),
+            field_syntax_keyed: HashMap::default(),
+            field_syntax_step_subjects: HashSet::default(),
+            field_syntax_folds: HashMap::default(),
             bool_enum_id: None,
             list_element_slots: HashMap::default(),
             variant_use_holes: HashMap::default(),
@@ -8490,6 +8696,9 @@ impl<'src> Analyzer<'src> {
             pinned_diagnostic_anchors: Vec::new(),
             prepped_assignments: Vec::new(),
             compound_reread_ids: HashSet::default(),
+            key_root_uses: HashSet::default(),
+            key_subscript_ids: HashSet::default(),
+            tuple_key_subscripts: HashMap::default(),
             reported_literal_errors: HashSet::default(),
             binding_annotation_view: HashMap::default(),
             prepped_imports: Vec::new(),
@@ -8502,6 +8711,7 @@ impl<'src> Analyzer<'src> {
             tier_oracle: None,
             macro_expression_expansions: HashMap::default(),
             macro_failed_sites: HashSet::default(),
+            view_return_leaves: HashMap::default(),
             module_scope_ids: HashSet::default(),
             entry_scope_id: None,
             prepped_locals: Vec::new(),
@@ -8720,6 +8930,12 @@ impl<'src> Analyzer<'src> {
             try_trait_id: None,
             tuple_trait_id: None,
             tuple_key_struct_id: None,
+            key_struct_id: None,
+            maybe_key_struct_id: None,
+            unsettled_key_literals: Vec::new(),
+            key_entry_hashes: HashMap::default(),
+            key_family_accessors: HashSet::default(),
+            key_family_elements: HashSet::default(),
             lift_trait_id: None,
             callable_trait_id: None,
             hmr_stash_fn_id: None,
@@ -9700,10 +9916,11 @@ impl<'src> Analyzer<'src> {
         // diagnostic to find. The slots the skipped questions would have
         // minted are not minted: no reader depends on a post-settle
         // `TypeId`'s VALUE (the census in the S2a entry of the CHANGELOG).
-        // M110 S7: MODULE grain, deliberately — a re-walked file's items keep
-        // their sites live (`item_records`: the question names the callee's
-        // constraint slot, and the hot set's own impls are the late impls the
-        // record's guard would ask of). M143 (S7b): the live modules' sites
+        // M110 S7 kept a re-walked file's sites at MODULE grain (the question
+        // names the callee's constraint slot, and the hot set's own impls are
+        // the late impls a record's guard would ask of); M208 serves them at
+        // item grain below, under an epoch over those late declarations
+        // rather than a per-question guard. M143 (S7b): the live modules' sites
         // are WALKED (`live_module_entries`) rather than every recorded site
         // of the program asked; the reused modules whose audit must re-run
         // (`bound_recompute_ranges`: a late impl answers one of their
@@ -9720,6 +9937,12 @@ impl<'src> Analyzer<'src> {
                     recorded.push((id, substitution.clone()));
                 }
             }
+        }
+        // M208: ITEM grain for a re-walked file — the sites of a served item
+        // whose record was clean under this analysis's late-declaration
+        // epoch are not asked (`item_records.rs`: `ItemRecord::bound_clean`).
+        if self.serves_bound_sites() {
+            recorded.retain(|(call_id, _)| !self.bound_site_served(*call_id));
         }
         let checked = recorded.len() as u64;
         let served = (self.method_call_substitution.len() as u64).saturating_sub(checked);
@@ -9783,6 +10006,7 @@ impl<'src> Analyzer<'src> {
             // the whole struct's span, about a call the author never wrote —
             // is E104's covered set doing nothing for anyone.
             if self.call_covered_by_expose_refusal(call_id) {
+                self.note_bound_site_unclean(call_id);
                 continue;
             }
             for (&constraint_id, &value_type_id) in &substitution {
@@ -9815,6 +10039,7 @@ impl<'src> Analyzer<'src> {
                         .expose_refused_elements
                         .contains(&self.pretty_print_type(&value_type, &HashMap::default()))
                 {
+                    self.note_bound_site_unclean(call_id);
                     continue;
                 }
                 if let Some(requirement) = tuple_requirement {
@@ -9926,6 +10151,7 @@ impl<'src> Analyzer<'src> {
                         && self.source_of_id(call_id) == Some(DERIVED_SOURCE)
                         && self.expose_refused_key_bounds.contains(&trait_label)
                     {
+                        self.note_bound_site_unclean(call_id);
                         continue;
                     }
                     let type_label = self.pretty_print_type(&value_type, &HashMap::default());
@@ -9946,6 +10172,7 @@ impl<'src> Analyzer<'src> {
                             .rpc_refused_wire_types
                             .contains(&without_spaces(&type_label))
                     {
+                        self.note_bound_site_unclean(call_id);
                         continue;
                     }
                     // B319's half of the same stand-down: a keyed handle's KEY
@@ -9962,6 +10189,7 @@ impl<'src> Analyzer<'src> {
                             .rpc_refused_key_types
                             .contains(&without_spaces(&type_label))
                     {
+                        self.note_bound_site_unclean(call_id);
                         continue;
                     }
                     // E271: an element-syntax HOLE refused at `child`'s
@@ -9971,6 +10199,21 @@ impl<'src> Analyzer<'src> {
                     {
                         hole_refusals.insert((call_id, hole_span));
                         errors.push((call_id, hole_span, msg, constraint_id));
+                        continue;
+                    }
+                    // B711 S2b: a field-syntax read whose door's impl bounds
+                    // the struct it reads through (std's store: `T:
+                    // StoreFields`, which `[derive(Storable)]` implements) is
+                    // said about the field, with the trait's own steer.
+                    if let Some(msg) =
+                        self.field_syntax_bound_refusal(call_id, &type_label, *required_trait_id)
+                    {
+                        errors.push((
+                            call_id,
+                            **self.span_map.get(&call_id).unwrap_or(&&EMPTY_SPAN),
+                            msg,
+                            constraint_id,
+                        ));
                         continue;
                     }
                     // A generic argument fails by MISSING the bound on its own
@@ -9989,6 +10232,7 @@ impl<'src> Analyzer<'src> {
                                 .or_else(
                                     || self.argument_bound_steer(&value_type, *required_trait_id)
                                 )
+                                .or_else(|| self.key_wire_steer(&value_type, *required_trait_id))
                                 .unwrap_or_default()
                         )
                     };
@@ -10007,6 +10251,11 @@ impl<'src> Analyzer<'src> {
         // --- trait's abstract (empty) member — a silent misrender the  ---
         // --- loop above never sees, since it iterates what WAS         ---
         // --- recorded. Make that state a diagnostic.                   ---
+        // M208: a refused site's item is not clean (by the SITE, which is
+        // what the skip is keyed by — never by where the refusal's span lands).
+        for (call_id, ..) in &errors {
+            self.note_bound_site_unclean(*call_id);
+        }
         self.push_bound_refusals(errors, &hole_refusals);
     }
 
@@ -11490,6 +11739,12 @@ impl<'src> Analyzer<'src> {
                 );
                 if !self.resolved_type_is_wire(under_binders) {
                     let rendered = render_type_quoted(type_node);
+                    let steer = self
+                        .wire_trait_id
+                        .and_then(|wire| {
+                            self.key_wire_steer(self.borrow_type_by_type_id(under_binders), wire)
+                        })
+                        .unwrap_or_default();
                     self.push_anchored(
                         Error {
                             trace: Vec::new(),
@@ -11499,7 +11754,7 @@ impl<'src> Analyzer<'src> {
                                 "{label} of `[derive(Wire)]` type `{type_name}` is `{rendered}`, \
                              which is not Wire: every field of a Wire type must itself be Wire \
                              (a scalar, `str`, `bool`, `List`/`Option`/`HashMap` of Wire, another \
-                             `[derive(Wire)]` type, or a type with an `impl .. with Wire`)"
+                             `[derive(Wire)]` type, or a type with an `impl .. with Wire`){steer}"
                             ),
                         },
                         *declaration_id,
@@ -16173,6 +16428,9 @@ impl<'src> Analyzer<'src> {
             | Expr::Destructure(inner, _)
             | Expr::Is(inner, _) => out.push(*inner),
             Expr::Binary(_, lhs, rhs) | Expr::Index(lhs, rhs) => out.extend([*lhs, *rhs]),
+            // B711 S3b: a key literal's value steps are evaluated where it is
+            // written.
+            Expr::Key(steps) => out.extend(key_operands(steps)),
             Expr::Block((statements, tail)) => {
                 out.extend(statements.iter().copied());
                 out.push(*tail);
@@ -16856,6 +17114,11 @@ impl<'src> Analyzer<'src> {
             Expr::Index(subject, index) => {
                 self.plan_expr(subject, false, resources, owned, plan);
                 self.plan_expr(index, false, resources, owned, plan);
+            }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    self.plan_expr(operand, false, resources, owned, plan);
+                }
             }
             Expr::Reference(operand, _) | Expr::Dereference(operand) => {
                 self.plan_expr(operand, false, resources, owned, plan);
@@ -17893,6 +18156,11 @@ impl<'src> Analyzer<'src> {
                 }
                 self.scan_move(subject, false, false, scan, flow, loop_depth, violations);
                 self.scan_move(index, false, false, scan, flow, loop_depth, violations);
+            }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    self.scan_move(operand, false, false, scan, flow, loop_depth, violations);
+                }
             }
             // R3: `&x` / `&mut x` is a loan; `*v` reads through a view — both loan
             // their operand's root, never move it.
@@ -19329,6 +19597,11 @@ impl<'src> Analyzer<'src> {
             Expr::Index(subject, index) => {
                 recurse!(subject);
                 recurse!(index);
+            }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    recurse!(operand);
+                }
             }
             Expr::FunctionReturn(Some(value)) => recurse!(value),
             Expr::Call(call_id) => {
@@ -21622,6 +21895,11 @@ impl<'src> Analyzer<'src> {
             Expr::Index(subject, index) => {
                 recurse!(subject);
                 recurse!(index);
+            }
+            Expr::Key(steps) => {
+                for operand in key_operands(&steps) {
+                    recurse!(operand);
+                }
             }
             Expr::FunctionReturn(Some(value)) => recurse!(value),
             Expr::Block((statements, tail)) => {
@@ -25549,6 +25827,32 @@ impl<'src> Analyzer<'src> {
         }
     }
 
+    /// B711 S2b: `app.user()` on a receiver whose type has a `[field_syntax]`
+    /// method over a struct with a field `user` — the paren form a store
+    /// handle's derived projection had until S2b, and the one every migrating
+    /// program meets. The field is read with field syntax, and the steer
+    /// spells it at this receiver, with the call it stands for.
+    fn field_syntax_call_steer(
+        &self,
+        subject_id: Id,
+        subject_type: &Type,
+        member_name: &str,
+    ) -> Option<String> {
+        let crate::field_syntax::Reading::Keyed(keyed) =
+            self.field_syntax().read(subject_type, member_name)
+        else {
+            return None;
+        };
+        let subject = self.structs.get(&keyed.subject)?.name;
+        let method = self.functions.get(&keyed.function)?.name;
+        let receiver = self.receiver_spelling(subject_id).unwrap_or("x");
+        Some(format!(
+            "; `{member_name}` is a field of `{subject}`, {}: write `{receiver}.{member_name}` \
+             (the call `{receiver}.{method}({subject}.{member_name})`)",
+            crate::field_syntax::FIELD_SYNTAX_CALL_MARK
+        ))
+    }
+
     /// The A99 steer: one of the six `View` methods the order RETIRED was
     /// written, and the fix is the free slot value of the same idea.
     ///
@@ -28110,8 +28414,9 @@ impl<'src> Analyzer<'src> {
     }
 
     /// Whether a type lowers to a mutable JS aggregate (a struct, `List`,
-    /// `Context`, or a tuple) — the types that alias under assignment and so
-    /// need a semantic copy (rule 1). Scalars and `bool` do not.
+    /// `Context`, a tuple, an unbacked enum) — the types that alias under
+    /// assignment and so need a semantic copy (rule 1). Scalars, `bool` and a
+    /// backed enum do not.
     fn is_cloneable_aggregate(&self, type_: &Type) -> bool {
         match type_ {
             // `Shared<T>` is a `{ v }` CELL, and `__clone` shares a plain object
@@ -28138,16 +28443,22 @@ impl<'src> Analyzer<'src> {
             // write, whatever the payload's type: `mut b = a` of an
             // `Option<List<i32>>` showed `b`'s push in `a`, and of an
             // `Option<i32>` showed `b`'s `+= 5` in `a`. Natively every binding
-            // is its own value. A payload-less enum has nothing to write in
-            // place (a write through a view replaces the whole value), and a
-            // backed one is a bare number or string: both stay scalar copies.
-            Type::Enum(id, _) => self.enums.get(id).is_some_and(|enum_| {
-                enum_.backing.is_none()
-                    && enum_
-                        .variants
-                        .iter()
-                        .any(|variant| !variant.data_type_ids.is_empty())
-            }),
+            // is its own value.
+            //
+            // B748: a PAYLOAD-LESS plain enum is the same `[index]` array, and
+            // it is written in place too. B691 left it shared on the reasoning
+            // that a write through a view replaces the whole value — but that
+            // replacement IS the in-place write: an aggregate view's whole
+            // write is `__replace(target, value)`, which assigns into the
+            // shared array, so `let copy = a; set(&mut a)` moved `copy`, and
+            // so did a field, an element, a capture, a return and a `mut`
+            // parameter's body-entry copy, under a `&mut` parameter and a
+            // `&mut self` method, direct or generic (std's derived
+            // `store_apply_at` writes a field's enum that way). So every enum
+            // whose JS value is a mutable array is copied; only those lowering
+            // to an immutable primitive (`bool`, a backed enum:
+            // `enum_lowers_to_js_primitive`) are not.
+            Type::Enum(id, _) => !enum_lowers_to_js_primitive(*id, self.bool_enum_id, &self.enums),
             _ => false,
         }
     }
@@ -29040,6 +29351,20 @@ impl<'src> Analyzer<'src> {
             Some(Expr::Local(binding_id)) => self.binding_or_param_is_view(*binding_id),
             Some(Expr::Call(call_id)) => self.call_returns_view(*call_id),
             _ => false,
+        }
+    }
+
+    /// Whether the view an expression denotes is WRITABLE — `&mut` →
+    /// `Some(true)`, `&` → `Some(false)` — over the forms
+    /// [`Self::assignment_target_is_view`] admits: a `&[mut] place`, a view
+    /// binding or `&`/`&mut` parameter, a `borrows` call. `None` for anything
+    /// else, a value included (B684).
+    fn view_expr_mutability(&self, expr_id: Id) -> Option<bool> {
+        match self.expr_id_to_expr_map.get(&expr_id)? {
+            Expr::Reference(_, mutable) => Some(*mutable),
+            Expr::Local(binding_id) => self.view_mutability(*binding_id),
+            Expr::Call(call_id) => self.call_view_mutability(*call_id),
+            _ => None,
         }
     }
 
@@ -30343,7 +30668,37 @@ impl<'src> Analyzer<'src> {
                     .map(|external| external.parameters.len())
             })
             .unwrap_or(0);
+        // B711 S3a: a `MaybeKey`'s continuations call their closure before
+        // they return and keep neither it nor the subject — the compiler
+        // writes their bodies. `put` is the one that stores: its value (the
+        // last parameter) lands in the subject, exactly as `s.x = value`
+        // would put it there, so a view-capturing closure handed as the value
+        // escapes.
+        match self.maybe_key_continuation(callee_id) {
+            Some("put") => return (arity as u32).checked_sub(1).into_iter().collect(),
+            Some(_) => return BTreeSet::new(),
+            None => {}
+        }
         (0..arity as u32).collect()
+    }
+
+    /// B711 S3a: which of `MaybeKey`'s four intrinsic continuations (`get`,
+    /// `view`, `change`, `put`) `callee_id` is, if any. Their emitted bodies
+    /// lend the place to the closure for the call and keep neither the closure
+    /// nor the subject; `put` stores its value.
+    fn maybe_key_continuation(&self, callee_id: Id) -> Option<&'static str> {
+        let maybe_key = self.maybe_key_struct_id?;
+        self.implementations.iter().find_map(|implementation| {
+            if !matches!(
+                self.type_id_to_type_map.get(&implementation.subject),
+                Some(Type::Struct(id, _)) if *id == maybe_key
+            ) {
+                return None;
+            }
+            ["get", "view", "change", "put"]
+                .into_iter()
+                .find(|name| implementation.declarations.get(*name) == Some(&callee_id))
+        })
     }
 
     /// C16's interprocedural summary over the WHOLE program, by rounds: per
@@ -30941,6 +31296,21 @@ impl<'src> Analyzer<'src> {
                 path.push(PlaceStep::Slot(*offset));
                 Some((root, path))
             }
+            // B711: a key subscript is the field chain its literal names, and a
+            // key held in a value may name any field — its place is the
+            // subject's whole, which nests with every place under it.
+            Expr::Index(subject_id, index_id) if self.key_subscript_ids.contains(&expr_id) => {
+                let (root, mut path) = self.place_path(*subject_id)?;
+                if let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(index_id) {
+                    path.extend(
+                        steps
+                            .iter()
+                            .filter_map(|step| step.field())
+                            .map(|(_, index)| PlaceStep::Field(index)),
+                    );
+                }
+                Some((root, path))
+            }
             Expr::Index(subject_id, _) => {
                 let (root, mut path) = self.place_path(*subject_id)?;
                 path.push(PlaceStep::Element);
@@ -31229,18 +31599,26 @@ impl<'src> Analyzer<'src> {
 
     /// The `&place` expressions whose representation the ANALYZER fixes,
     /// which the JS emitter must not re-decide per instance (B506): a view
-    /// handed back through a RETURN: a return leaf, or the payload of a
+    /// handed back through a RETURN that is not itself a view — a return
+    /// leaf of a by-value return (the seam reads it), or the payload of a
     /// wrapped-view constructor at one (`Some(&self.slots[i].value)`).
     ///
-    /// The caller reads a `borrows` call's result, or a wrapped view's
-    /// capture, by the callee's DECLARED pointee
-    /// (`function_returns_scalar_view`, `wrapped_view_captures`), never by an
-    /// instance's. So the protocol is the generic body's verdict — a `&T`
-    /// comes back as the element's own value for every `T` — and both sides
-    /// read it. Every OTHER view (an argument, a receiver, a binding's
-    /// initializer, an inline transient's payload) is consumed by code of the
-    /// same instance, and is a `(base, key)` pair exactly when its pointee is
-    /// a scalar there.
+    /// A wrapped view's capture is read by the callee's DECLARED pointee
+    /// (`wrapped_view_captures`), never by an instance's, so the protocol is
+    /// the generic body's verdict and both sides read it.
+    ///
+    /// A BARE view return (`&T` / `&mut T`) is not here (B758): its caller
+    /// knows the instance — the call's binding of the callee's generics —
+    /// and reads the result as a `(base, key)` pair exactly when the pointee
+    /// is a scalar there (the transformer's `view_call_is_scalar`), so the
+    /// callee's leaf is decided at the same instance. Fixed at the generic
+    /// body's verdict, `fun same<T>(x: &mut T): &mut T borrows x { x }` at
+    /// `T = i32` handed back the pair it was lent while its caller read an
+    /// aggregate, and `{ b.value }` handed back the value: a write through
+    /// either was lost. Every OTHER view (an argument, a receiver, a
+    /// binding's initializer, an inline transient's payload) is likewise
+    /// consumed by code of the same instance, and is a pair exactly when its
+    /// pointee is a scalar there.
     fn compute_fixed_view_refs(&self) -> HashSet<Id> {
         let mut refs = HashSet::default();
         let add_leaves = |value_id: Id, refs: &mut HashSet<Id>| {
@@ -31268,11 +31646,20 @@ impl<'src> Analyzer<'src> {
                 }
             }
         };
-        for (_, value_id) in &self.return_sites {
+        let returns_a_bare_view =
+            |function: &Function| function.returns_view || function.returns_mut_view;
+        for (function_id, value_id) in &self.return_sites {
+            if self
+                .functions
+                .get(function_id)
+                .is_some_and(returns_a_bare_view)
+            {
+                continue;
+            }
             add_leaves(*value_id, &mut refs);
         }
         for function in self.functions.values() {
-            if function.has_body {
+            if function.has_body && !returns_a_bare_view(function) {
                 add_leaves(function.body.1, &mut refs);
             }
         }
@@ -31405,6 +31792,13 @@ impl<'src> Analyzer<'src> {
                     self.place_is_scalar(*lhs) && self.place_is_scalar(*rhs)
                 }
                 Some(Expr::Unary(_, operand)) => self.place_is_scalar(*operand),
+                // B753: `*v` names the place `v` views, so it is a scalar when
+                // that place is — `&mut *n` over `n: &mut i32` re-lends the
+                // pair (the emitters' "a view of a view is the view"). It
+                // keeps no type row of its own, and read as "not a scalar"
+                // `&mut *n` handed back the VALUE where its caller reads a
+                // pair.
+                Some(Expr::Dereference(operand)) => self.place_is_scalar(*operand),
                 _ => false,
             },
         }
@@ -33659,17 +34053,21 @@ impl<'src> Analyzer<'src> {
                 }
                 continue;
             };
+            let msg = match self.field_syntax_keyed.contains_key(&non_place_id) {
+                true => self.field_syntax_place_refusal(non_place_id),
+                false => format!(
+                    "the left side of this assignment is not a place: it is {what} — only a \
+                     place can be assigned: a binding (`x`), a field (`p.x`), an element \
+                     (`list[i]`), a tuple of places (`(a, b)`), or a call that returns a \
+                     `&mut` view"
+                ),
+            };
             self.push_anchored(
                 Error {
                     trace: Vec::new(),
                     note: None,
                     span: **self.span_map.get(&non_place_id).unwrap_or(&&EMPTY_SPAN),
-                    msg: format!(
-                        "the left side of this assignment is not a place: it is {what} — only a \
-                         place can be assigned: a binding (`x`), a field (`p.x`), an element \
-                         (`list[i]`), a tuple of places (`(a, b)`), or a call that returns a \
-                         `&mut` view"
-                    ),
+                    msg,
                 },
                 target_id,
             );
@@ -34351,6 +34749,152 @@ impl<'src> Analyzer<'src> {
         );
     }
 
+    /// B711 S2b: the refusal of a field-syntax read (`app.user`) whose
+    /// `[field_syntax]` method sits in an impl that bounds the struct the
+    /// read goes through, at a struct that misses the bound — std's store
+    /// handles read only a struct that `[derive(Storable)]`, through the
+    /// marker trait `StoreFields` the derive implements. Said at the member,
+    /// as the read the author wrote, the call it stands for and the trait it
+    /// lacks; the steer is the trait's own first doc paragraph, so a library
+    /// door says what its marker asks without the compiler naming it.
+    fn field_syntax_bound_refusal(
+        &self,
+        read_id: Id,
+        type_label: &str,
+        trait_id: Id,
+    ) -> Option<String> {
+        self.field_syntax_keyed.get(&read_id)?;
+        let (struct_id, index) = *self.field_syntax_fields.get(&read_id)?;
+        let structure = self.structs.get(&struct_id)?;
+        let field = structure.fields.get(index)?.name;
+        let subject = structure.name;
+        let trait_ = self.traits.get(&trait_id)?;
+        let trait_name = trait_.name;
+        let steer = self
+            .source_of_id(trait_id)
+            .and_then(|source| self.source_text(source))
+            .and_then(|text| crate::field_syntax::doc_summary(text, trait_.name_span.start))
+            .map(|doc| format!(". `{trait_name}`: {doc}"))
+            .unwrap_or_default();
+        Some(format!(
+            "`{field}` is a field of `{subject}`, and field syntax reads it through a method \
+             whose impl needs `{type_label}: {trait_name}`, which `{type_label}` does not \
+             implement{steer}"
+        ))
+    }
+
+    /// B711: the refusal of `app.user.name = v`, where `app.user.name` is a
+    /// field-syntax read: the call it stands for, what that call answers, and
+    /// how to write through it. The last part is keyed on the answer's own
+    /// surface, never on a std type: a result with a `set` method is told to
+    /// write with `.set(..)` (every store handle has one), any other is told
+    /// to write through what the method returns.
+    fn field_syntax_place_refusal(&mut self, read_id: Id) -> String {
+        let span = **self.span_map.get(&read_id).unwrap_or(&&EMPTY_SPAN);
+        let written = self
+            .source_of_id(read_id)
+            .and_then(|source| self.source_text(source))
+            .and_then(|text| text.get(span.into_range()))
+            .filter(|written| !written.contains('\n'));
+        let (subject, field) = self
+            .field_syntax_fields
+            .get(&read_id)
+            .and_then(|(struct_id, index)| {
+                let structure = self.structs.get(struct_id)?;
+                Some((structure.name, structure.fields.get(*index)?.name))
+            })
+            .unwrap_or(("", ""));
+        let method = match self.expr_id_to_expr_map.get(&read_id) {
+            Some(Expr::Call(call_id)) => self
+                .function_calls
+                .get(call_id)
+                .and_then(
+                    |call| match self.expr_id_to_expr_map.get(&call.subject_id) {
+                        Some(Expr::Local(function_id)) => self.functions.get(function_id),
+                        _ => None,
+                    },
+                )
+                .map_or("", |function| function.name),
+            _ => "",
+        };
+        // B711 S3c: a read FOLDED into the partial door's key (`app.owner
+        // ::Some`) is that door's call on the chain's receiver with the whole
+        // key, so both are read off the call: the key by its literal's own
+        // spelling, the receiver by its own source text.
+        let folded = self
+            .field_syntax_keyed
+            .get(&read_id)
+            .and_then(|key_id| match self.expr_id_to_expr_map.get(key_id) {
+                Some(Expr::Key(steps)) if key_steps_are_partial(steps) => Some(steps),
+                _ => None,
+            })
+            .and_then(|steps| {
+                let root = steps.first()?.owner()?;
+                let Some(Expr::Call(call_id)) = self.expr_id_to_expr_map.get(&read_id) else {
+                    return None;
+                };
+                let receiver_id = *self.function_calls.get(call_id)?.argument_ids.first()?;
+                let receiver_span = **self.span_map.get(&receiver_id)?;
+                let receiver = self
+                    .source_of_id(receiver_id)
+                    .and_then(|source| self.source_text(source))
+                    .and_then(|text| text.get(receiver_span.into_range()))
+                    .filter(|receiver| !receiver.contains('\n'))?;
+                Some((receiver, self.key_path_spelling(root, steps)))
+            });
+        let call = match &folded {
+            Some((_, key)) => format!("{method}({key})"),
+            None => format!("{method}({subject}.{field})"),
+        };
+        let read = match written {
+            Some(written) => {
+                let receiver = match &folded {
+                    Some((receiver, _)) => receiver,
+                    None => written
+                        .strip_suffix(field)
+                        .and_then(|receiver| receiver.strip_suffix('.'))
+                        .unwrap_or(written),
+                };
+                format!("`{written}` reads through `[field_syntax]` as `{receiver}.{call}`")
+            }
+            None => format!("this read goes through `[field_syntax]` as `.{call}`"),
+        };
+        let call_id = match self.expr_id_to_expr_map.get(&read_id) {
+            Some(Expr::Call(call_id)) => Some(*call_id),
+            _ => None,
+        };
+        let result = [Some(read_id), call_id]
+            .into_iter()
+            .flatten()
+            .find_map(|id| {
+                self.expr_id_to_type_id_map
+                    .get(&id)
+                    .or_else(|| self.resolved_types.get(&id))
+                    .copied()
+            })
+            .map(|type_id| type_id.get_type(self))
+            .or_else(|| Some(self.infer_type(read_id, &Type::Unknown, &HashMap::default())))
+            .filter(|result| !matches!(result, Type::Unknown | Type::Unresolved));
+        let label = result
+            .as_ref()
+            .map(|result| self.pretty_print_type(result, &HashMap::default()));
+        let writes_with_set = result.as_ref().is_some_and(|result| {
+            matches!(
+                self.resolve_impl_member(result, "set"),
+                ImplMemberResolution::Found(..) | ImplMemberResolution::FoundInheritedDefault(..)
+            )
+        });
+        let answers = match label {
+            Some(label) => format!("a call, which answers a `{label}`: a value, not a place"),
+            None => "a call, which answers a value, not a place".to_string(),
+        };
+        let how = match writes_with_set {
+            true => "write through it with `.set(..)`",
+            false => "write through what the method returns",
+        };
+        format!("the left side of this assignment is not a place: {read}, {answers} - {how}")
+    }
+
     /// The first sub-expression of an assignment target that is not a place,
     /// with the words that name its kind — `None` when the whole target is a
     /// place (or carries its own refusal elsewhere). B522.
@@ -34377,11 +34921,11 @@ impl<'src> Analyzer<'src> {
                 if self.call_returns_view(*call_id) {
                     return None;
                 }
-                // A149 S4: `app.user.name = v` reads like a field and is a
-                // projection — a handle, which is written through, not over.
-                if self.field_syntax_reads.contains(&target_id) {
-                    "a store handle's field, which field syntax reads as its projection (a \
-                     handle, not the value): write through it with `.set(..)`"
+                // B711 S2a: `user.name = v` through `[field_syntax]` reads
+                // like a field and is a method call's result; the assignment
+                // check words it itself ([`Self::field_syntax_place_refusal`]).
+                if self.field_syntax_keyed.contains_key(&target_id) {
+                    "a field read through `[field_syntax]`"
                 } else if self.call_is_variant_constructor(*call_id) {
                     "a variant constructor (a pattern is matched with `let` or `is`, not assigned)"
                 } else {
@@ -35123,11 +35667,27 @@ impl<'src> Analyzer<'src> {
         }
     }
 
+    /// A scalar view read where a VALUE is read — `value` itself (a view
+    /// binding, a `&place`) or a scalar view leaf of a value `if`/`match`/block
+    /// standing there (B514) — pushed to `leaks`.
+    fn collect_scalar_value_read(
+        &self,
+        value: Id,
+        view_bindings: &HashSet<Id>,
+        leaks: &mut Vec<Id>,
+    ) {
+        if self.is_scalar_view_read(value, view_bindings) {
+            leaks.push(value);
+        }
+        self.collect_view_leaves(value, view_bindings, true, leaks);
+    }
+
     /// Transparent references: a view's value is explicit (`*v` is the only way
     /// to cross from view to value — `transparent-references.md`). A **scalar**
-    /// view used where a value is expected — a value/`any` call argument or a
-    /// binary operand — would otherwise silently pass its `(base, key)` pair
-    /// (C5.1); require the `*`, mirroring the `let`-binding rule (R1). Only direct
+    /// view used where a value is expected — a value/`any` call argument, a
+    /// binary or unary operand, or a condition (B749) — would otherwise
+    /// silently pass its `(base, key)` pair (C5.1); require the `*`,
+    /// mirroring the `let`-binding rule (R1). Only direct
     /// calls (`subject -> Local(callee)`) resolve their parameters, like
     /// `check_mutable_arguments`; dispatched callees are conservatively skipped.
     fn check_view_value_reads(&mut self) {
@@ -35142,10 +35702,34 @@ impl<'src> Analyzer<'src> {
                 // Both operands of a binary operator are values.
                 Expr::Binary(_, lhs, rhs) => {
                     for operand in [*lhs, *rhs] {
-                        if self.is_scalar_view_read(operand, &view_bindings) {
-                            leaks.push(operand);
+                        self.collect_scalar_value_read(operand, &view_bindings, &mut leaks);
+                    }
+                }
+                // B749: a unary operand is an operator's operand like a binary
+                // one, and a CONDITION — an `if`/`else if` (a `then`/`else`
+                // is one), a `for` loop's, a `match` leg's guard — is where a
+                // `bool` value is read. `if x` over `x: &bool` tested the
+                // `(base, key)` pair on JS (an array: always true) and `!x`
+                // negated it (always false). Spec §6.3: the same `*`.
+                Expr::Unary(_, operand) => {
+                    self.collect_scalar_value_read(*operand, &view_bindings, &mut leaks);
+                }
+                Expr::If(branch) => {
+                    let mut branch = branch;
+                    while let ExprIfBranch::If(condition, _, otherwise) = branch {
+                        self.collect_scalar_value_read(*condition, &view_bindings, &mut leaks);
+                        match otherwise {
+                            Some(otherwise) => branch = otherwise,
+                            None => break,
                         }
-                        self.collect_view_leaves(operand, &view_bindings, true, &mut leaks);
+                    }
+                }
+                Expr::For(Some(condition), _) => {
+                    self.collect_scalar_value_read(*condition, &view_bindings, &mut leaks);
+                }
+                Expr::Match(_, legs) => {
+                    for guard in legs.iter().filter_map(|leg| leg.guard) {
+                        self.collect_scalar_value_read(guard, &view_bindings, &mut leaks);
                     }
                 }
                 // B512: a `let` initialized by a value `if`/`match`/block whose
@@ -35269,6 +35853,121 @@ impl<'src> Analyzer<'src> {
     /// (bare / `&`) parameter. Complements `check_mutable_arguments`, which only
     /// sees bare-place arguments; an *explicit* `&mut a` argument (or any other
     /// `&mut a`, e.g. `let v = &mut a`) is caught here.
+    /// B711 S1c: a tuple position reached through a `TupleKey` whose element
+    /// is ITSELF a tuple is no place a view or a member write can reach.
+    /// Tuples store flat on the JS backend (`(1, (2, 3))` is `[1, 2, 3]`), so
+    /// a nested tuple has no storage of its own to view: `&mut t[k]`, `&t[k]`,
+    /// `t[k].0 = v` and a view return of `t[k]` would copy it out and lose the
+    /// write. Reading it and writing it whole (`t[k] = (..)`) are exact, and
+    /// are accepted. An element type that is a type parameter is decided by
+    /// its instance, as `&mut t.1` is.
+    fn check_tuple_key_places(&mut self) {
+        if self.tuple_key_subscripts.is_empty() {
+            return;
+        }
+        let flat: HashSet<Id> = self
+            .tuple_key_subscripts
+            .values()
+            .copied()
+            .filter(|subscript| {
+                self.expr_id_to_type_id_map
+                    .get(subscript)
+                    .is_some_and(|type_id| matches!(type_id.get_type(self), Type::Tuple(..)))
+            })
+            .collect();
+        if flat.is_empty() {
+            return;
+        }
+        let is_flat = |this: &Self, id: Id| flat.contains(&this.peel_ascriptions(id));
+        let mut refused: Vec<(Id, Id, &'static str)> = Vec::new();
+        let entries: Vec<(Id, Expr<'src>)> = self
+            .live_entries_where(&self.expr_id_to_expr_map, |expr| {
+                matches!(expr, Expr::Reference(..) | Expr::Assignment(..))
+            })
+            .map(|(id, expr)| (*id, expr.clone()))
+            .collect();
+        for (id, expr) in entries {
+            match expr {
+                Expr::Reference(operand, mutable) if is_flat(self, operand) => {
+                    refused.push((
+                        id,
+                        operand,
+                        if mutable {
+                            "a writable view of it"
+                        } else {
+                            "a view of it"
+                        },
+                    ));
+                }
+                // A member write through it: the target's spine passes it.
+                Expr::Assignment(target, _) => {
+                    let mut current = target;
+                    while let Some(
+                        &Expr::Field(subject, _, _)
+                        | &Expr::TupleIndex(subject, _, _)
+                        | &Expr::Index(subject, _)
+                        | &Expr::Ascribe(subject),
+                    ) = self.expr_id_to_expr_map.get(&current)
+                    {
+                        if is_flat(self, subject) {
+                            refused.push((id, subject, "a write into it"));
+                            break;
+                        }
+                        current = subject;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A view return handing it back.
+        let functions: Vec<Id> = self
+            .functions
+            .iter()
+            .filter(|(_, function)| function.returns_view || function.returns_mut_view)
+            .map(|(id, _)| *id)
+            .collect();
+        for function_id in functions {
+            let mut leaves = Vec::new();
+            if let Some(function) = self.functions.get(&function_id) {
+                self.collect_tail_leaves(function.body.1, &mut leaves);
+            }
+            for (_, value) in self
+                .return_sites
+                .iter()
+                .filter(|(owner, _)| *owner == function_id)
+            {
+                self.collect_tail_leaves(*value, &mut leaves);
+            }
+            for leaf in leaves {
+                if is_flat(self, leaf) {
+                    refused.push((leaf, leaf, "a view return of it"));
+                }
+            }
+        }
+        refused.sort_unstable_by_key(|(anchor, _, _)| anchor.0);
+        refused.dedup_by_key(|(anchor, _, _)| *anchor);
+        for (anchor, place, what) in refused {
+            let element = self
+                .expr_id_to_type_id_map
+                .get(&place)
+                .map(|type_id| self.pretty_print_type(&type_id.get_type(self), &HashMap::default()))
+                .unwrap_or_default();
+            self.push_anchored(
+                Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span: **self.span_map.get(&anchor).unwrap_or(&&EMPTY_SPAN),
+                    msg: format!(
+                        "this tuple key names an element that is itself a tuple, `{element}`, and \
+                         {what} is refused: tuples store flat, so a nested tuple reached through a \
+                         key is no place of its own — read it, or write it whole (`t[k] = (..)`)"
+                    ),
+                },
+                anchor,
+            );
+        }
+    }
+
     fn check_mutable_references(&mut self) {
         // S1: the reference expression is its own anchor. M110 S7b: the live
         // expressions only, walked.
@@ -35423,6 +36122,15 @@ impl<'src> Analyzer<'src> {
                                 "a `{kind}` parameter takes a view; pass `{kind} <place>` (there is no implicit borrow)."
                             ),
                         }, *argument_id);
+                    } else if *mutable {
+                        // B684: no binding of the caller's names the view a
+                        // `check_mutable_arguments` root walk would refuse
+                        // here (a closure callee is not a `fun`), so every
+                        // readonly form is this check's.
+                        self.refuse_readonly_view_at_mut(
+                            *argument_id,
+                            "this parameter takes `&mut`",
+                        );
                     }
                 }
                 continue;
@@ -35523,9 +36231,53 @@ impl<'src> Analyzer<'src> {
                             "a `{kind}` parameter takes a view; pass `{kind} <place>` (there is no implicit borrow)."
                         ),
                     }, *argument_id);
+                } else if kind == "&mut" && self.readonly_root(*argument_id).is_none() {
+                    // B684: a `&mut` parameter takes a WRITABLE view. A
+                    // readonly view BINDING or `&` parameter is already
+                    // `check_mutable_arguments`' ("cannot mutate immutable"),
+                    // through `readonly_root`; a `&place` and a `borrows` call
+                    // answering `&T` name no binding, and passed clean.
+                    let parameter_name = self
+                        .parameters
+                        .get(parameter_id)
+                        .map_or("the parameter", |parameter| parameter.name);
+                    self.refuse_readonly_view_at_mut(
+                        *argument_id,
+                        &format!("`{callee_name}` takes `{parameter_name}` as `&mut`"),
+                    );
                 }
             }
         }
+    }
+
+    /// B684: refuse a READONLY view (`&place`, a `&` binding or parameter, a
+    /// `borrows` call answering `&T`) passed at a `&mut` parameter. It
+    /// checked clean: on JS the callee wrote through it — a `&` view and a
+    /// `&mut` one are the same runtime form — and the native emission was
+    /// refused by rustc. `taker` names the parameter (`` `bump` takes `a` as
+    /// `&mut` ``).
+    fn refuse_readonly_view_at_mut(&mut self, argument_id: Id, taker: &str) {
+        if self.view_expr_mutability(argument_id) != Some(false) {
+            return;
+        }
+        let msg = match self.expr_id_to_expr_map.get(&argument_id) {
+            Some(Expr::Reference(operand_id, false)) => {
+                let place = self.written_text_of(*operand_id).unwrap_or("<place>");
+                format!("{taker}: write `&mut {place}`; a `&` view cannot be written through")
+            }
+            _ => format!(
+                "{taker}, and this view is readonly (`&`): pass a writable one, `&mut <place>`"
+            ),
+        };
+        self.push_anchored(
+            Error {
+                trace: Vec::new(),
+                note: None,
+                span: **self.span_map.get(&argument_id).unwrap_or(&&EMPTY_SPAN),
+                msg,
+            },
+            argument_id,
+        );
     }
 
     /// B649: whether a receiver is a value holding VIEWS — a call returning a
@@ -35939,6 +36691,272 @@ impl<'src> Analyzer<'src> {
             }
         }
         None
+    }
+
+    /// B711 S2a: each `[field_syntax]` method of an inherent impl has the
+    /// door's one shape ([`crate::field_syntax::Surface::key_parameter`]), and
+    /// a handle type has at most one: two would make `handle.name` mean two
+    /// different calls, and no rule here picks one (refused at the second, by
+    /// name). Where it is reported is where it is declared; a method refused
+    /// here is one the reading skips, so its reads fall back to the ordinary
+    /// "no field" refusal.
+    fn check_field_syntax_declarations(&mut self) {
+        if self.field_syntax_methods.is_empty() {
+            return;
+        }
+        let methods = self.field_syntax_methods.clone();
+        // One door of each kind per handle: the total (`Key`) and the partial
+        // (`MaybeKey`, B711 S3c).
+        let mut first_on: HashMap<(Id, bool), &'src str> = HashMap::default();
+        for (implementation_index, member_id) in methods {
+            let Some(function_id) = self.field_syntax().function_of(member_id) else {
+                continue;
+            };
+            let Some((name, name_span)) = self
+                .functions
+                .get(&function_id)
+                .map(|function| (function.name, function.name_span))
+            else {
+                continue;
+            };
+            let subject = self
+                .implementations
+                .get(implementation_index)
+                .map(|implementation| implementation.subject);
+            let handle = match subject.and_then(|subject| self.type_id_to_type_map.get(&subject)) {
+                Some(Type::Struct(handle, _)) => Some(*handle),
+                _ => None,
+            };
+            let reported = !self.reusable_entity(function_id);
+            let refusal = match (handle, self.field_syntax().key_parameter(function_id)) {
+                (None, _) => Some(
+                    "`[field_syntax]` labels a method of a struct's inherent `impl`: field \
+                     syntax reads a member of a struct value, and this `impl` is not on a struct"
+                        .to_string(),
+                ),
+                (Some(_), Err(problem)) => Some(problem.message()),
+                (Some(handle), Ok(shape)) => match first_on.get(&(handle, shape.partial)) {
+                    Some(first) => {
+                        let handle_name = self
+                            .structs
+                            .get(&handle)
+                            .map_or("", |structure| structure.name);
+                        Some(match shape.partial {
+                            false => format!(
+                                "`{handle_name}` already has a `[field_syntax]` method, `{first}`: \
+                                 a handle type has one, so that `handle.name` means one call - \
+                                 read through `{name}` by calling it"
+                            ),
+                            true => format!(
+                                "`{handle_name}` already has a partial `[field_syntax]` method, \
+                                 `{first}`: a handle type has one taking a `MaybeKey`, so that \
+                                 `handle.name::Some` means one call - read through `{name}` by \
+                                 calling it"
+                            ),
+                        })
+                    }
+                    None => {
+                        first_on.insert((handle, shape.partial), name);
+                        None
+                    }
+                },
+            };
+            if let (Some(msg), true) = (refusal, reported) {
+                self.diagnostics.push(Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span: name_span,
+                    msg,
+                });
+            }
+        }
+    }
+
+    /// B711 S3c: a key literal handed to a PARTIAL `[field_syntax]` door —
+    /// written (`app.reach(App.rows[2])`) or minted by field syntax
+    /// (`app.rows[2]`) — is held, at each of its partial steps, to the bounds
+    /// the door's impl puts on its key's root `T`, at the type the step
+    /// leaves: the door steps through each partial step as a field-syntax
+    /// read would, so a step out of a type the door does not step through is
+    /// refused where it is written (std's store: a `List`'s position, which
+    /// has no node of its own, is no `StoreThrough`). The steer is the bound
+    /// trait's own first doc paragraph, as the total door's bound refusal's
+    /// is. A key held in a value is the door's own business at run time.
+    fn check_partial_door_steps(&mut self) {
+        if self.field_syntax_methods.is_empty() || self.maybe_key_struct_id.is_none() {
+            return;
+        }
+        let mut doors: HashMap<Id, (&'src str, TypeId)> = HashMap::default();
+        for &(_, member_id) in &self.field_syntax_methods {
+            let surface = self.field_syntax();
+            let Some(function_id) = surface.function_of(member_id) else {
+                continue;
+            };
+            let Ok(shape) = surface.key_parameter(function_id) else {
+                continue;
+            };
+            if !shape.partial {
+                continue;
+            }
+            let Some(Type::Generic(constraint)) = self.type_id_to_type_map.get(&shape.root) else {
+                continue;
+            };
+            if let Some(function) = self.functions.get(&function_id) {
+                doors.insert(function_id, (function.name, *constraint));
+            }
+        }
+        if doors.is_empty() {
+            return;
+        }
+        let mut sites: Vec<(Id, Id, &'src str, TypeId)> = Vec::new();
+        for (call_id, call) in &self.function_calls {
+            let Some(Expr::Local(function_id)) = self.expr_id_to_expr_map.get(&call.subject_id)
+            else {
+                continue;
+            };
+            let Some(&(name, constraint)) = doors.get(function_id) else {
+                continue;
+            };
+            for argument in &call.argument_ids {
+                if let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(argument)
+                    && key_steps_are_partial(steps)
+                {
+                    sites.push((*call_id, *argument, name, constraint));
+                }
+            }
+        }
+        sites.sort_by_key(|site| site.1.0);
+        let minted: HashMap<Id, Id> = self
+            .field_syntax_keyed
+            .iter()
+            .map(|(read, key)| (*key, *read))
+            .collect();
+        for (call_id, key_id, method_name, constraint) in sites {
+            if self.reusable_entity(call_id) {
+                continue;
+            }
+            let bounds = self.generic_bound_traits(constraint);
+            if bounds.is_empty() {
+                continue;
+            }
+            let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(&key_id).cloned() else {
+                continue;
+            };
+            let Some(key_type) = self
+                .expr_id_to_type_id_map
+                .get(&key_id)
+                .or_else(|| self.resolved_types.get(&key_id))
+                .copied()
+            else {
+                continue;
+            };
+            let Type::Struct(_, key_arguments) = key_type.get_type(self) else {
+                continue;
+            };
+            let Some(&root_type) = key_arguments.first() else {
+                continue;
+            };
+            let Some(root) = steps.first().and_then(|step| step.owner()) else {
+                continue;
+            };
+            let substitution: SubstitutionContext = match root_type.get_type(self) {
+                Type::Struct(_, arguments) | Type::Enum(_, arguments) => {
+                    let parameters = match self.structs.get(&root) {
+                        Some(structure) => structure.generic_parameter_constraint_ids.clone(),
+                        None => self
+                            .enums
+                            .get(&root)
+                            .map(|enum_| enum_.generic_parameter_constraint_ids.clone())
+                            .unwrap_or_default(),
+                    };
+                    parameters.into_iter().zip(arguments).collect()
+                }
+                _ => continue,
+            };
+            for (index, step) in steps.iter().enumerate() {
+                if !step.is_partial() {
+                    continue;
+                }
+                let Some(declared) = self.key_path_type(root, &steps[..index]) else {
+                    break;
+                };
+                let parent = self.substitute_type(&declared, &substitution);
+                let missing = bounds
+                    .iter()
+                    .find(|(trait_id, arguments)| {
+                        !self.satisfies_trait_bound(&parent, *trait_id, arguments, 0)
+                    })
+                    .map(|(trait_id, _)| *trait_id);
+                let Some(trait_id) = missing else {
+                    continue;
+                };
+                let msg = self.partial_step_refusal(
+                    minted.get(&key_id).copied(),
+                    method_name,
+                    root,
+                    &steps,
+                    index,
+                    &parent,
+                    trait_id,
+                );
+                self.diagnostics.push(Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span: **self.span_map.get(&key_id).unwrap_or(&&EMPTY_SPAN),
+                    msg,
+                });
+                break;
+            }
+        }
+    }
+
+    /// B711 S3c: [`Self::check_partial_door_steps`]'s refusal of the partial
+    /// step `index` of the key `steps` (rooted at `root`), which leaves a
+    /// `parent` that misses the door's bound `trait_id`. `read` is the
+    /// field-syntax read that minted the key, when one did.
+    #[allow(clippy::too_many_arguments)]
+    fn partial_step_refusal(
+        &self,
+        read: Option<Id>,
+        method_name: &str,
+        root: Id,
+        steps: &[KeyLiteralStep],
+        index: usize,
+        parent: &Type,
+        trait_id: Id,
+    ) -> String {
+        let spelling = self.key_path_spelling(root, steps);
+        let before = self.key_path_spelling(root, &steps[..index]);
+        let through = self.key_path_spelling(root, &steps[..=index]);
+        let step = through.strip_prefix(&before).unwrap_or(&through);
+        let parent_label = self.pretty_print_type(parent, &HashMap::default());
+        let trait_name = self.traits.get(&trait_id).map_or("", |trait_| trait_.name);
+        let steer = self
+            .traits
+            .get(&trait_id)
+            .and_then(|trait_| {
+                let text = self.source_text(self.source_of_id(trait_id)?)?;
+                crate::field_syntax::doc_summary(text, trait_.name_span.start)
+            })
+            .map(|doc| format!(". `{trait_name}`: {doc}"))
+            .unwrap_or_default();
+        let written = read.and_then(|read| {
+            let span = **self.span_map.get(&read)?;
+            self.source_of_id(read)
+                .and_then(|source| self.source_text(source))
+                .and_then(|text| text.get(span.into_range()))
+                .filter(|text| !text.contains('\n'))
+        });
+        let call = format!("{method_name}({spelling})");
+        let lead = match written {
+            Some(written) => format!("`{written}` reads through `[field_syntax]` as `.{call}`"),
+            None => format!("this call is `.{call}`"),
+        };
+        format!(
+            "{lead}, and its step `{step}` leaves a `{parent_label}`: `{method_name}` steps through \
+             each partial step of its key as field syntax would, and its impl needs \
+             `{parent_label}: {trait_name}`, which `{parent_label}` does not implement{steer}"
+        )
     }
 
     /// Element-syntax S4: `<div text("hi")>` — an undotted `text(…)` head item
@@ -39496,6 +40514,26 @@ impl<'src> Analyzer<'src> {
     /// trait over the declaration has every BOUNDED binder met by a
     /// parameter argument and at least one of those parameters lacks the
     /// bound.
+    /// B711 S4: a key's `Wire` impls (`Key`, `MaybeKey`) live in
+    /// `std::key::erased`, which loads only where it is imported, so a key on
+    /// the wire in a program that never imports it is refused as not `Wire` —
+    /// and told the one line that makes it one.
+    fn key_wire_steer(&self, value_type: &Type, required_trait_id: Id) -> Option<String> {
+        // With the module loaded both keys ARE `Wire`, so a refusal names a
+        // program that does not import it.
+        if self.wire_trait_id != Some(required_trait_id) {
+            return None;
+        }
+        let Type::Struct(id, _) = value_type else {
+            return None;
+        };
+        (self.key_struct_id == Some(*id) || self.maybe_key_struct_id == Some(*id)).then(|| {
+            "; a key is `Wire` (by its steps' positions) through `std::key::erased`, which \
+             loads only where it is imported: add `import std::key::erased;`"
+                .to_string()
+        })
+    }
+
     fn argument_bound_steer(&self, value_type: &Type, required_trait_id: Id) -> Option<String> {
         let (declaration_id, arguments) = match value_type {
             Type::Struct(id, arguments) | Type::Enum(id, arguments) if !arguments.is_empty() => {
@@ -42130,6 +43168,14 @@ impl<'src> Analyzer<'src> {
             self.entry_labels.insert(value_id, label);
             return value_id;
         }
+        if !self.view_return_leaves.is_empty()
+            && let Some(mutable) = self
+                .view_return_leaves
+                .remove(&(node as *const Spanned<Node> as usize))
+            && names_a_place(&node.0)
+        {
+            return self.walk_view_return_leaf(node, mutable, scope_id);
+        }
         let id = self.new_entity_id();
 
         let entity = match &node.0 {
@@ -42143,6 +43189,9 @@ impl<'src> Analyzer<'src> {
             // B620's head-link mark is only ever a member, unwrapped by the
             // member walk; one in expression position is a pass bug.
             Node::ElementHeadLink(..) => Some(Expr::Error),
+            // B711 S3a: a variant step is only ever a member, walked by the
+            // member walk; anywhere else the parser never builds one.
+            Node::KeyVariant(..) => Some(Expr::Error),
             // Likewise: `..e` forwards to its operand and marks it, so a
             // `Spread` node never reaches the entity match.
             Node::Spread(..) => unreachable!("`..` forwards to its operand expression"),
@@ -42189,6 +43238,11 @@ impl<'src> Analyzer<'src> {
             Node::Index(subject, index) => {
                 let subject_id = self.walk_expr_node(subject, scope_id);
                 let index_id = self.walk_expr_node(index, scope_id);
+                // B711 S3c: a field-syntax read before it may fold into the
+                // partial door's key (`app.scores["ada"]`).
+                if matches!(subject.0, Node::MemberAccessor(..)) {
+                    self.field_syntax_step_subjects.insert(subject_id);
+                }
                 self.constraints.push(Constraint::Subscript {
                     id,
                     subject_id,
@@ -42546,12 +43600,22 @@ impl<'src> Analyzer<'src> {
         let subject_id = self.walk_expr_node(subject, scope_id);
         match &member.0 {
             Node::Accessor(name) => {
+                // B711: `Task.title`, `model::Task.title` — a name or a path
+                // here may be a struct type rooting a key literal; its
+                // resolution decides.
+                if matches!(
+                    subject.0,
+                    Node::Accessor(_) | Node::StaticAccessor(_, _, None)
+                ) {
+                    self.key_root_uses.insert(subject_id);
+                }
                 self.member_name_spans.insert(id, member.1);
                 self.constraints
                     .push(Constraint::FieldAccessor(FieldAccessorConstraint {
                         id,
                         subject_id,
                         member_name: name,
+                        variant: None,
                     }));
             }
             // A number member (`pair.0`) is a tuple's positional
@@ -42587,6 +43651,7 @@ impl<'src> Analyzer<'src> {
                                 id: inner_id,
                                 subject_id,
                                 member_name: name,
+                                variant: None,
                             }));
                         (inner_id, *fraction_part)
                     }
@@ -42597,6 +43662,24 @@ impl<'src> Analyzer<'src> {
                         id,
                         subject_id: final_subject,
                         member_name: final_member,
+                        variant: None,
+                    }));
+            }
+            // B711 S3a: `Doc.title::Some`, `Doc.shape::Rect.0` — a key's
+            // variant step, resolved like a field step once its subject is.
+            Node::KeyVariant((name, name_span), position) => {
+                self.member_name_spans.insert(id, *name_span);
+                // B711 S3c: a field-syntax read before it may fold into the
+                // partial door's key (`app.owner::Some`).
+                self.field_syntax_step_subjects.insert(subject_id);
+                self.constraints
+                    .push(Constraint::FieldAccessor(FieldAccessorConstraint {
+                        id,
+                        subject_id,
+                        member_name: name,
+                        variant: Some(KeyVariantWritten {
+                            position: *position,
+                        }),
                     }));
             }
             Node::Call(call_subject, call_generic_arguments, call_arguments) => {
@@ -44139,7 +45222,7 @@ impl<'src> Analyzer<'src> {
         // function has nothing to check against — a clean error (v1;
         // proposal/try-and-lift.md §2).
         match self.return_type_stack.last() {
-            Some(ReturnFrame::Function(_, declared)) => {
+            Some(ReturnFrame::Function(_, declared, _)) => {
                 let return_type_id = *declared;
                 self.constraints.push(Constraint::TryAssert {
                     id,
@@ -44263,6 +45346,75 @@ impl<'src> Analyzer<'src> {
         None
     }
 
+    /// B753: record the return LEAVES of `value` — a return position (a body's
+    /// tail, a `ret`'s value) of a function whose declared return is a view —
+    /// so that [`Self::walk_view_return_leaf`] walks each as the view it is.
+    /// A leaf is what the position evaluates to: an `if`'s arms, a `match`'s
+    /// legs and a block's tail are looked through, anything else is one. The
+    /// recursion stops there, so a closure's tail is never this function's.
+    fn register_view_return_leaves(&mut self, value: &'src Spanned<Node<'src>>, mutable: bool) {
+        match &value.0 {
+            Node::Block(body) => self.register_view_return_leaves(&body.0.1, mutable),
+            Node::LiftGroup(inner) => self.register_view_return_leaves(inner, mutable),
+            Node::If(branch) => self.register_view_return_leaves_if(branch, mutable),
+            Node::Match(_, legs) => {
+                for (_, _, body) in &legs.0 {
+                    self.register_view_return_leaves(body, mutable);
+                }
+            }
+            _ => {
+                self.view_return_leaves
+                    .insert(value as *const Spanned<Node> as usize, mutable);
+            }
+        }
+    }
+
+    fn register_view_return_leaves_if(&mut self, branch: &'src NodeIfBranch<'src>, mutable: bool) {
+        match branch {
+            NodeIfBranch::If(if_) => {
+                self.register_view_return_leaves(&if_.then.0.1, mutable);
+                if let Some((else_, _)) = &if_.else_ {
+                    self.register_view_return_leaves_if(else_, mutable);
+                }
+            }
+            NodeIfBranch::Else((body, _)) => self.register_view_return_leaves(&body.1, mutable),
+        }
+    }
+
+    /// B753: a return leaf of a view-returning function (spec memory.md §6.5).
+    /// The signature says a view leaves, so a leaf that names a PLACE — a
+    /// binding, a field or tuple position, an element, a `*v` — is the view
+    /// of that place: `fun title_of(t: &mut Task): &mut str borrows t {
+    /// t.title }` means `&mut t.title`, and walks as exactly that `Reference`
+    /// over the leaf, so the checks a written `&mut place` meets (rule 3's
+    /// escape, a writable view of a readonly root) and both emitters'
+    /// treatment of one apply to it unchanged. Before this the leaf walked as
+    /// a value: the JS emitter handed back a scalar field's value where the
+    /// caller reads a `(base, key)` pair, the Rust emitter rendered a value
+    /// against a `&mut` signature, and a leaf naming a local escaped the
+    /// check that refuses `&mut local`.
+    ///
+    /// Any other leaf ([`names_a_place`] says which) walks as itself: a call
+    /// already answers a view or is refused as one, and a value (`5`, `a +
+    /// b`) has no place to view.
+    #[inline(never)]
+    fn walk_view_return_leaf(
+        &mut self,
+        node: &'src Spanned<Node<'src>>,
+        mutable: bool,
+        scope_id: Id,
+    ) -> Id {
+        // The leaf's own entry was consumed by the caller, so this walks it
+        // as the expression it is.
+        let operand_id = self.walk_expr_node(node, scope_id);
+        let id = self.new_entity_id();
+        self.expr_id_to_expr_map
+            .insert(id, Expr::Reference(operand_id, mutable));
+        self.span_map.insert(id, &node.1);
+        self.expr_id_to_scope_id_map.insert(id, scope_id);
+        id
+    }
+
     /// `walk_expr_node_inner`'s `Node::FuncReturn` arm, out of line (N169): its
     /// locals live only while this arm runs, not in the recursion's shared
     /// frame (the `tests/deep_nesting.rs` header measures that frame).
@@ -44275,6 +45427,14 @@ impl<'src> Analyzer<'src> {
         let Node::FuncReturn(value) = &node.0 else {
             unreachable!("only the `Node::FuncReturn` arm walks here")
         };
+        // B753: under a view return, the value's leaves are return leaves
+        // exactly as the tail's are.
+        if let (Some(value), Some(ReturnFrame::Function(_, _, Some(mutable)))) =
+            (value, self.return_type_stack.last())
+        {
+            let mutable = *mutable;
+            self.register_view_return_leaves(value, mutable);
+        }
         let value_id = value
             .as_ref()
             .map(|value| self.walk_expr_node(value, scope_id));
@@ -44287,7 +45447,7 @@ impl<'src> Analyzer<'src> {
         // part in the inferred return type instead
         // (proposal/ret-checking.md rules 3 and 4).
         match self.return_type_stack.last_mut() {
-            Some(ReturnFrame::Function(function_id, declared)) => {
+            Some(ReturnFrame::Function(function_id, declared, _)) => {
                 let function_id = *function_id;
                 let return_type_id = *declared;
                 let checked_id = value_id.unwrap_or_else(|| {
@@ -44560,8 +45720,14 @@ impl<'src> Analyzer<'src> {
             // return type; without one they COLLECT, and the function's
             // return type is inferred from them together with its tail
             // (proposal/ret-checking.md rules 2 and 3).
+            // B753: a declared VIEW return makes every return leaf that names a
+            // place the view of it (`view_return_leaves`).
+            let view_return = match function.return_type.as_deref().map(|spanned| &spanned.0) {
+                Some(Node::Reference(mutable, _)) => Some(*mutable),
+                _ => None,
+            };
             self.return_type_stack.push(match return_type_id {
-                Some(declared) => ReturnFrame::Function(id, declared),
+                Some(declared) => ReturnFrame::Function(id, declared, view_return),
                 None => ReturnFrame::Inferred { rets: Vec::new() },
             });
             let (ids, expr_id, body_statement_ids) = match &function.body {
@@ -44578,6 +45744,9 @@ impl<'src> Analyzer<'src> {
                     // (S3, editing-dx.md §3.7).
                     let body_statement_ids = statement_ids.clone();
                     ids.extend(statement_ids);
+                    if let Some(mutable) = view_return {
+                        self.register_view_return_leaves(&body.0.1, mutable);
+                    }
                     let expr_id = self.walk_expr_node(&body.0.1, body_scope_id);
                     (ids, expr_id, body_statement_ids)
                 }
@@ -44724,8 +45893,33 @@ impl<'src> Analyzer<'src> {
                         .collect(),
                     rpc: function.rpc,
                     trait_only: function.trait_only,
+                    field_syntax: function.field_syntax,
                 },
             );
+            // B711 S2a: a `[field_syntax]` method of an inherent impl is
+            // banked for the impl's registration, which pairs it with the
+            // block (`field_syntax_methods`). A trait's method and a trait
+            // impl's are refused by name: field syntax reads through a
+            // concrete receiver's own surface, and a bound or `dyn` receiver
+            // has no fields to fall back from (the ruled door is a method,
+            // R6; a trait door is open).
+            if function.field_syntax {
+                if self.walking_trait_body || self.walking_trait_impl_body {
+                    self.diagnostics.push(Error {
+                        trace: Vec::new(),
+                        note: None,
+                        span: function.name.1,
+                        msg: if self.walking_trait_body {
+                            FIELD_SYNTAX_IN_A_TRAIT
+                        } else {
+                            FIELD_SYNTAX_IN_A_TRAIT_IMPL
+                        }
+                        .to_string(),
+                    });
+                } else if self.walking_member_body {
+                    self.field_syntax_pending.push(id);
+                }
+            }
             Some(Expr::Function(id))
         }
     }
@@ -45095,7 +46289,11 @@ impl<'src> Analyzer<'src> {
         self.walking_member_body = true;
         let was_walking_trait_impl_body = self.walking_trait_impl_body;
         self.walking_trait_impl_body = !traits.is_empty();
+        let field_syntax_pending_from = self.field_syntax_pending.len();
         self.walk_expr_nodes(&body.0, body_scope_id);
+        let field_syntax_declared = self
+            .field_syntax_pending
+            .split_off(field_syntax_pending_from);
         self.walking_trait_impl_body = was_walking_trait_impl_body;
         self.current_impl_subject_name = outer_impl_subject;
         self.walking_member_body = was_walking_member_body;
@@ -45169,6 +46367,22 @@ impl<'src> Analyzer<'src> {
                     scope_id,
                     members: declared_members.clone(),
                 }));
+        }
+        // B711 S2a: the block's `[field_syntax]` methods, as members of this
+        // implementation (`crate::field_syntax` reads them; the declaration
+        // check holds their signatures). Nothing is paid by a block that
+        // declares none.
+        for function_id in field_syntax_declared {
+            if let Some(member_id) = declarations.values().copied().find(|member_id| {
+                *member_id == function_id
+                    || matches!(
+                        self.expr_id_to_expr_map.get(member_id),
+                        Some(Expr::Function(target)) if *target == function_id
+                    )
+            }) {
+                self.field_syntax_methods
+                    .push((implementation_index, member_id));
+            }
         }
         self.implementations.push(Implementation {
             subject,
@@ -50806,6 +52020,23 @@ impl<'src> Analyzer<'src> {
                 }
             }
             Expr::Function(function_id) => Type::Function(*function_id),
+            // B711: a key literal over a generic struct; one over any other struct
+            // recorded its type when it resolved.
+            Expr::Key(steps) => {
+                let steps = steps.clone();
+                let key_type = self.key_literal_type(&steps, &constraint, substitution_context);
+                // B711 S3a: a total literal that lands where a `MaybeKey` is
+                // expected IS one from then on, so every later read agrees.
+                if let Type::Struct(kind, _) = &key_type
+                    && Some(*kind) == self.maybe_key_struct_id
+                    && !key_steps_are_partial(&steps)
+                    && !self.type_has_an_unknown_hole(&key_type)
+                {
+                    let type_id = key_type.clone().get_type_id(self);
+                    self.resolved_types.insert(expr_id, type_id);
+                }
+                key_type
+            }
             Expr::Struct(struct_id) => Type::Struct(*struct_id, Vec::new()),
             Expr::Enum(enum_id) => Type::Enum(*enum_id, Vec::new()),
             // A bare variant reference is a value of the enum (e.g. `None`); a
@@ -55094,7 +56325,55 @@ impl<'src> Analyzer<'src> {
             // the editor is acting on — so record only that seed.
             if self.prelude_entry_scope == Some(scope_id) {
                 self.prelude_entry_bindings.extend(entry_bindings);
+                if let Some(deferred) = self.prelude_deferred.get(&prelude_scope_id) {
+                    self.prelude_entry_deferred.extend(deferred.iter().copied());
+                }
             }
+        }
+    }
+
+    /// M211: whether this import is a std file's `pkg::key::Key` while
+    /// `std::key` is not loaded — which is only ever a prelude's on-demand
+    /// re-export, since every other import of it loads the module (the loader
+    /// drops only the re-export's request, [`drop_on_demand_reexports`]). It
+    /// resolves to nothing, in silence: the program names no `Key`, so the
+    /// ambient name it would publish has nothing to answer.
+    fn is_deferred_on_demand_import(
+        &self,
+        path: &[(&'src str, Span)],
+        name: &str,
+        source_id: SourceId,
+    ) -> bool {
+        // The leaf first: it rejects almost every import in one comparison.
+        if !STD_KEY_AMBIENT.contains(&name) {
+            return false;
+        }
+        let [("pkg", _), (STD_KEY_MODULE, _)] = path else {
+            return false;
+        };
+        if !self.std_sources.contains(&source_id) {
+            return false;
+        }
+        let Some(namespace_id) = self.resolve_import_root("pkg", source_id) else {
+            return false;
+        };
+        let Some(module) = self.modules.get(&namespace_id) else {
+            return false;
+        };
+        self.scopes
+            .get(&module.body.1)
+            .is_some_and(|scope| !scope.name_to_id_map.contains_key(STD_KEY_MODULE))
+    }
+
+    /// M211: records `name` as a deferred ambient name of the prelude scope
+    /// `scope_id` and takes it out of the names the scope publishes.
+    fn defer_on_demand_name(&mut self, scope_id: Id, name: &'src str) {
+        if let Some(published) = self.prelude_exports.get_mut(&scope_id) {
+            published.retain(|published| *published != name);
+        }
+        let deferred = self.prelude_deferred.entry(scope_id).or_default();
+        if !deferred.contains(&name) {
+            deferred.push(name);
         }
     }
 
@@ -55248,6 +56527,10 @@ impl<'src> Analyzer<'src> {
     ) -> bool {
         if name == crate::node::GLOB_IMPORT_LEAF {
             return self.resolve_glob_reexport(path, scope_id, span, report, source_id);
+        }
+        if alias.is_none() && self.is_deferred_on_demand_import(path, name, source_id) {
+            self.defer_on_demand_name(scope_id, name);
+            return true;
         }
         // The segments to walk, each with its source span. A `self` leaf re-binds
         // the namespace it sits in (e.g. `Option::{ self }` binds `Option`);
@@ -57584,6 +58867,27 @@ impl<'src> Analyzer<'src> {
                  {from} of the value and slot {to} here, {LABEL_CONTRADICTION_STEER}"
             );
         }
+        // B711 S3a: the two key kinds. A total key widens with `.maybe()`;
+        // a partial one has no total form.
+        if let (Type::Struct(wanted, _), Type::Struct(given, _)) = (expected_type, got_type)
+            && self.key_struct_id.is_some()
+            && self.maybe_key_struct_id.is_some()
+        {
+            if Some(*wanted) == self.key_struct_id && Some(*given) == self.maybe_key_struct_id {
+                return format!(
+                    "Expected {expected}, but got {got} instead: this key's path has a step that \
+                     may find nothing (a variant step, a list's or an array's position, or a \
+                     map's entry), so it is a `MaybeKey`, which reaches its place with `get`, \
+                     `view`, `change` or `put`; a `Key` names a place that is always there"
+                );
+            }
+            if Some(*wanted) == self.maybe_key_struct_id && Some(*given) == self.key_struct_id {
+                return format!(
+                    "Expected {expected}, but got {got} instead: a total key held in a value \
+                     becomes a `MaybeKey` with `.maybe()` (a key literal needs no call)"
+                );
+            }
+        }
         match self.numeric_conversion_target(expected_type, got_type) {
             Some("usize") => format!(
                 "Expected usize (an index: a position, a length or a count), but got {got} \
@@ -59109,6 +60413,10 @@ impl<'src> Analyzer<'src> {
         // inferred (a local pointing at a function, a static accessor, etc.).
         if !self.expr_id_to_expr_map.contains_key(&subject_id) {
             return Resolution::Deferred;
+        }
+        // B711 S5: `Key::fields<S>()` is the tuple of `S`'s keys.
+        if self.key_family_accessors.contains(&subject_id) {
+            return self.resolve_key_family_call(constraint);
         }
         // `Trait::member(receiver, ..)` (B57 §3.1): the accessor holds the
         // TRAIT's declaration; which implementation actually runs is the
@@ -61336,9 +62644,13 @@ impl<'src> Analyzer<'src> {
                 // If a FIELD of that name exists, the fix is syntax, not a
                 // missing method — method lookup does not fall back to fields
                 // (B4: steer to the one edit that resolves it).
-                let field_steer = self
-                    .same_named_field_steer(id, &subject_type, member_name)
-                    .unwrap_or_default();
+                let field_steer = match self.same_named_field_steer(id, &subject_type, member_name)
+                {
+                    Some(steer) => steer,
+                    None => self
+                        .field_syntax_call_steer(subject_id, &subject_type, member_name)
+                        .unwrap_or_default(),
+                };
                 // If an UNLOADED std module implements it for this type, the fix
                 // is an import, not a definition (std-surface.md §5 — the
                 // `42.to_string()` complaint that opened I4).
@@ -66134,6 +67446,15 @@ impl<'src> Analyzer<'src> {
             return;
         }
         let always_loaded = self.always_loaded_std_files();
+        // B711 S3b: an entry step's `hash()` is the compiler's, not the author's.
+        let minted: HashSet<Id> = self
+            .key_entry_hashes
+            .keys()
+            .filter_map(|entity| match self.expr_id_to_expr_map.get(entity) {
+                Some(Expr::Call(call_id)) => Some(*call_id),
+                _ => None,
+            })
+            .collect();
         let mut sites: Vec<(SourceId, Span, ScopedMember, &'src str, Id)> = Vec::new();
         let calls: Vec<(Id, Id, Id)> = self
             .function_calls
@@ -66209,6 +67530,7 @@ impl<'src> Analyzer<'src> {
             // calls what its own expansion needs.
             if providing.iter().any(|file| files.contains(file))
                 || self.derived_origin_file(*call_id).is_some()
+                || minted.contains(call_id)
             {
                 continue;
             }
@@ -68931,10 +70253,10 @@ impl<'src> Analyzer<'src> {
         value_span: Span,
     ) -> Resolution {
         match self.expr_id_to_expr_map.get(&target_id) {
-            // A149 S4: a field-syntax read is never a place, and the place
-            // check says so with the steer; its handle type is no slot type to
-            // check the value against.
-            Some(Expr::Call(_)) if self.field_syntax_reads.contains(&target_id) => {
+            // A149 S4, B711: a field-syntax read is never a place, and the
+            // place check says so with the steer; its handle type is no slot
+            // type to check the value against.
+            Some(Expr::Call(_)) if self.field_syntax_keyed.contains_key(&target_id) => {
                 return Resolution::Resolved;
             }
             Some(Expr::Field(..) | Expr::TupleIndex(..) | Expr::Index(..) | Expr::Call(_)) => {}
@@ -69115,6 +70437,33 @@ impl<'src> Analyzer<'src> {
             }
         }
         let struct_ = self.structs.get(&struct_id).expect("checked above");
+        // B711 S1c: an `external` struct is opaque — it has no fields to write,
+        // and its values come from the host or the intrinsics that answer one
+        // (a `TupleKey` from `keys()` and `entries()` alone, so a key always
+        // names a position its family has). A literal of one built a value no
+        // operation can read.
+        if struct_.external {
+            let span = self
+                .span_map
+                .get(&constraint.initializer_id)
+                .map(|span| **span)
+                .unwrap_or(constraint.fields_span);
+            let origin = if Some(struct_id) == self.tuple_key_struct_id {
+                "a tuple key is minted only by `keys()` and `entries()`"
+            } else {
+                "a value of it comes from the functions that answer one"
+            };
+            self.diagnostics.push(Error {
+                trace: Vec::new(),
+                note: None,
+                span,
+                msg: format!(
+                    "`{}` is an `external` struct, which no literal can build: {origin}",
+                    constraint.struct_name
+                ),
+            });
+            return Resolution::Failed;
+        }
         let generic_param_ids = struct_.generic_parameter_constraint_ids.clone();
         let struct_fields = struct_.fields.clone();
         let struct_name_span = struct_.name_span;
@@ -69559,6 +70908,14 @@ impl<'src> Analyzer<'src> {
         if !self.expr_id_to_expr_map.contains_key(&subject_id) {
             return Resolution::Deferred;
         }
+        if let Some(written) = &constraint.variant {
+            let folded = self.field_syntax_folds.get(&subject_id).copied();
+            let resolution = self.resolve_key_variant_step(id, subject_id, member_name, written);
+            return self.finish_partial_fold(id, folded, resolution);
+        }
+        if let Some(resolution) = self.resolve_key_step(id, subject_id, member_name) {
+            return resolution;
+        }
         let subject_type = self.infer_type(subject_id, &Type::Unknown, &HashMap::default());
         match subject_type {
             Type::Unresolved => Resolution::Deferred,
@@ -69704,36 +71061,22 @@ impl<'src> Analyzer<'src> {
                         Resolution::Resolved
                     }
                     None => {
-                        // A149 S4: on a store handle, a field of the struct it
-                        // handles reads through its projection —
-                        // `app.user.name` is `app.user().name()`.
+                        // B711 S2a: the handle door — `user.name` is
+                        // `user.at(User.name)` on a receiver whose type has a
+                        // `[field_syntax]` method (std's store handles among
+                        // them, S2b: `app.user` is `app.field(App.user)`).
                         let handle_type = Type::Struct(struct_id, arguments.clone());
                         self.note_member_query(&handle_type, member_name);
                         match self.field_syntax().read(&handle_type, member_name) {
-                            crate::field_syntax::Reading::Projection(_) => {
-                                self.read_field_through_projection(id, subject_id, member_name);
-                                return Resolution::Resolved;
-                            }
-                            crate::field_syntax::Reading::Unprojected(subject) => {
-                                let subject_name = self
-                                    .structs
-                                    .get(&subject)
-                                    .map_or("", |subject| subject.name);
-                                self.diagnostics.push(Error {
-                                    trace: Vec::new(),
-                                    note: None,
-                                    span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
-                                    msg: format!(
-                                        "`{member_name}` is a field of `{subject_name}`, and this \
-                                         `{struct_name}<{subject_name}>` has no projection named \
-                                         `{member_name}` to read it through: `{subject_name}` does \
-                                         not `[derive(Storable)]`, or the field's projection is \
-                                         renamed with `[reactive(name = \"..\")]` — call the \
-                                         projection by its own name"
-                                    ),
-                                });
-                                self.expr_id_to_expr_map.insert(id, Expr::Error);
-                                return Resolution::Failed;
+                            crate::field_syntax::Reading::Keyed(keyed) => {
+                                return self.read_field_through_key(
+                                    id,
+                                    subject_id,
+                                    &handle_type,
+                                    struct_name,
+                                    member_name,
+                                    keyed,
+                                );
                             }
                             crate::field_syntax::Reading::Inapplicable => {}
                         }
@@ -69807,6 +71150,1376 @@ impl<'src> Analyzer<'src> {
                 Resolution::Failed
             }
         }
+    }
+
+    /// B711: `S.x` and `S.a.b`, key literals (`proposal/struct-keys.md` §3.1).
+    ///
+    /// `subject` is either a struct TYPE written as a bare name (the root,
+    /// admitted by `resolve_prepped_local` from `key_root_uses`) or a key
+    /// literal already resolved (a path continues: `Task.meta` then `.owner`,
+    /// or past a variant step, `Doc.owner::Some.name`). Answers `None` for
+    /// every other subject, which is then the ordinary member access — a value
+    /// named like a type never gets here (R9).
+    ///
+    /// The step names a field of the struct the path has reached so far, under
+    /// the rules a member access `s.x` of that struct follows: an `[internal]`
+    /// std field is no member outside std. A field step reaches ONLY a
+    /// struct's own fields: a step into an `Option` or an enum is a variant
+    /// step (`::Some`, [`Self::resolve_key_variant_step`]); one into a list, a
+    /// map, a tuple or a type parameter is refused.
+    fn resolve_key_step(
+        &mut self,
+        id: Id,
+        subject_id: Id,
+        member_name: &'src str,
+    ) -> Option<Resolution> {
+        // M211: the refusals below need nothing from `std::key`, so they are
+        // said whether it loaded or not — `i32.max` is refused with the same
+        // words in a program the module is never seeded for. Only a key that
+        // IS built needs `Key`; see the end.
+        let (root, mut steps) = self.key_literal_subject(subject_id)?;
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        let reached = self.key_path_type(root, &steps)?;
+        let path_so_far = self.key_path_spelling(root, &steps);
+        let (owner, field_index) =
+            match self.key_step_into(id, &reached, steps.is_empty(), &path_so_far, member_name) {
+                Ok(step) => step,
+                Err(msg) => return Some(self.refuse_key_step(id, span, msg)),
+            };
+        steps.push(KeyLiteralStep::Field(owner, field_index));
+        Some(self.record_key_literal(id, steps, &path_so_far, member_name))
+    }
+
+    /// B711: the root and the steps so far of a key literal's SUBJECT — a
+    /// struct type written as a bare name or path (no steps yet), or a key
+    /// literal (its steps) — or `None` when the subject is a value.
+    fn key_literal_subject(&self, subject_id: Id) -> Option<(Id, Vec<KeyLiteralStep>)> {
+        match self.expr_id_to_expr_map.get(&subject_id) {
+            Some(Expr::Local(target)) if self.key_root_uses.contains(&subject_id) => {
+                match self.expr_id_to_expr_map.get(target) {
+                    Some(Expr::Struct(struct_id)) => Some((*struct_id, Vec::new())),
+                    _ => None,
+                }
+            }
+            Some(Expr::Key(steps)) => Some((steps.first()?.owner()?, steps.clone())),
+            _ => None,
+        }
+    }
+
+    /// A key step's refusal at `span`: the message, and the step an error.
+    fn refuse_key_step(&mut self, id: Id, span: Span, msg: String) -> Resolution {
+        self.diagnostics.push(Error {
+            trace: Vec::new(),
+            note: None,
+            span,
+            msg,
+        });
+        self.expr_id_to_expr_map.insert(id, Expr::Error);
+        Resolution::Failed
+    }
+
+    /// B711: entity `id` is the key literal `steps` (its last step just
+    /// resolved, written `{path_so_far}` then `{step_written}`). Its type is
+    /// the expectation's, asked afresh each time ([`Self::key_literal_type`]):
+    /// a generic root takes its arguments from where the key lands (R8), and a
+    /// TOTAL literal is a `MaybeKey` where one is expected (S3a) — a literal
+    /// takes its type from its position, as an unsuffixed number does.
+    fn record_key_literal(
+        &mut self,
+        id: Id,
+        steps: Vec<KeyLiteralStep>,
+        path_so_far: &str,
+        step_written: &str,
+    ) -> Resolution {
+        // M211: a key literal stands here, so the loader's seed
+        // (`seeds_std_key`) must have loaded `std::key`. A miss is a defect in
+        // the seed, said as one rather than compiled as a member access.
+        if self.key_struct_id.is_none() || self.maybe_key_struct_id.is_none() {
+            let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+            return self.refuse_key_step(
+                id,
+                span,
+                format!(
+                    "internal error: `{path_so_far}{step_written}` is a key literal, and \
+                     `std::key` was not loaded for it (M211: the loader's key seed missed it)"
+                ),
+            );
+        }
+        // A non-generic root's PARTIAL literal has its type now, a
+        // `MaybeKey`. A TOTAL one is a `Key` unless it lands where a
+        // `MaybeKey` is expected (a literal takes the expected kind), so its
+        // type is decided by the first expectation that names a `MaybeKey`
+        // (`Expr::Key` in `infer_type_path`) and otherwise settled as a `Key`
+        // once the fixpoint ends ([`Self::settle_key_literal_types`]). A
+        // generic root's is the expectation's (R8).
+        let root_is_generic = steps
+            .first()
+            .and_then(|step| step.owner())
+            .is_some_and(|root| {
+                self.structs
+                    .get(&root)
+                    .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty())
+            });
+        let partial = key_steps_are_partial(&steps);
+        let typed = (!root_is_generic && partial)
+            .then(|| self.key_literal_type(&steps, &Type::Unknown, &HashMap::default()));
+        self.expr_id_to_expr_map.insert(id, Expr::Key(steps));
+        if !root_is_generic && !partial {
+            self.unsettled_key_literals.push(id);
+        }
+        if let Some(key_type) = typed.filter(|key_type| !matches!(key_type, Type::Unresolved)) {
+            let key_type = key_type.get_type_id(self);
+            self.expr_id_to_type_id_map.insert(id, key_type);
+            self.resolved_types.insert(id, key_type);
+        }
+        Resolution::Resolved
+    }
+
+    /// B711 S3a: once the fixpoint ends, a total key literal no `MaybeKey`
+    /// expectation reached is the `Key` its steps spell.
+    fn settle_key_literal_types(&mut self) {
+        for id in std::mem::take(&mut self.unsettled_key_literals) {
+            if self.resolved_types.contains_key(&id)
+                || self.expr_id_to_type_id_map.contains_key(&id)
+            {
+                continue;
+            }
+            let Some(Expr::Key(steps)) = self.expr_id_to_expr_map.get(&id) else {
+                continue;
+            };
+            let steps = steps.clone();
+            let key_type = self.key_literal_type(&steps, &Type::Unknown, &HashMap::default());
+            if matches!(key_type, Type::Unresolved) {
+                continue;
+            }
+            let type_id = key_type.get_type_id(self);
+            self.expr_id_to_type_id_map.insert(id, type_id);
+            self.resolved_types.insert(id, type_id);
+        }
+    }
+
+    /// B711: a key path as a literal spells it, root first: `Task.meta`,
+    /// `Doc.shape::Rect.0`, for diagnostics.
+    fn key_path_spelling(&self, root: Id, steps: &[KeyLiteralStep]) -> String {
+        let mut path = self
+            .structs
+            .get(&root)
+            .map_or("", |struct_| struct_.name)
+            .to_string();
+        for step in steps {
+            match *step {
+                KeyLiteralStep::Field(owner, index) => {
+                    if let Some(field) = self
+                        .structs
+                        .get(&owner)
+                        .and_then(|struct_| struct_.fields.get(index))
+                    {
+                        path.push('.');
+                        path.push_str(field.name);
+                    }
+                }
+                KeyLiteralStep::Variant(owner, variant, slot) => {
+                    if let Some(declared) = self
+                        .enums
+                        .get(&owner)
+                        .and_then(|enum_| enum_.variants.get(variant))
+                    {
+                        path.push_str("::");
+                        path.push_str(declared.name);
+                        if declared.data_type_ids.len() > 1 {
+                            path.push('.');
+                            path.push_str(&slot.to_string());
+                        }
+                    }
+                }
+                // S3b: a value step as written, its operand by its source
+                // text where it is one line (`Doc.tags[i]`).
+                KeyLiteralStep::Position(operand) => {
+                    path.push('[');
+                    path.push_str(&self.key_operand_written(operand));
+                    path.push(']');
+                }
+                KeyLiteralStep::Entry(hash) => {
+                    let operand = self.key_entry_hashes.get(&hash).copied().unwrap_or(hash);
+                    path.push('[');
+                    path.push_str(&self.key_operand_written(operand));
+                    path.push(']');
+                }
+            }
+        }
+        path
+    }
+
+    /// B711 S3b: a value step's bracket as its source writes it, for
+    /// diagnostics — `..` where it spans lines or has no text.
+    fn key_operand_written(&self, operand: Id) -> String {
+        self.source_of_id(operand)
+            .and_then(|source| self.source_text(source))
+            .and_then(|text| {
+                let span = **self.span_map.get(&operand)?;
+                text.get(span.into_range())
+            })
+            .filter(|text| !text.contains('\n') && !text.is_empty())
+            .unwrap_or("..")
+            .to_string()
+    }
+
+    /// B711 S3a (`proposal/struct-keys.md` §3.4, R4): `::Variant` and its
+    /// optional payload position after a key literal — `Doc.title::Some`,
+    /// `Doc.shape::Rect.0`. The step reaches one slot of the variant's payload
+    /// and may miss, so the literal is a `MaybeKey`. The position may be left
+    /// out of a one-slot payload; a payload of several slots is reached one
+    /// slot at a time, and a unit variant has no place to name.
+    ///
+    /// Only a key's path takes a variant step: on a VALUE (`doc.title::Some`,
+    /// a store handle's `app.title::Some`) it is refused with the forms that
+    /// test a value's variant.
+    fn resolve_key_variant_step(
+        &mut self,
+        id: Id,
+        subject_id: Id,
+        variant_name: &'src str,
+        written: &KeyVariantWritten<'src>,
+    ) -> Resolution {
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        if matches!(self.expr_id_to_expr_map.get(&subject_id), Some(Expr::Error)) {
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Resolution::Failed;
+        }
+        let Some((root, mut steps)) = self.key_literal_subject(subject_id) else {
+            // A value: say so once its type is known (or it never will be).
+            let subject_type = self.infer_type(subject_id, &Type::Unknown, &HashMap::default());
+            if matches!(subject_type, Type::Unresolved) {
+                return Resolution::Deferred;
+            }
+            let subject_written = self
+                .source_of_id(subject_id)
+                .and_then(|source| self.source_text(source))
+                .and_then(|text| {
+                    let subject_span = **self.span_map.get(&subject_id)?;
+                    text.get(subject_span.into_range())
+                })
+                .filter(|text| !text.contains('\n'))
+                .map_or_else(|| "this".to_string(), |text| format!("`{text}`"));
+            let shown = if variant_name.is_empty() {
+                "Variant"
+            } else {
+                variant_name
+            };
+            return self.refuse_key_step(
+                id,
+                span,
+                format!(
+                    "a variant step (`::{shown}`) stands only in a key literal's path, rooted at \
+                     a struct type (`Doc.title::Some`), and {subject_written} is a value: to \
+                     test a value's variant write `{} is {shown}(..)` or `match`",
+                    subject_written.trim_matches('`')
+                ),
+            );
+        };
+        let path_so_far = self.key_path_spelling(root, &steps);
+        let Some(reached) = self.key_path_type(root, &steps) else {
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Resolution::Failed;
+        };
+        let reached_name = self.pretty_print_type(&reached, &HashMap::default());
+        let (enum_id, arguments) = match &reached {
+            Type::Enum(enum_id, arguments) => (*enum_id, arguments.clone()),
+            _ => {
+                return self.refuse_key_step(
+                    id,
+                    span,
+                    format!(
+                        "a variant step reaches into an `Option` or an enum's payload: \
+                         `{path_so_far}` has type `{reached_name}`, which has no variants"
+                    ),
+                );
+            }
+        };
+        let (enum_name, resource, variants): (&str, bool, Vec<(&str, usize, bool)>) = {
+            let Some(enum_) = self.enums.get(&enum_id) else {
+                self.expr_id_to_expr_map.insert(id, Expr::Error);
+                return Resolution::Failed;
+            };
+            (
+                enum_.name,
+                enum_.resource,
+                enum_
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        (
+                            variant.name,
+                            variant.data_type_ids.len(),
+                            variant.internal.is_some(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let enum_type = Type::Enum(enum_id, arguments).get_type_id(self);
+        if resource || self.type_is_resource(enum_type) {
+            return self.refuse_key_step(
+                id,
+                span,
+                format!(
+                    "`{enum_name}` is a resource, and a key cannot reach into a resource's \
+                     payload: a resource is moved, never copied, and a key's place reads by copy"
+                ),
+            );
+        }
+        let reachable = |this: &Self, index: usize| {
+            !variants[index].2
+                || crate::labels::internal_field_out_of_reach(
+                    this.enums
+                        .get(&enum_id)
+                        .and_then(|enum_| enum_.variants.get(index))
+                        .and_then(|variant| variant.internal),
+                    this.source_of_id(enum_id),
+                    this.source_of_id(id),
+                    &this.std_sources,
+                )
+                .is_none()
+        };
+        let payload_variants: Vec<&str> = variants
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, slots, _))| *slots > 0 && reachable(self, *index))
+            .map(|(_, (name, ..))| *name)
+            .collect();
+        let listed = || {
+            payload_variants
+                .iter()
+                .map(|name| format!("`::{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if variant_name.is_empty() {
+            return self.refuse_key_step(
+                id,
+                span,
+                format!(
+                    "expected a variant name after `::`: `{path_so_far}` is a `{reached_name}`, \
+                     whose payload variants are {}",
+                    listed()
+                ),
+            );
+        }
+        let Some(variant_index) = variants
+            .iter()
+            .position(|(name, ..)| *name == variant_name)
+            .filter(|index| reachable(self, *index))
+        else {
+            let suggestion =
+                closest_name::closest_name(variant_name, payload_variants.iter().copied())
+                    .map(|name| format!("; did you mean `{name}`?"))
+                    .unwrap_or_default();
+            return self.refuse_key_step(
+                id,
+                span,
+                format!("enum '{enum_name}' has no variant '{variant_name}'{suggestion}"),
+            );
+        };
+        let slots = variants[variant_index].1;
+        if slots == 0 {
+            return self.refuse_key_step(
+                id,
+                span,
+                format!(
+                    "`{enum_name}::{variant_name}` is a unit variant: it holds no value, so \
+                     there is no place for a key to reach; to test for it, read \
+                     `{path_so_far}` and write `is {enum_name}::{variant_name}`"
+                ),
+            );
+        }
+        let slot = match written.position {
+            Some((digits, _)) => match digits.parse::<usize>() {
+                Ok(slot) if slot < slots => slot,
+                _ => {
+                    let positions = if slots == 1 {
+                        "one slot, at position 0".to_string()
+                    } else {
+                        format!("{slots} slots, at positions 0 to {}", slots - 1)
+                    };
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{enum_name}::{variant_name}`'s payload has {positions}: \
+                             `.{digits}` is out of range"
+                        ),
+                    );
+                }
+            },
+            None if slots > 1 => {
+                return self.refuse_key_step(
+                    id,
+                    span,
+                    format!(
+                        "`{enum_name}::{variant_name}` holds {slots} values, and a key reaches \
+                         one slot at a time: name it by its position, `{path_so_far}::{variant_name}.0` \
+                         to `{path_so_far}::{variant_name}.{}`",
+                        slots - 1
+                    ),
+                );
+            }
+            None => 0,
+        };
+        steps.push(KeyLiteralStep::Variant(enum_id, variant_index, slot));
+        let written_step = format!("::{variant_name}");
+        self.record_key_literal(id, steps, &path_so_far, &written_step)
+    }
+
+    /// B711 S3b (`proposal/struct-keys.md` §3.4, R5): `[value]` after a key
+    /// literal — `Doc.tags[i]`, `Doc.scores[name]`, `Doc.grid[2]` — a step
+    /// that holds a value: a list's or a fixed array's POSITION (a `usize`),
+    /// or a map's ENTRY (the map's key type, held as its `Hash`). The bracket
+    /// is evaluated where the literal is written. Either step may miss, so
+    /// the literal is a `MaybeKey`. Only a `List`, a `[T; n]` and a `HashMap`
+    /// take one (R13: no library defines steps of its own).
+    ///
+    /// Asked only of a key literal's path (`key_literal_subject`); every other
+    /// subscript keeps its meaning.
+    fn resolve_key_value_step(
+        &mut self,
+        id: Id,
+        index_id: Id,
+        root: Id,
+        mut steps: Vec<KeyLiteralStep>,
+    ) -> Resolution {
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        let path_so_far = self.key_path_spelling(root, &steps);
+        let Some(reached) = self.key_path_type(root, &steps) else {
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Resolution::Failed;
+        };
+        let reached_name = self.pretty_print_type(&reached, &HashMap::default());
+        let bracket = self.key_operand_written(index_id);
+        let list_id = self.primitive_struct_ids.get("List").copied();
+        let map_id = self.primitive_struct_ids.get("HashMap").copied();
+        let position = |this: &mut Self| {
+            let usize_id = this.primitive_struct_ids.get("usize").copied()?;
+            Some(Type::Struct(usize_id, Vec::new()))
+        };
+        match &reached {
+            Type::Struct(list, arguments) if Some(*list) == list_id && arguments.len() == 1 => {
+                let Some(expected) = position(self) else {
+                    return Resolution::Failed;
+                };
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                steps.push(KeyLiteralStep::Position(index_id));
+            }
+            Type::Array(_, length) => {
+                let length = *length;
+                let Some(expected) = position(self) else {
+                    return Resolution::Failed;
+                };
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                // A position the TYPE proves is never there names no place:
+                // refused, as the array's own subscript refuses it.
+                let literal = match self.expr_id_to_expr_map.get(&index_id) {
+                    Some(Expr::Number(whole, None, _)) => whole.parse::<usize>().ok(),
+                    _ => None,
+                };
+                if let Some(literal) = literal
+                    && let Some(length) = self.type_id_to_type_map.array_length(length)
+                    && literal >= length
+                {
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is a `{reached_name}`, whose positions are 0 to {}: \
+                             `[{literal}]` is never there, so it names no place a key can reach",
+                            length.saturating_sub(1)
+                        ),
+                    );
+                }
+                steps.push(KeyLiteralStep::Position(index_id));
+            }
+            Type::Struct(map, arguments) if Some(*map) == map_id && arguments.len() == 2 => {
+                let entry_type = arguments[0];
+                // A generic root's map key is the ROOT's parameter here, which
+                // the literal's landing binds only later: the bracket cannot
+                // be checked against it, so the step is refused by name.
+                let root_is_generic = self
+                    .structs
+                    .get(&root)
+                    .is_some_and(|struct_| !struct_.generic_parameter_constraint_ids.is_empty());
+                if root_is_generic && {
+                    let mut generics = Vec::new();
+                    self.collect_generics(&entry_type.get_type(self), 0, &mut generics);
+                    !generics.is_empty()
+                } {
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is a `{reached_name}` whose key type is a parameter \
+                             of the generic `{}`, and a map entry step in a key literal needs the \
+                             key type where it is written: make the key, then step with \
+                             `.entry({bracket})` where its type is known",
+                            self.structs.get(&root).map_or("", |struct_| struct_.name)
+                        ),
+                    );
+                }
+                if self.type_is_resource(entry_type) {
+                    let key_name =
+                        self.pretty_print_type(&entry_type.get_type(self), &HashMap::default());
+                    return self.refuse_key_step(
+                        id,
+                        span,
+                        format!(
+                            "`{path_so_far}` is keyed by `{key_name}`, a resource, and a key \
+                             holds its entry's key by copy: a resource is moved, never copied"
+                        ),
+                    );
+                }
+                let expected = entry_type.get_type(self);
+                if let Some(resolution) =
+                    self.check_key_bracket(id, index_id, &expected, &path_so_far, &reached_name)
+                {
+                    return resolution;
+                }
+                // A key type that is not `Hashable` makes the map type itself
+                // refused, where it is written; the step says nothing more.
+                if let Some(hashable) = self.hashable_trait_id
+                    && !matches!(expected, Type::Generic(_))
+                    && !self.type_implements_trait(&expected, hashable)
+                {
+                    self.expr_id_to_expr_map.insert(id, Expr::Error);
+                    return Resolution::Failed;
+                }
+                let hash_id = self.mint_key_entry_hash(index_id);
+                steps.push(KeyLiteralStep::Entry(hash_id));
+            }
+            _ => {
+                let what = match &reached {
+                    Type::Struct(set, _)
+                        if self.primitive_struct_ids.get("HashSet") == Some(set) =>
+                    {
+                        "a `HashSet`, which holds no place per member: test one with \
+                         `.contains(..)`"
+                            .to_string()
+                    }
+                    Type::Tuple(..) => {
+                        "a tuple, and a key does not step into a tuple's positions".to_string()
+                    }
+                    Type::Struct(struct_id, _)
+                        if self.primitive_struct_ids.values().any(|id| id == struct_id) =>
+                    {
+                        format!("a `{reached_name}`, which has no places a key can name")
+                    }
+                    Type::Struct(struct_id, _)
+                        if self
+                            .source_of_id(*struct_id)
+                            .is_some_and(|source| self.std_sources.contains(&source)) =>
+                    {
+                        format!(
+                            "std's own `{reached_name}`, whose inside a key does not reach: read \
+                             and write it through its own methods"
+                        )
+                    }
+                    Type::Struct(struct_id, _) => {
+                        let field = self
+                            .structs
+                            .get(struct_id)
+                            .and_then(|struct_| struct_.fields.first())
+                            .map_or("name", |field| field.name);
+                        format!(
+                            "a `{reached_name}`, a struct: a key reaches its fields with a field \
+                             step (`{path_so_far}.{field}`), and a type defines no steps of its own"
+                        )
+                    }
+                    Type::Enum(..) => {
+                        "an enum: a key reaches its payload with a variant step (`::Variant`)"
+                            .to_string()
+                    }
+                    Type::Generic(_) => {
+                        "a type parameter, whose places a key cannot name".to_string()
+                    }
+                    _ => format!("`{reached_name}`, which has no places a key can name"),
+                };
+                return self.refuse_key_step(
+                    id,
+                    span,
+                    format!(
+                        "a value step (`[..]`) in a key reaches a `List`'s or a fixed array's \
+                         position, or a `HashMap`'s entry, and nothing else: `{path_so_far}` is \
+                         {what}"
+                    ),
+                );
+            }
+        }
+        let written = format!("[{bracket}]");
+        self.record_key_literal(id, steps, &path_so_far, &written)
+    }
+
+    /// B711 S3b: a value step's bracket `index_id` typed against `expected` —
+    /// a position's `usize`, or a map's key type. `None` when it fits;
+    /// otherwise the step's resolution (deferred while the bracket's type is
+    /// not known, refused when it does not fit).
+    fn check_key_bracket(
+        &mut self,
+        id: Id,
+        index_id: Id,
+        expected: &Type,
+        path_so_far: &str,
+        reached_name: &str,
+    ) -> Option<Resolution> {
+        // A collection whose own type did not resolve (`HashMap<Missing, V>`)
+        // already has its diagnostic: the bracket has nothing to be checked
+        // against, and a second sentence naming `unknown` would say nothing.
+        if matches!(expected, Type::Unknown | Type::Any | Type::Never) {
+            return None;
+        }
+        let bracket_type = self.infer_type(index_id, expected, &HashMap::default());
+        match bracket_type {
+            Type::Unresolved => return Some(Resolution::Deferred),
+            Type::Unknown if self.is_unknown_closure_parameter(index_id) => {
+                return Some(Resolution::Deferred);
+            }
+            Type::Unknown | Type::Any | Type::Never => return None,
+            _ => {}
+        }
+        let expected_id = expected.clone().get_type_id(self);
+        let bracket_id = bracket_type.clone().get_type_id(self);
+        if bracket_type == *expected || self.same_type_structure(expected_id, bracket_id, 0) {
+            return None;
+        }
+        let bracket_name = self.pretty_print_type(&bracket_type, &HashMap::default());
+        let expected_name = self.pretty_print_type(expected, &HashMap::default());
+        let conversion = match self.numeric_conversion_target(expected, &bracket_type) {
+            Some(target) => format!("; convert it with `.as_{target}()`"),
+            None => String::new(),
+        };
+        let bracket = self.key_operand_written(index_id);
+        let rule = if reached_name.starts_with("HashMap") {
+            format!(
+                "`{path_so_far}` is a `{reached_name}`, so its entry step takes the map's key \
+                 type, `{expected_name}`"
+            )
+        } else {
+            format!(
+                "`{path_so_far}` is a `{reached_name}`, so its position step takes a \
+                 `{expected_name}`, the index `xs[i]` takes"
+            )
+        };
+        let span = **self.span_map.get(&index_id).unwrap_or(&&EMPTY_SPAN);
+        self.diagnostics.push(Error {
+            trace: Vec::new(),
+            note: None,
+            span,
+            msg: format!("{rule}, and `{bracket}` has type `{bracket_name}`{conversion}"),
+        });
+        self.expr_id_to_expr_map.insert(id, Expr::Error);
+        Some(Resolution::Failed)
+    }
+
+    /// B711 S3b: the `hash()` call an entry step holds — minted on the
+    /// bracket, under the bracket's span and scope, and resolved as any
+    /// method call is (so a struct key's own `Hashable` impl decides its
+    /// entry, as it decides the map's). The author wrote no call, so it is
+    /// exempt from the trait-scope rule and lists no reference.
+    fn mint_key_entry_hash(&mut self, index_id: Id) -> Id {
+        let hash_id = self.new_entity_id();
+        if let Some(span) = self.span_map.get(&index_id).copied() {
+            self.span_map.insert(hash_id, span);
+        }
+        if let Some(scope_id) = self.expr_id_to_scope_id_map.get(&index_id).copied() {
+            self.expr_id_to_scope_id_map.insert(hash_id, scope_id);
+        }
+        let end = self
+            .span_map
+            .get(&index_id)
+            .map_or(EMPTY_SPAN, |span| Span {
+                start: span.end,
+                end: span.end,
+            });
+        self.key_entry_hashes.insert(hash_id, index_id);
+        self.constraints.push(Constraint::MethodCall {
+            id: hash_id,
+            subject_id: index_id,
+            member_name: "hash",
+            generic_argument_ids: Vec::new(),
+            argument_ids: Vec::new(),
+            arguments_span: end,
+        });
+        hash_id
+    }
+
+    /// B711: the step `member_name` from the type a key path has `reached` —
+    /// the field it names and its struct — or the refusal a key literal gives
+    /// there, under the rules a member access `s.x` of that struct follows.
+    /// Shared by `S.x` and by field syntax's keyed reading (S2a), whose read
+    /// `user.name` is refused with the key literal's own message.
+    fn key_step_into(
+        &mut self,
+        id: Id,
+        reached: &Type,
+        steps_is_empty: bool,
+        path_so_far: &str,
+        member_name: &str,
+    ) -> Result<(Id, usize), String> {
+        let reached_name = self.pretty_print_type(reached, &HashMap::default());
+        let (owner, arguments) = match reached {
+            // S3b: a map is stepped into by an entry step (its own fields are
+            // std's internals).
+            Type::Struct(owner, arguments)
+                if self
+                    .structs
+                    .get(owner)
+                    .is_some_and(|struct_| !struct_.external)
+                    && self.primitive_struct_ids.get("HashMap") != Some(owner) =>
+            {
+                (*owner, arguments.clone())
+            }
+            Type::Enum(enum_id, arguments) => {
+                // S3a: an enum is stepped into through one of its variants.
+                let variant = self.enums.get(enum_id).and_then(|enum_| {
+                    let variant = enum_
+                        .variants
+                        .iter()
+                        .find(|variant| !variant.data_type_ids.is_empty())?;
+                    Some((
+                        variant.name,
+                        variant.data_type_ids.clone(),
+                        enum_.generic_parameter_constraint_ids.clone(),
+                    ))
+                });
+                // The member continues the steer only where the payload is a
+                // struct it could be a field of (`Doc.owner::Some.name`).
+                let payload_is_a_struct =
+                    |this: &mut Self, slots: &[TypeId], generics: &[TypeId]| {
+                        let [only] = slots else {
+                            return false;
+                        };
+                        let declared = only.get_type(this);
+                        let substitution: SubstitutionContext = generics
+                            .iter()
+                            .copied()
+                            .zip(arguments.iter().copied())
+                            .collect();
+                        matches!(
+                            this.substitute_type(&declared, &substitution),
+                            Type::Struct(owner, _)
+                                if this.structs.get(&owner).is_some_and(|struct_| !struct_.external)
+                        )
+                    };
+                let steer = match variant {
+                    Some((name, slots, generics)) if slots.len() == 1 => {
+                        if payload_is_a_struct(self, &slots, &generics) {
+                            format!(
+                                ": a key reaches a variant's payload with a variant step, \
+                                 `{path_so_far}::{name}.{member_name}`"
+                            )
+                        } else {
+                            format!(
+                                ": a key reaches a variant's payload with a variant step, \
+                                 `{path_so_far}::{name}`"
+                            )
+                        }
+                    }
+                    Some((name, ..)) => format!(
+                        ": a key reaches a variant's payload with a variant step and its \
+                         position, `{path_so_far}::{name}.0`"
+                    ),
+                    None => ", whose variants hold no values".to_string(),
+                };
+                return Err(format!(
+                    "a field step reaches only struct fields: `{path_so_far}` has type \
+                     `{reached_name}`, an enum{steer}"
+                ));
+            }
+            _ => {
+                let what = match reached {
+                    Type::Tuple(..) => {
+                        format!(
+                            "has type `{reached_name}`, and a key does not step into a tuple's positions"
+                        )
+                    }
+                    Type::Generic(_) => format!(
+                        "has type `{reached_name}`, a type parameter, whose fields a key cannot name"
+                    ),
+                    _ if steps_is_empty => {
+                        "is an external type, which has no fields a key can name".to_string()
+                    }
+                    // S3b: a collection is stepped into by a value step.
+                    Type::Array(..) => format!(
+                        "has type `{reached_name}`, whose elements a key reaches with a position \
+                         step, `{path_so_far}[i]`"
+                    ),
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("List") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose elements a key reaches with a \
+                             position step, `{path_so_far}[i]`"
+                        )
+                    }
+                    Type::Struct(collection, _)
+                        if self.primitive_struct_ids.get("HashMap") == Some(collection) =>
+                    {
+                        format!(
+                            "has type `{reached_name}`, whose values a key reaches with an entry \
+                             step, `{path_so_far}[key]`"
+                        )
+                    }
+                    _ => format!("has type `{reached_name}`, which has no fields a key can name"),
+                };
+                return Err(format!(
+                    "a key reaches only struct fields: `{path_so_far}` {what}"
+                ));
+            }
+        };
+        let (owner_name, resource, field) = {
+            let Some(struct_) = self.structs.get(&owner) else {
+                return Err(format!("struct has no field '{member_name}'"));
+            };
+            let field = struct_
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == member_name)
+                .map(|(index, field)| (index, field.type_id));
+            (struct_.name, struct_.resource, field)
+        };
+        let owner_type = Type::Struct(owner, arguments).get_type_id(self);
+        if resource || self.type_is_resource(owner_type) {
+            return Err(format!(
+                "`{owner_name}` is a resource, and a key cannot reach into a resource's \
+                     fields: a resource is moved, never copied, and a key's place reads by copy"
+            ));
+        }
+        let hidden = field.and_then(|(index, _)| self.internal_field_hidden(owner, index, id));
+        if let (Some(_), Some(reason)) = (field, hidden) {
+            return Err(format!(
+                "`{member_name}` is an `[internal]` field of std's `{owner_name}`, and an \
+                     internal std field is not a member outside std, so it has no key: {reason}"
+            ));
+        }
+        let Some((field_index, _)) = field else {
+            let candidates: Vec<&str> = self
+                .structs
+                .get(&owner)
+                .map(|struct_| {
+                    struct_
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| {
+                            self.internal_field_hidden(owner, *index, id).is_none()
+                        })
+                        .map(|(_, field)| field.name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let suggestion = closest_name::closest_name(member_name, candidates.iter().copied())
+                .map(|name| format!("; did you mean `{name}`?"))
+                .unwrap_or_default();
+            return Err(format!(
+                "struct '{owner_name}' has no field '{member_name}'{suggestion}"
+            ));
+        };
+        Ok((owner, field_index))
+    }
+
+    /// B711: the type a key's steps reach from `root`, written in the ROOT's own
+    /// terms — a generic root's parameters stay its `Generic`s, and each step's
+    /// type is substituted with the arguments of the struct (or enum) it
+    /// belongs to. `None` when a step does not belong to the type reached
+    /// (which the resolvers never build).
+    fn key_path_type(&mut self, root: Id, steps: &[KeyLiteralStep]) -> Option<Type> {
+        let root_generics = match self.structs.get(&root) {
+            Some(struct_) => struct_.generic_parameter_constraint_ids.clone(),
+            // `option_some`'s step is rooted at an enum.
+            None => self
+                .enums
+                .get(&root)?
+                .generic_parameter_constraint_ids
+                .clone(),
+        };
+        let root_arguments: Vec<TypeId> = root_generics
+            .iter()
+            .map(|constraint| Type::Generic(*constraint).get_type_id(self))
+            .collect();
+        let mut reached = if self.structs.contains_key(&root) {
+            Type::Struct(root, root_arguments)
+        } else {
+            Type::Enum(root, root_arguments)
+        };
+        for step in steps {
+            let (generics, arguments, declared) = match (*step, &reached) {
+                (KeyLiteralStep::Field(owner, index), Type::Struct(reached_owner, arguments))
+                    if *reached_owner == owner =>
+                {
+                    let struct_ = self.structs.get(&owner)?;
+                    (
+                        struct_.generic_parameter_constraint_ids.clone(),
+                        arguments.clone(),
+                        struct_.fields.get(index)?.type_id,
+                    )
+                }
+                (
+                    KeyLiteralStep::Variant(owner, variant, slot),
+                    Type::Enum(reached_owner, arguments),
+                ) if *reached_owner == owner => {
+                    let enum_ = self.enums.get(&owner)?;
+                    (
+                        enum_.generic_parameter_constraint_ids.clone(),
+                        arguments.clone(),
+                        *enum_.variants.get(variant)?.data_type_ids.get(slot)?,
+                    )
+                }
+                // S3b: a position reaches the element, an entry the value. The
+                // collection's arguments are already in the root's terms.
+                (KeyLiteralStep::Position(_), Type::Array(element, _)) => {
+                    reached = element.get_type(self);
+                    continue;
+                }
+                (KeyLiteralStep::Position(_), Type::Struct(list, arguments))
+                    if self.primitive_struct_ids.get("List") == Some(list)
+                        && arguments.len() == 1 =>
+                {
+                    reached = arguments[0].get_type(self);
+                    continue;
+                }
+                (KeyLiteralStep::Entry(_), Type::Struct(map, arguments))
+                    if self.primitive_struct_ids.get("HashMap") == Some(map)
+                        && arguments.len() == 2 =>
+                {
+                    reached = arguments[1].get_type(self);
+                    continue;
+                }
+                _ => return None,
+            };
+            let declared = declared.get_type(self);
+            reached = if generics.is_empty() || arguments.is_empty() {
+                declared
+            } else {
+                let substitution: SubstitutionContext = generics
+                    .iter()
+                    .copied()
+                    .zip(arguments.iter().copied())
+                    .collect();
+                self.substitute_type(&declared, &substitution)
+            };
+        }
+        Some(reached)
+    }
+
+    /// B711: the type of a key literal — `Key<S, F>`, or `MaybeKey<S, F>` when
+    /// a step may miss, or when the literal is TOTAL and the expectation is a
+    /// `MaybeKey` (S3a: a literal takes the expected kind, as it takes a
+    /// generic root's arguments). A generic root (R8) — `Pair.left` is a
+    /// `Key<Pair<A>, A>` at the arguments the expectation gives `Pair` (`let k:
+    /// Key<Pair<i32>, i32> = Pair.left`, a parameter, the subject of
+    /// `p[Pair.left]`), as a struct literal's are. Without one the arguments
+    /// are holes, as a bare `None`'s are; a subscript through such a key is
+    /// refused.
+    fn key_literal_type(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        constraint: &Type,
+        substitution_context: &SubstitutionContext,
+    ) -> Type {
+        let (Some(key_struct_id), Some(maybe_key_struct_id), Some(root)) = (
+            self.key_struct_id,
+            self.maybe_key_struct_id,
+            steps.first().and_then(|step| step.owner()),
+        ) else {
+            return Type::Unresolved;
+        };
+        let generics = match self.structs.get(&root) {
+            Some(struct_) => struct_.generic_parameter_constraint_ids.clone(),
+            None => self
+                .enums
+                .get(&root)
+                .map(|enum_| enum_.generic_parameter_constraint_ids.clone())
+                .unwrap_or_default(),
+        };
+        let Some(field_type) = self.key_path_type(root, steps) else {
+            return Type::Unresolved;
+        };
+        let partial = key_steps_are_partial(steps);
+        let (kind, expected_arguments) = match constraint {
+            Type::Struct(wanted_key, wanted)
+                if (*wanted_key == key_struct_id || *wanted_key == maybe_key_struct_id)
+                    && wanted.len() == 2 =>
+            {
+                // The expected ROOT is what decides, written in the terms of
+                // the call it lands in: `then`'s `next: Key<F, G>` expects a
+                // root `F` its receiver binds, and the field type `G` is what
+                // this literal answers for the call to bind.
+                let wanted_root = wanted[0].get_type(self);
+                let arguments = match self.substitute_type(&wanted_root, substitution_context) {
+                    Type::Struct(wanted_root, arguments) | Type::Enum(wanted_root, arguments)
+                        if wanted_root == root && arguments.len() == generics.len() =>
+                    {
+                        Some(arguments)
+                    }
+                    _ => None,
+                };
+                (*wanted_key, arguments)
+            }
+            _ => (key_struct_id, None),
+        };
+        let kind = if partial { maybe_key_struct_id } else { kind };
+        let arguments = match expected_arguments {
+            Some(arguments) => arguments,
+            None if generics.is_empty() => Vec::new(),
+            None => {
+                let hole = Type::Unknown.get_type_id(self);
+                vec![hole; generics.len()]
+            }
+        };
+        let field_type = if generics.is_empty() {
+            field_type.get_type_id(self)
+        } else {
+            let substitution: SubstitutionContext = generics
+                .iter()
+                .copied()
+                .zip(arguments.iter().copied())
+                .collect();
+            self.substitute_type(&field_type, &substitution)
+                .get_type_id(self)
+        };
+        let root_type = if self.structs.contains_key(&root) {
+            Type::Struct(root, arguments)
+        } else {
+            Type::Enum(root, arguments)
+        }
+        .get_type_id(self);
+        Type::Struct(kind, vec![root_type, field_type])
+    }
+
+    /// B711 S5: `Key::fields<S>()` — the struct `S`'s FIELD FAMILY, the
+    /// tuple of its keys in declaration order, `(Key<S, F1>, .., Key<S, Fn>)`
+    /// (`proposal/struct-keys.md` §3.8). Each element IS the literal `S.f`:
+    /// the call's entity becomes an `Expr::Tuple` of minted key literals, so
+    /// every emitter builds them as it builds a written one (one hoisted
+    /// constant per path on JS, a literal's access natively, R11) and a
+    /// program that never asks pays nothing. A field std labels `[internal]`
+    /// is left out where it is no member, as `S.x` refuses it there.
+    ///
+    /// `S` is written with its arguments, as any type argument is: the
+    /// family of `Pair<i32>`. A type parameter, an enum, an external type and
+    /// a resource are refused by name — the first because the family's TYPE
+    /// is not known while a generic body is checked: generic code takes the
+    /// family as a parameter, `fields: (U in T: Key<S, U>)`.
+    fn resolve_key_family_call(&mut self, constraint: &CallSubjectConstraint) -> Resolution {
+        let call_id = constraint.call_id;
+        let span = **self.span_map.get(&call_id).unwrap_or(&&EMPTY_SPAN);
+        let refuse = |this: &mut Self, msg: String| {
+            this.diagnostics.push(Error {
+                trace: Vec::new(),
+                note: None,
+                span,
+                msg,
+            });
+            this.expr_id_to_expr_map.insert(call_id, Expr::Error);
+            Resolution::Failed
+        };
+        let [root_type_id] = constraint.generic_argument_ids.as_slice() else {
+            return refuse(
+                self,
+                format!(
+                    "`Key::fields` takes one type argument, the struct whose fields it lists, \
+                     and was given {}: write `Key::fields<Task>()`",
+                    constraint.generic_argument_ids.len()
+                ),
+            );
+        };
+        let root_type_id = *root_type_id;
+        if !constraint.argument_ids.is_empty() {
+            return refuse(
+                self,
+                "`Key::fields<S>()` takes no arguments: the struct is its type argument"
+                    .to_string(),
+            );
+        }
+        let Some(key_struct_id) = self.key_struct_id else {
+            return Resolution::Failed;
+        };
+        let root_type = root_type_id.get_type(self);
+        let root_name = self.pretty_print_type(&root_type, &HashMap::default());
+        let (root, arguments) = match &root_type {
+            Type::Unresolved => return Resolution::Deferred,
+            // Reported where the argument was written.
+            Type::Unknown => {
+                self.expr_id_to_expr_map.insert(call_id, Expr::Error);
+                return Resolution::Failed;
+            }
+            Type::Struct(root, arguments)
+                if self
+                    .structs
+                    .get(root)
+                    .is_some_and(|struct_| !struct_.external)
+                    && self.primitive_struct_ids.get("HashMap") != Some(root) =>
+            {
+                (*root, arguments.clone())
+            }
+            Type::Generic(_) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` is a type parameter, and the \
+                         type of its field family is not known while a generic body is checked. \
+                         Take the family as a parameter, `fields: (U in T: Key<{root_name}, U>)` \
+                         with `T: (..)`, and pass `Key::fields<Task>()` where the struct is known"
+                    ),
+                );
+            }
+            Type::Enum(..) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` is an enum, and a field \
+                         family lists a struct's fields; a key reaches a variant's payload with \
+                         a variant step (`S.x::Variant`)"
+                    ),
+                );
+            }
+            // `Self` inside a trait's body (a trait written as the type is
+            // refused where it is written): the struct is whichever type
+            // implements the trait, so this is the type parameter's case.
+            Type::Trait(..) => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<Self>()`: inside the trait `{root_name}`, `Self` is \
+                         whichever type implements it, and the type of its field family is not \
+                         known while the trait's body is checked. Take the family as a \
+                         parameter, `fields: (U in T: Key<Self, U>)` with `T: (..)`, and pass \
+                         `Key::fields<Task>()` where the struct is known"
+                    ),
+                );
+            }
+            _ => {
+                return refuse(
+                    self,
+                    format!(
+                        "`Key::fields<{root_name}>()`: `{root_name}` has no fields a key can \
+                         name; a field family lists the fields of a struct the program or a \
+                         library declares"
+                    ),
+                );
+            }
+        };
+        let (generics, field_count, resource) = {
+            let struct_ = &self.structs[&root];
+            (
+                struct_.generic_parameter_constraint_ids.len(),
+                struct_.fields.len(),
+                struct_.resource,
+            )
+        };
+        // A generic struct written without its arguments is refused where
+        // the type argument is written (`Pair` takes 1 type argument).
+        if generics != arguments.len() {
+            self.expr_id_to_expr_map.insert(call_id, Expr::Error);
+            return Resolution::Failed;
+        }
+        if resource || self.type_is_resource(root_type_id) {
+            return refuse(
+                self,
+                format!(
+                    "`Key::fields<{root_name}>()`: `{root_name}` is a resource, and a key cannot \
+                     reach into a resource's fields: a resource is moved, never copied, and a \
+                     key's place reads by copy"
+                ),
+            );
+        }
+        let expected = Type::Struct(key_struct_id, vec![root_type_id, root_type_id]);
+        let scope_id = self.expr_id_to_scope_id_map.get(&call_id).copied();
+        let mut element_ids = Vec::with_capacity(field_count);
+        let mut element_types = Vec::with_capacity(field_count);
+        for index in 0..field_count {
+            if self.internal_field_hidden(root, index, call_id).is_some() {
+                continue;
+            }
+            let steps = vec![KeyLiteralStep::Field(root, index)];
+            let key_type = self.key_literal_type(&steps, &expected, &HashMap::default());
+            if matches!(key_type, Type::Unresolved) {
+                return Resolution::Deferred;
+            }
+            let key_type = key_type.get_type_id(self);
+            let element_id = self.new_entity_id();
+            self.span_map.insert(element_id, self.span_map[&call_id]);
+            if let Some(scope_id) = scope_id {
+                self.expr_id_to_scope_id_map.insert(element_id, scope_id);
+            }
+            self.expr_id_to_expr_map
+                .insert(element_id, Expr::Key(steps));
+            self.expr_id_to_type_id_map.insert(element_id, key_type);
+            self.resolved_types.insert(element_id, key_type);
+            self.key_family_elements.insert(element_id);
+            element_ids.push(element_id);
+            element_types.push(key_type);
+        }
+        let family_type = Type::Tuple(element_types, TupleLabels::NONE).get_type_id(self);
+        self.expr_id_to_expr_map
+            .insert(call_id, Expr::Tuple(element_ids));
+        self.expr_id_to_type_id_map.insert(call_id, family_type);
+        self.resolved_types.insert(call_id, family_type);
+        Resolution::Resolved
+    }
+
+    /// B711: `subject[key]` — a struct field reached through a `Key<S, F>`
+    /// (`proposal/struct-keys.md` §3.2). The subject is any value of the key's
+    /// struct type `S` (a view of one too, and a type parameter `S` the key is
+    /// over); the place has the field's type `F`. A key always names a real
+    /// field, so the subscript never fails at run time. `None` when the index is
+    /// no key, which leaves the ordinary refusal to speak.
+    fn resolve_key_subscript(
+        &mut self,
+        id: Id,
+        subject_id: Id,
+        index_id: Id,
+        subject_type: &Type,
+    ) -> Option<Resolution> {
+        // M211: with no `std::key` loaded the index is no struct key, but this
+        // is still the subscript's last word before the refusal, and the
+        // refusal must wait for an index not yet typed — a tuple key
+        // (`resolve_tuple_key_subscript`, which answers only a typed one)
+        // among them. The struct-key arm below defers on the same two shapes.
+        let Some(key_struct_id) = self.key_struct_id else {
+            return match self.infer_type(index_id, &Type::Unknown, &HashMap::default()) {
+                Type::Unresolved => Some(Resolution::Deferred),
+                Type::Unknown if self.is_unknown_closure_parameter(index_id) => {
+                    Some(Resolution::Deferred)
+                }
+                _ => None,
+            };
+        };
+        let subject_type_id = subject_type.clone().get_type_id(self);
+        let hole = Type::Unknown.get_type_id(self);
+        let expected = Type::Struct(key_struct_id, vec![subject_type_id, hole]);
+        let index_type = self.infer_type(index_id, &expected, &HashMap::default());
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        match index_type {
+            Type::Unresolved => Some(Resolution::Deferred),
+            Type::Unknown if self.is_unknown_closure_parameter(index_id) => {
+                Some(Resolution::Deferred)
+            }
+            Type::Struct(key, arguments) if key == key_struct_id && arguments.len() == 2 => {
+                let key_subject = arguments[0];
+                let refusal = if self.type_has_an_unknown_hole(&key_subject.get_type(self)) {
+                    Some(
+                        "this key's struct type arguments are never determined: give the key \
+                         its type where it is made (`let k: Key<Pair<i32>, i32> = Pair.left`)"
+                            .to_string(),
+                    )
+                } else if !self.same_type_structure(key_subject, subject_type_id, 0) {
+                    let key_name =
+                        self.pretty_print_type(&key_subject.get_type(self), &HashMap::default());
+                    let subject_name = self.pretty_print_type(subject_type, &HashMap::default());
+                    Some(format!(
+                        "this key reaches into a `{key_name}`, and the subject is a \
+                         `{subject_name}`: a key indexes only the struct it was made from"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(msg) = refusal {
+                    self.diagnostics.push(Error {
+                        trace: Vec::new(),
+                        note: None,
+                        span,
+                        msg,
+                    });
+                    self.expr_id_to_expr_map.insert(id, Expr::Error);
+                    return Some(Resolution::Failed);
+                }
+                let field_type = arguments[1];
+                self.key_subscript_ids.insert(id);
+                self.expr_id_to_expr_map
+                    .insert(id, Expr::Index(subject_id, index_id));
+                self.expr_id_to_type_id_map.insert(id, field_type);
+                self.resolved_types.insert(id, field_type);
+                Some(Resolution::Resolved)
+            }
+            // S3a (R3): a place that may not be there is no place
+            // expression; it is reached by continuation.
+            Type::Struct(key, _) if Some(key) == self.maybe_key_struct_id => {
+                self.diagnostics.push(Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span,
+                    msg: "this key is a `MaybeKey`: its place may not be there, so `s[k]` \
+                          cannot name it; read it with `k.get(&s)` (an `Option`), lend it with \
+                          `k.view(&s, |place| ..)` or `k.change(&mut s, |place| ..)`, or write it \
+                          with `k.put(&mut s, value)` (each answers whether it was there)"
+                        .to_string(),
+                });
+                self.expr_id_to_expr_map.insert(id, Expr::Error);
+                Some(Resolution::Failed)
+            }
+            _ => None,
+        }
+    }
+
+    /// B711 S1c (R10): `subject[key]` — a tuple position reached through a
+    /// `TupleKey<T, U>`. The subject is any tuple of the key's family: a
+    /// concrete tuple, a value of a tuple-bounded parameter, or a tuple MAPPED
+    /// from the family, which the key indexes at the mapped element type (A122
+    /// §4.3's family rule, as `get` reads it). The place has the element's type.
+    /// `None` when the index is no tuple key.
+    fn resolve_tuple_key_subscript(
+        &mut self,
+        id: Id,
+        subject_id: Id,
+        index_id: Id,
+        subject_type: &Type,
+    ) -> Option<Resolution> {
+        let tuple_key_struct_id = self.tuple_key_struct_id?;
+        let index_type = self.infer_type(index_id, &Type::Unknown, &HashMap::default());
+        let Type::Struct(key, ref arguments) = index_type else {
+            return None;
+        };
+        if key != tuple_key_struct_id || arguments.len() != 2 {
+            return None;
+        }
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        let subject_type_id = subject_type.clone().get_type_id(self);
+        let hole = Type::Unknown.get_type_id(self);
+        let expected = Type::Struct(tuple_key_struct_id, vec![subject_type_id, hole]);
+        let element = match self.reconcile_type(&expected, &index_type, &HashMap::default()) {
+            Some((Type::Struct(_, reconciled), _)) if reconciled.len() == 2 => Some(reconciled[1]),
+            _ => None,
+        }
+        .filter(|element| !matches!(element.get_type(self), Type::Unknown | Type::Unresolved));
+        let Some(element) = element else {
+            let key_name = self.pretty_print_type(&index_type, &HashMap::default());
+            let subject_name = self.pretty_print_type(subject_type, &HashMap::default());
+            self.diagnostics.push(Error {
+                trace: Vec::new(),
+                note: None,
+                span,
+                msg: format!(
+                    "this key is a `{key_name}`, and the subject is a `{subject_name}`: a tuple \
+                     key indexes only a tuple of the family it was minted for, or a tuple mapped \
+                     from that family"
+                ),
+            });
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Some(Resolution::Failed);
+        };
+        self.key_subscript_ids.insert(id);
+        self.tuple_key_subscripts.insert(index_id, id);
+        self.expr_id_to_expr_map
+            .insert(id, Expr::Index(subject_id, index_id));
+        self.expr_id_to_type_id_map.insert(id, element);
+        self.resolved_types.insert(id, element);
+        Some(Resolution::Resolved)
     }
 
     /// B568 (R-b, v0.46.0): a struct literal outside std may not write a field
@@ -69894,32 +72607,239 @@ impl<'src> Analyzer<'src> {
             entities: &self.expr_id_to_expr_map,
             functions: &self.functions,
             parameters: &self.parameters,
-            handles: &self.field_syntax_handles,
+            keyed_methods: &self.field_syntax_methods,
+            key_struct: self.key_struct_id,
+            maybe_key_struct: self.maybe_key_struct_id,
         }
     }
 
-    /// A149 S4: the member read `subject.member` (entity `id`) becomes the call
-    /// `subject.member()` — the method call the walk would have queued had the
-    /// parentheses been written, under the SAME entity, so everything keyed by
-    /// the access (its type, its member span, the editor's hover) reads the
-    /// call. Its argument list is empty and sits just past the member's name.
-    fn read_field_through_projection(&mut self, id: Id, subject_id: Id, member_name: &'src str) {
-        let end = self
+    /// B711 S2a (`proposal/struct-keys.md` §3.5, R6): the member read
+    /// `subject.member` (entity `id`) on a receiver whose type has a
+    /// `[field_syntax]` method becomes the call `subject.method(T.member)` —
+    /// under the SAME entity, so the access's type, member span and hover
+    /// read the call. std's store handles read through here (B711 S2b).
+    ///
+    /// Before it reads through, two things may stop it, each said at the
+    /// member:
+    ///
+    /// - the receiver's own METHOD of that name shadows the field (its own
+    ///   fields never reach here): a bare `.name` is no method reference, so
+    ///   the refusal is the one a method named without parentheses gets, and
+    ///   it names the written form that reaches the field;
+    /// - the field is one a key literal cannot name (an `[internal]` std
+    ///   field, a field of a resource or of an `external` struct): the
+    ///   refusal is the key literal's own.
+    ///
+    /// The argument is a key literal the walk mints: one step, `T`'s field,
+    /// typed as `T.member` is (a generic `T` takes its arguments from the
+    /// method's parameter, R8). It has the read's span for diagnostics and no
+    /// member span, so the editor lists no reference for it.
+    fn read_field_through_key(
+        &mut self,
+        id: Id,
+        subject_id: Id,
+        receiver: &Type,
+        receiver_name: &'src str,
+        member_name: &'src str,
+        keyed: crate::field_syntax::Keyed,
+    ) -> Resolution {
+        let span = **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN);
+        let (subject_name, method_name) = (
+            self.structs
+                .get(&keyed.subject)
+                .map_or("", |structure| structure.name),
+            self.functions
+                .get(&keyed.function)
+                .map_or("", |function| function.name),
+        );
+        // The call the read is, as the reader wrote the receiver
+        // (`` `h.at(User.get)` ``), or from the dot where it spans lines.
+        let call = format!("{method_name}({subject_name}.{member_name})");
+        let written = self
+            .source_of_id(id)
+            .and_then(|source| self.source_text(source))
+            .and_then(|text| text.get(span.into_range()))
+            .filter(|written| written.ends_with(&format!(".{member_name}")))
+            .filter(|written| !written.contains('\n'))
+            .map(|written| written[..written.len() - member_name.len()].to_string());
+        let written = match written {
+            Some(receiver) => format!("`{receiver}{call}`"),
+            None => format!("`.{call}`"),
+        };
+        let shadowing = match self.resolve_impl_member(receiver, member_name) {
+            ImplMemberResolution::Found(member_id, _)
+            | ImplMemberResolution::FoundInheritedDefault(member_id, ..) => Some(member_id),
+            _ => None,
+        };
+        if let Some(method_id) = shadowing {
+            let call = self.written_method_call(id, span, method_id, receiver_name, member_name);
+            self.diagnostics.push(Error {
+                trace: Vec::new(),
+                note: None,
+                span,
+                msg: format!(
+                    "struct '{receiver_name}' has no field '{member_name}': `{member_name}` is a \
+                     method of `{receiver_name}`: call it, {call}; `{member_name}` is also a \
+                     field of `{subject_name}`, which the method shadows from field syntax: \
+                     reach the field with {written}"
+                ),
+            });
+            self.expr_id_to_expr_map.insert(id, Expr::Error);
+            return Resolution::Failed;
+        }
+        let reached = match keyed.root {
+            Some(root) => root.get_type(self),
+            None => Type::Struct(keyed.subject, Vec::new()),
+        };
+        let step = self.key_step_into(id, &reached, true, subject_name, member_name);
+        let (owner, field_index) = match step {
+            Ok(step) => step,
+            Err(reason) => {
+                self.diagnostics.push(Error {
+                    trace: Vec::new(),
+                    note: None,
+                    span,
+                    msg: format!(
+                        "`{member_name}` reads through `[field_syntax]` as {written}, and that \
+                         key is refused: {reason}"
+                    ),
+                });
+                self.expr_id_to_expr_map.insert(id, Expr::Error);
+                return Resolution::Failed;
+            }
+        };
+        // B711 S3c: a variant step or a subscript follows, and the receiver
+        // has a partial door over the same struct: the read is the start of
+        // that door's key (`app.owner::Some` is `app.reach(App.owner::Some)`),
+        // so it stands as the key literal `T.member` until its partial step
+        // resolves ([`Self::finish_partial_fold`]), and calls nothing itself.
+        if self.field_syntax_step_subjects.contains(&id)
+            && let Some(((_, partial_function), (partial_root, _))) =
+                self.field_syntax().partial_method(receiver)
+            && partial_root == keyed.subject
+            && let Some(partial_name) = self
+                .functions
+                .get(&partial_function)
+                .map(|function| function.name)
+        {
+            self.expr_id_to_expr_map.insert(
+                id,
+                Expr::Key(vec![KeyLiteralStep::Field(owner, field_index)]),
+            );
+            self.field_syntax_fields.insert(id, (owner, field_index));
+            self.field_syntax_folds
+                .insert(id, (subject_id, partial_name));
+            return Resolution::Resolved;
+        }
+        let key_id = self.new_entity_id();
+        self.expr_id_to_expr_map.insert(
+            key_id,
+            Expr::Key(vec![KeyLiteralStep::Field(owner, field_index)]),
+        );
+        if let Some(span) = self.span_map.get(&id).copied() {
+            self.span_map.insert(key_id, span);
+        }
+        if let Some(scope_id) = self.expr_id_to_scope_id_map.get(&id).copied() {
+            self.expr_id_to_scope_id_map.insert(key_id, scope_id);
+        }
+        // A non-generic `T`'s literal has its type now, as `resolve_key_step`
+        // records one; a generic `T`'s is the expectation's (R8).
+        let generic = self
+            .structs
+            .get(&owner)
+            .is_some_and(|structure| !structure.generic_parameter_constraint_ids.is_empty());
+        if !generic && let Some(key_struct_id) = self.key_struct_id {
+            let field_type =
+                self.key_path_type(owner, &[KeyLiteralStep::Field(owner, field_index)]);
+            if let Some(field_type) = field_type {
+                let field_type = field_type.get_type_id(self);
+                let root_type = Type::Struct(owner, Vec::new()).get_type_id(self);
+                let key_type =
+                    Type::Struct(key_struct_id, vec![root_type, field_type]).get_type_id(self);
+                self.expr_id_to_type_id_map.insert(key_id, key_type);
+                self.resolved_types.insert(key_id, key_type);
+            }
+        }
+        let arguments_span = self
             .member_name_spans
             .get(&id)
             .map_or(EMPTY_SPAN, |span| Span {
                 start: span.end,
                 end: span.end,
             });
-        self.field_syntax_reads.insert(id);
+        self.field_syntax_fields.insert(id, (owner, field_index));
+        self.field_syntax_keyed.insert(id, key_id);
         self.constraints.push(Constraint::MethodCall {
             id,
             subject_id,
-            member_name,
+            member_name: method_name,
             generic_argument_ids: Vec::new(),
-            argument_ids: Vec::new(),
-            arguments_span: end,
+            argument_ids: vec![key_id],
+            arguments_span,
         });
+        Resolution::Resolved
+    }
+
+    /// B711 S3c: a key step (`::Variant`, `[..]`) whose subject was a FOLDED
+    /// field-syntax read has built the key literal of the read's path and
+    /// this step at `id`. Another partial step follows it (`app.depth::Some
+    /// ::Some`): it folds on, the literal's path so far. None does: the step
+    /// is the partial door's call on the chain's receiver with that literal
+    /// — `app.owner::Some` is `app.reach(App.owner::Some)` — under the same
+    /// entity, as a total read is its door's call. The literal moves to an
+    /// entity of its own, the call's argument, with the step's span.
+    fn finish_partial_fold(
+        &mut self,
+        id: Id,
+        folded: Option<(Id, &'src str)>,
+        resolution: Resolution,
+    ) -> Resolution {
+        let Some((receiver, method_name)) = folded else {
+            return resolution;
+        };
+        if !matches!(resolution, Resolution::Resolved)
+            || !matches!(self.expr_id_to_expr_map.get(&id), Some(Expr::Key(_)))
+        {
+            return resolution;
+        }
+        if self.field_syntax_step_subjects.contains(&id) {
+            self.field_syntax_folds.insert(id, (receiver, method_name));
+            return resolution;
+        }
+        let Some(literal) = self.expr_id_to_expr_map.remove(&id) else {
+            return resolution;
+        };
+        let key_id = self.new_entity_id();
+        self.expr_id_to_expr_map.insert(key_id, literal);
+        if let Some(type_id) = self.expr_id_to_type_id_map.remove(&id) {
+            self.expr_id_to_type_id_map.insert(key_id, type_id);
+        }
+        if let Some(type_id) = self.resolved_types.remove(&id) {
+            self.resolved_types.insert(key_id, type_id);
+        }
+        if let Some(span) = self.span_map.get(&id).copied() {
+            self.span_map.insert(key_id, span);
+        }
+        if let Some(scope_id) = self.expr_id_to_scope_id_map.get(&id).copied() {
+            self.expr_id_to_scope_id_map.insert(key_id, scope_id);
+        }
+        let arguments_span = self
+            .member_name_spans
+            .get(&id)
+            .map_or(EMPTY_SPAN, |span| Span {
+                start: span.end,
+                end: span.end,
+            });
+        self.field_syntax_keyed.insert(id, key_id);
+        self.constraints.push(Constraint::MethodCall {
+            id,
+            subject_id: receiver,
+            member_name: method_name,
+            generic_argument_ids: Vec::new(),
+            argument_ids: vec![key_id],
+            arguments_span,
+        });
+        Resolution::Resolved
     }
 
     /// `subject is Pattern`: once the subject type is known, resolve the pattern
@@ -70061,6 +72981,14 @@ impl<'src> Analyzer<'src> {
         if !self.expr_id_to_expr_map.contains_key(&subject_id) {
             return Resolution::Deferred;
         }
+        // B711 S3b: `Doc.tags[i]` — a subscript on a key LITERAL's path is a
+        // value step of the literal. A key held in a value (or any other
+        // subject) keeps the subscript's meaning.
+        if let Some((root, steps)) = self.key_literal_subject(subject_id) {
+            let folded = self.field_syntax_folds.get(&subject_id).copied();
+            let resolution = self.resolve_key_value_step(id, index_id, root, steps);
+            return self.finish_partial_fold(id, folded, resolution);
+        }
         let subject_type = self.infer_type(subject_id, &Type::Unknown, &HashMap::default());
         let list_id = self.primitive_struct_ids.get("List").copied();
         match subject_type {
@@ -70153,15 +73081,39 @@ impl<'src> Analyzer<'src> {
                 Resolution::Resolved
             }
             subject_type => {
+                if let Some(resolution) =
+                    self.resolve_tuple_key_subscript(id, subject_id, index_id, &subject_type)
+                {
+                    return resolution;
+                }
+                if let Some(resolution) =
+                    self.resolve_key_subscript(id, subject_id, index_id, &subject_type)
+                {
+                    return resolution;
+                }
                 let subject_str = self.pretty_print_type(&subject_type, &HashMap::default());
+                // B711 S3b: a key held in a value takes its value steps as
+                // methods; `[..]` is a step only in a literal's path.
+                let held_key = matches!(&subject_type, Type::Struct(key, _)
+                    if Some(*key) == self.key_struct_id || Some(*key) == self.maybe_key_struct_id);
+                let msg = if held_key {
+                    format!(
+                        "cannot index {subject_str}: a value step (`[..]`) stands only in a key \
+                         literal's path (`Doc.tags[i]`), and this key is held in a value: extend \
+                         it with `.at(i)` for a list's or an array's position, or `.entry(key)` \
+                         for a map's entry"
+                    )
+                } else {
+                    format!(
+                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
+                        subject_str
+                    )
+                };
                 self.diagnostics.push(Error {
                     trace: Vec::new(),
                     note: None,
                     span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
-                    msg: format!(
-                        "cannot index {} (only a `List` or `[T; n]` array is indexable)",
-                        subject_str
-                    ),
+                    msg,
                 });
                 self.expr_id_to_expr_map.insert(id, Expr::Error);
                 Resolution::Failed
@@ -70603,6 +73555,26 @@ impl<'src> Analyzer<'src> {
                     let length = Type::Generic(constraint_id).get_type_id(self);
                     self.expr_id_to_expr_map
                         .insert(id, Expr::LengthValue(length));
+                    return;
+                }
+                // B711: a struct TYPE written as a member access's subject
+                // roots a key literal (`Task.title`). It stays a reference to
+                // the declaration, which the access reads as the key's root
+                // (`resolve_key_step`) and never as a value. A name that
+                // resolves to a value is the ordinary access (R9: the value
+                // wins), since only a type gets here.
+                // Every other candidate leaves the set here, so it holds only
+                // the roots the member accesses ask about.
+                if self.key_root_uses.remove(&id)
+                    && matches!(
+                        self.expr_id_to_expr_map.get(&subject_id),
+                        Some(Expr::Struct(_))
+                    )
+                {
+                    self.key_root_uses.insert(id);
+                    let rc = self.reference_count.entry(subject_id).or_insert(0);
+                    *rc += 1;
+                    self.expr_id_to_expr_map.insert(id, Expr::Local(subject_id));
                     return;
                 }
                 if let Some(message) = self.bare_name_not_a_value(subject_id, name)
@@ -72747,6 +75719,33 @@ impl<'src> Analyzer<'src> {
                                 },
                                 id,
                             );
+                        }
+                        // B711 S5: `Key::fields<S>()`, a struct's field
+                        // family. Nothing declares it: it is answered at the
+                        // call, which becomes the tuple of `S`'s keys
+                        // ([`Self::resolve_key_family_call`]). Reached only
+                        // where nothing else answers `Key::fields`.
+                        None if member_name == "fields"
+                            && matches!(&subject_type, Type::Struct(key, arguments)
+                                if Some(*key) == self.key_struct_id && arguments.is_empty()) =>
+                        {
+                            self.expr_id_to_expr_map.insert(id, Expr::Error);
+                            if self.call_subject_ids.contains(&id) {
+                                self.key_family_accessors.insert(id);
+                            } else {
+                                self.push_anchored(
+                                    Error {
+                                        trace: Vec::new(),
+                                        note: None,
+                                        span: **self.span_map.get(&id).unwrap_or(&&EMPTY_SPAN),
+                                        msg: "`Key::fields` is no function value: a struct's \
+                                              field family is answered where it is called, \
+                                              `Key::fields<Task>()`"
+                                            .to_string(),
+                                    },
+                                    id,
+                                );
+                            }
                         }
                         None => {
                             let subject_str =
@@ -77778,6 +80777,38 @@ pub enum Intrinsic {
     // `Tuple.map(|x| e)` -> the comprehension `(x in t => e)`: the receiver's
     // `.map` where every element and every result is one slot, else unrolled.
     TupleMap,
+    // B711 S1c: `TupleKey.index()` -> the position a key names (`key[0]`).
+    TupleKeyIndex,
+    // B711 S3a: a `MaybeKey`'s four continuations — the place walked with a
+    // test before each partial step, and handed on only when it is there.
+    MaybeKeyGet,
+    MaybeKeyView,
+    MaybeKeyChange,
+    MaybeKeyPut,
+    // B711 S3a: `std::key::option_some<T>()` -> the key `::Some` rooted at an
+    // `Option<T>` (what `k.some()` composes with).
+    OptionSomeKey,
+    // B711 S3b: `std::key::list_at<E>(at)` / `array_at<E, N>(at)` -> the key
+    // `[at]` rooted at the collection (what `k.at(i)` composes with).
+    PositionKey,
+    // B711 S3b: `std::key::map_entry<K, V>(hash)` -> the key `[hash]` rooted
+    // at the map (what `k.entry(key)` composes with).
+    EntryKey,
+    // B711 S3b: `std::key::hash_spelling(hash)` -> an entry step's `Hash` as
+    // JSON text, how `name()` spells it (and S4's `std::key::erased::spelling`).
+    HashSpelling,
+    // B711 S4: `std::key::erased::shape_of<S>()` -> every place a key rooted at
+    // `S` can name (`crate::key_shape`), built at the instance.
+    KeyShape,
+    // B711 S4: `std::key::erased::node_of<S, F>()` -> the node of `S`'s shape
+    // whose type is `F`, or the shape's length.
+    KeyShapeNode,
+    // B711 S4: `std::key::erased::forge_key<S, F>(path, nodes)` /
+    // `forge_maybe_key` -> the key over a path std has checked against `S`'s
+    // shape: the path itself on JS, the path and an access that walks the
+    // shape natively (R11).
+    ForgeKey,
+    ForgeMaybeKey,
 }
 
 /// Identifies a source file within a compiled `Program` — an index into
@@ -77836,8 +80867,10 @@ const WEB_PRELUDE_MARK: &str = "web-prelude:";
 enum ReturnFrame {
     /// A function with a declared return type — rets check against it. Carries
     /// the function's id so a `ret` site can be attributed to its function
-    /// (async return-divergence checking reads `return_sites`).
-    Function(Id, TypeId),
+    /// (async return-divergence checking reads `return_sites`), and, when the
+    /// declared return is a VIEW, its writability (B753: a `ret`'s value is a
+    /// return leaf like the tail's — `view_return_leaves`).
+    Function(Id, TypeId, Option<bool>),
     /// A callable whose return type is INFERRED — a closure, an `async` block,
     /// or a function with no declared return type: rets collect here (span +
     /// optional value) and take part in that inference — the unification of
@@ -78426,6 +81459,24 @@ pub struct Program<'src> {
     /// it to recognize a compound write and evaluate an INDEXED target's subscript
     /// exactly once (B105) — `ys[bump()] += 1` ran `bump()` twice.
     pub compound_rereads: HashSet<Id>,
+    /// B711: the subscripts (`Expr::Index`) that reach a struct field through a
+    /// key — `s[k]` — rather than a list element.
+    pub key_subscripts: HashSet<Id>,
+    /// B711 S1c: the key subscripts (`t[k]`) whose key is a `TupleKey`, by the
+    /// subscript's INDEX expression, to the subscript. Each is in
+    /// `key_subscripts` too.
+    pub tuple_key_subscripts: HashMap<Id, Id>,
+    /// B711: std's `Key<S, F>` declaration, when `std::key` is loaded — the
+    /// struct the native backend gives a key's access to (S1b, R11).
+    pub key_struct_id: Option<Id>,
+    /// B711 S3a: std's `MaybeKey<S, F>`, when `std::key` is loaded.
+    pub maybe_key_struct_id: Option<Id>,
+    /// B711 S3a: std's `Option`, the root of `option_some`'s key.
+    pub option_enum_id: Option<Id>,
+    /// B711 S4: std's `List` and `HashMap`, the collections a key steps into
+    /// by a position and by an entry (`crate::key_shape`).
+    pub list_struct_id: Option<Id>,
+    pub hash_map_struct_id: Option<Id>,
     pub bitwise_u32: HashSet<Id>,
     pub bitwise_generic_lhs: HashMap<Id, TypeId>,
     pub integer_division: HashSet<Id>,
@@ -78585,9 +81636,19 @@ pub struct Program<'src> {
     /// Nothing new may be keyed this way: a compiler-lowered external is a row.
     pub list_new_fn_id: Option<Id>,
     pub list_push_fn_id: Option<Id>,
-    /// A149 S4: std's store handles (`Store`, `StoreSome`) — the receivers
-    /// field syntax reads through. Read with [`Program::field_syntax`].
-    pub field_syntax_handles: Vec<Id>,
+    /// B711 S2a: the `[field_syntax]` methods of inherent impls, each as
+    /// (implementation index, member id). Read with [`Program::field_syntax`].
+    pub field_syntax_methods: Vec<(usize, Id)>,
+    /// B711 S2a: each member read field syntax turned into a call (either
+    /// reading), with the field it names — `(struct id, field index)`.
+    pub field_syntax_fields: HashMap<Id, (Id, usize)>,
+    /// B711 S2a: each KEYED field-syntax read, with the key literal minted as
+    /// its argument (no written source: the editor lists no reference for it).
+    pub field_syntax_keyed: HashMap<Id, Id>,
+    /// B711 S5: the key literals a field family (`Key::fields<S>()`) minted as
+    /// its elements (no written source: the editor lists no reference for
+    /// them, so a field stays renamable where its struct's family is taken).
+    pub key_family_elements: HashSet<Id>,
     // The `std` `panic` intrinsic (if loaded); its calls lower to a `throw`.
     pub panic_fn_id: Option<Id>,
     /// [`Divergence`]'s two resolved leaves, computed once by the analysis and
@@ -79050,6 +82111,11 @@ pub struct Program<'src> {
     // what the file means. Matching on the DEFINITION and not just the name is
     // what keeps `import my_lib::print;` alive beside an ambient `std::io::print`.
     pub prelude_bindings: Vec<Id>,
+    /// M211: the ambient names the entry's prelude publishes that this program
+    /// did not load, because nothing in it needs their module (`Key`, with no
+    /// key anywhere). Completion offers them beside the bound ones: writing
+    /// one loads its module, and the name then resolves as it always has.
+    pub prelude_deferred_names: Vec<&'src str>,
     // A human-readable type label for every typed expression (e.g. `struct
     // Point`, `type i32`, `enum Option<i32>`), pre-rendered during analysis for
     // language-server hover. Keyed by expr id; `expr_id_to_type_id_map` wins
@@ -79606,6 +82672,136 @@ impl<'src> Program<'src> {
     /// disjoint, so the answer is the scan's under every ordering.
     pub fn source_of(&self, id: Id) -> Option<SourceId> {
         self.source_lookup().of(id)
+    }
+
+    /// B711: a key step's OWNER — the struct declaring the field — as its key
+    /// value spells it: the declaring file as a location prints it, the items
+    /// the declaration sits inside (an inline `mod`, a function or method), and
+    /// the struct's name — `src/model.vl::Task`, `src/app.vl::render::Row`.
+    /// The spelling is the step's identity, so two structs of one name in two
+    /// files, or in two functions of one file, make unequal keys, and one
+    /// declaration makes one owner whatever its type arguments. Where even
+    /// that is shared (two blocks of one function), the declarations are
+    /// numbered by their order in the file (`..::Row#2`). It reads only the
+    /// declaring file's text, so it is stable across builds and machines and
+    /// moves only when that file's declarations do; it is a name for display,
+    /// not a storage format (stored data writes a key by `name()`).
+    pub fn key_step_owner(&self, struct_id: Id) -> String {
+        let name = self.key_step_owner_name(struct_id).unwrap_or("");
+        let Some((spelling, source)) = self.key_step_spelling(struct_id) else {
+            return name.to_string();
+        };
+        // S3a: a variant step's owner is an enum, spelled the same way.
+        let declarations = self
+            .structs
+            .values()
+            .map(|struct_| (struct_.id, struct_.name))
+            .chain(self.enums.values().map(|enum_| (enum_.id, enum_.name)));
+        let mut twins: Vec<(usize, Id)> = declarations
+            .filter(|(other_id, other_name)| {
+                *other_name == name
+                    && self.key_step_site(*other_id).map(|(site, _)| site) == Some(source)
+                    && self
+                        .key_step_spelling(*other_id)
+                        .is_some_and(|(other_spelling, _)| other_spelling == spelling)
+            })
+            .map(|(other_id, _)| {
+                let start = self
+                    .key_step_site(other_id)
+                    .map_or(0, |(_, span)| span.start);
+                (start, other_id)
+            })
+            .collect();
+        if twins.len() < 2 {
+            return spelling;
+        }
+        twins.sort_unstable_by_key(|(start, id)| (*start, id.0));
+        let ordinal = twins
+            .iter()
+            .position(|(_, other)| *other == struct_id)
+            .map_or(1, |position| position + 1);
+        format!("{spelling}#{ordinal}")
+    }
+
+    /// B711 S3a: the DECLARATION entity of variant `index` of `enum_id` —
+    /// what a use `Shape::Rect` resolves to, so a key's variant step is a
+    /// reference to the same definition.
+    pub fn variant_entity(&self, enum_id: Id, index: usize) -> Option<Id> {
+        let enum_ = self.enums.get(&enum_id)?;
+        let name = enum_.variants.get(index)?.name;
+        self.scopes
+            .get(&enum_.variants_scope_id)?
+            .name_to_id_map
+            .get(name)
+            .copied()
+    }
+
+    /// The name of a key step's owner: a struct's, or (a variant step's) an
+    /// enum's.
+    fn key_step_owner_name(&self, owner: Id) -> Option<&'src str> {
+        self.structs
+            .get(&owner)
+            .map(|struct_| struct_.name)
+            .or_else(|| self.enums.get(&owner).map(|enum_| enum_.name))
+    }
+
+    /// Where a struct is declared for its key steps: its file and span — for a
+    /// struct a macro or a derive generated, the file and span of the attribute
+    /// that generated it (generated code has no file of its own).
+    fn key_step_site(&self, struct_id: Id) -> Option<(SourceId, Span)> {
+        if let Some((span, source)) = self.derived_origin(struct_id) {
+            return Some((source, span));
+        }
+        let source = self.source_of(struct_id)?;
+        let span = self
+            .span_map
+            .get(&struct_id)
+            .map_or(EMPTY_SPAN, |span| **span);
+        Some((source, span))
+    }
+
+    /// [`Self::key_step_owner`] before the ordinal, and the declaring file.
+    fn key_step_spelling(&self, struct_id: Id) -> Option<(String, SourceId)> {
+        let name = self.key_step_owner_name(struct_id)?;
+        let (source, span) = self.key_step_site(struct_id)?;
+        let mut spelling = self.source_display_path(source);
+        if span.start == span.end {
+            return Some((format!("{spelling}::{name}"), source));
+        }
+        // An item encloses the declaration when its own span (a non-empty one:
+        // a FILE's module has none) holds the declaration's, in the same file.
+        let encloses = |id: Id| {
+            self.span_map.get(&id).is_some_and(|outer| {
+                outer.start < outer.end
+                    && outer.start <= span.start
+                    && span.end <= outer.end
+                    && (outer.start, outer.end) != (span.start, span.end)
+            }) && self.source_of(id) == Some(source)
+        };
+        let mut enclosing: Vec<(usize, std::cmp::Reverse<usize>, &str)> = self
+            .modules
+            .values()
+            .filter(|module| encloses(module.id))
+            .map(|module| (module.id, module.name))
+            .chain(
+                self.functions
+                    .values()
+                    .filter(|function| encloses(function.id))
+                    .map(|function| (function.id, function.name)),
+            )
+            .filter_map(|(id, item_name)| {
+                let outer = self.span_map.get(&id)?;
+                Some((outer.start, std::cmp::Reverse(outer.end), item_name))
+            })
+            .collect();
+        enclosing.sort_unstable();
+        for (_, _, item_name) in enclosing {
+            spelling.push_str("::");
+            spelling.push_str(item_name);
+        }
+        spelling.push_str("::");
+        spelling.push_str(name);
+        Some((spelling, source))
     }
 
     /// [`Self::source_of`], hoisted out of a whole-program loop (M27).
@@ -80180,14 +83376,26 @@ pub fn set_document_overlay(path: &Path, text: Option<String>) {
     let mut overlay = overlay
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match text {
-        Some(text) => {
-            overlay.insert(key, text);
-        }
-        None => {
-            overlay.remove(&key);
-        }
+    let membership_moved = match text {
+        Some(text) => overlay.insert(key, text).is_none(),
+        None => overlay.remove(&key).is_some(),
+    };
+    if membership_moved {
+        // Inside the lock, so a reader that sees the old count read the old set.
+        DOCUMENT_OVERLAY_MEMBERSHIP.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// How many times the overlay's SET of paths has changed — a buffer opened
+/// for a path it did not hold, or one closed. A buffer's text changing moves
+/// nothing here. M209's remembered reach walks read it: while it stands still,
+/// whether the overlay holds a path no file on disk answers for is still what
+/// it was (`crate::package_reach`).
+static DOCUMENT_OVERLAY_MEMBERSHIP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn document_overlay_membership() -> u64 {
+    DOCUMENT_OVERLAY_MEMBERSHIP.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Every path the overlay holds — the listing side of the overlay, for
@@ -80579,22 +83787,6 @@ fn parse_owned_module(path: &Path, source: String) -> LoadedModule {
 }
 
 pub(crate) fn load_package_module(path: &Path) -> Option<LoadedModule> {
-    use std::collections::HashMap;
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::sync::{Mutex, OnceLock};
-
-    // A process-global, content-addressed cache for the rare NON-clean module —
-    // one that recovered from a parse error. Clean modules (the overwhelming
-    // case — std parses clean on every compile) go through the SHARED
-    // `parse_clean_cached` below, the same cache the CLI entry file and the
-    // language server use, so a module is parsed once per distinct content
-    // across the whole process (watch rounds included) instead of once per
-    // analysis. Keeping broken modules in their own cache leaves the shared one
-    // holding only clean, reusable trees.
-    static ERROR_CACHE: OnceLock<Mutex<HashMap<u64, LoadedModule>>> = OnceLock::new();
-    let error_cache = ERROR_CACHE.get_or_init(|| Mutex::new(HashMap::default()));
-
     // M9 (leak-soak.md §7.9.4): during an opted-in analysis — the language
     // server's — a module served from the OPEN-DOCUMENT overlay bypasses both
     // process-global caches below and parses into analysis-owned allocations.
@@ -80618,8 +83810,43 @@ pub(crate) fn load_package_module(path: &Path) -> Option<LoadedModule> {
     // reader. It used to open-code that match here, which is precisely why the
     // overlay reached the module loader and nothing else.
     let (source, provenance) = crate::util::read_source_traced(path).ok()?;
+    Some(load_package_module_source(path, source, provenance))
+}
+
+/// [`load_package_module`] past its read: the module `path` names, parsed from
+/// `source`, which the caller read through the same overlay-then-disk seam
+/// (`provenance` says which side served it).
+///
+/// Split out for M209's recorded reach walk (`crate::package_reach`), which must
+/// know the exact text each module's import list was taken from — reading it a
+/// second time could answer differently — and so reads first and parses what it
+/// read. Everything past the read is this function, so the two cannot disagree
+/// about how a text becomes a module.
+pub(crate) fn load_package_module_source(
+    path: &Path,
+    source: String,
+    provenance: crate::util::SourceProvenance,
+) -> LoadedModule {
+    use std::collections::HashMap;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    // A process-global, content-addressed cache for the rare NON-clean module —
+    // one that recovered from a parse error. Clean modules (the overwhelming
+    // case — std parses clean on every compile) go through the SHARED
+    // `parse_clean_cached` below, the same cache the CLI entry file and the
+    // language server use, so a module is parsed once per distinct content
+    // across the whole process (watch rounds included) instead of once per
+    // analysis. Keeping broken modules in their own cache leaves the shared one
+    // holding only clean, reusable trees.
+    static ERROR_CACHE: OnceLock<Mutex<HashMap<u64, LoadedModule>>> = OnceLock::new();
+    let error_cache = ERROR_CACHE.get_or_init(|| Mutex::new(HashMap::default()));
+
+    let analysis_owns_overlay_loads =
+        crate::owned_modules::collecting() && !crate::macros::in_macro_world();
     if analysis_owns_overlay_loads && provenance == crate::util::SourceProvenance::Overlay {
-        return Some(parse_owned_module(path, source));
+        return parse_owned_module(path, source);
     }
     let key = {
         let mut hasher = DefaultHasher::new();
@@ -80633,18 +83860,18 @@ pub(crate) fn load_package_module(path: &Path) -> Option<LoadedModule> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
     {
-        return Some(*loaded);
+        return *loaded;
     }
 
     // The fast path: a clean module reuses the shared clean-parse cache, already
     // lift-rewritten and leaked to `'static`.
     if let Some(parsed) = crate::parse_clean_cached_with_warnings(&source) {
-        return Some(LoadedModule {
+        return LoadedModule {
             ast: parsed.ast,
             text: parsed.text,
             parse_errors: &[],
             parse_warnings: parsed.warnings,
-        });
+        };
     }
 
     // Non-clean and not yet seen: lex and parse for diagnostics. The source is
@@ -80712,7 +83939,7 @@ pub(crate) fn load_package_module(path: &Path) -> Option<LoadedModule> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(key, loaded);
-    Some(loaded)
+    loaded
 }
 
 /// Pushes one diagnostic per swallowed lex/parse error in a loaded package
@@ -81932,6 +85159,26 @@ fn module_path_display(name: &str) -> String {
 /// named `lib` with a body of its own (`a/lib/lib.vl`) is a module whose body
 /// file is its own, not `a`'s, and nothing about it is degenerate.
 fn resolve_module_file(root: &Path, name: &str) -> Option<ModuleResolution> {
+    resolve_module_file_with(root, name, &mut module_file_exists)
+}
+
+/// Whether a module candidate file is there to load: on disk, or as an open
+/// buffer the editor has not saved yet. The one existence rule module
+/// resolution asks, named so M209's recorded reach walk
+/// (`crate::package_reach`) can ask it through a recorder.
+pub(crate) fn module_file_exists(candidate: &Path) -> bool {
+    candidate.exists() || document_overlay_contains(candidate)
+}
+
+/// [`resolve_module_file`] with its existence question asked through `exists`
+/// — always [`module_file_exists`]'s answer, possibly remembered: the recorded
+/// reach walk notes each candidate it probed so a later caller can re-ask
+/// exactly those questions instead of walking again.
+fn resolve_module_file_with(
+    root: &Path,
+    name: &str,
+    exists: &mut impl FnMut(&Path) -> bool,
+) -> Option<ModuleResolution> {
     let (prefix, last) = module_path_prefix(name)?;
     let flat_relative = prefix.join(format!("{last}.vl"));
     let nested_relative = prefix.join(last).join("lib.vl");
@@ -81943,7 +85190,6 @@ fn resolve_module_file(root: &Path, name: &str) -> Option<ModuleResolution> {
         root: root.to_path_buf(),
         relative,
     };
-    let exists = |candidate: &Path| candidate.exists() || document_overlay_contains(candidate);
     // The root's own `lib.vl` is untouched: a package's `lib` is a module (and
     // std's package surface), because the source root is nobody's body.
     let names_a_body_file = last == "lib" && !prefix.as_os_str().is_empty();
@@ -81974,7 +85220,20 @@ fn resolve_module_file(root: &Path, name: &str) -> Option<ModuleResolution> {
 /// for the overwhelming majority of files, which pay one `for_each_child` walk
 /// that stops at the first miss.
 fn collect_std_item_modules(nodes: &NodeList) -> Vec<&'static str> {
-    fn walk(node: &Spanned<Node>, found: &mut Vec<String>) {
+    collect_std_item_modules_seeding(nodes, true)
+}
+
+/// [`collect_std_item_modules`], with M211's `std::key` seed asked for only
+/// when `want_key`: the drain passes `false` once `std::key` is already
+/// loading, where the answer could add nothing and its test is the one this
+/// walk pays at every node.
+fn collect_std_item_modules_seeding(nodes: &NodeList, want_key: bool) -> Vec<&'static str> {
+    fn walk<'a, 'src>(
+        node: &'a Spanned<Node<'src>>,
+        found: &mut Vec<String>,
+        want_key: &mut bool,
+        scope: &StdKeyScope<'a, 'src>,
+    ) {
         match &node.0 {
             Node::StdItem(module, _) => {
                 if !found.iter().any(|seen| seen == module) {
@@ -81997,15 +85256,413 @@ fn collect_std_item_modules(nodes: &NodeList) -> Vec<&'static str> {
             Node::Async(_) if !found.iter().any(|seen| seen == "task") => {
                 found.push("task".to_string());
             }
+            // M211: the syntax that may need `std::key` ([`seeds_std_key`]),
+            // asked until the first yes.
+            other if *want_key && scope.admits(seeds_std_key(other)) => {
+                found.push(STD_KEY_MODULE.to_string());
+                *want_key = false;
+            }
             _ => {}
         }
-        node.0.for_each_child(&mut |child| walk(child, found));
+        match &node.0 {
+            Node::Module(_, body) if *want_key => {
+                let inner = StdKeyScope::new(&body.0, None);
+                node.0
+                    .for_each_child(&mut |child| walk(child, found, want_key, &inner));
+            }
+            _ => node
+                .0
+                .for_each_child(&mut |child| walk(child, found, want_key, scope)),
+        }
     }
     let mut found = Vec::new();
+    let mut want_key = want_key;
+    let scope = StdKeyScope::new(nodes, None);
     for node in nodes {
-        walk(node, &mut found);
+        walk(node, &mut found, &mut want_key, &scope);
     }
     found.into_iter().map(interned_display_name).collect()
+}
+
+/// M211: `std::key`, the home of `Key<S, F>` — ambient, and loaded ON DEMAND.
+///
+/// The base and web preludes publish `Key` (`export import pkg::key::Key;`),
+/// but a prelude's re-export of it does not load the module
+/// ([`is_on_demand_reexport`]): the module's impls and functions cost every
+/// program about 5.8 M instructions of `vilan check` (+2.3 % on a tiny one),
+/// and only a program with keys uses them. It loads when some file of the
+/// program — the entry, a package module, a dependency's module or surface,
+/// or code a macro or derive generated — writes syntax that may need it
+/// ([`seeds_std_key`]), or when anything imports it by path. A std module is
+/// not asked: std writes its need as an import (the store does), and
+/// `std_modules_import_the_key_they_seed` holds every std file to that. When it is loaded the preludes bind `Key` exactly as before;
+/// when it is not, nothing in the program can tell `Key` apart from absent,
+/// since nothing names it and no key value can exist.
+const STD_KEY_MODULE: &str = "key";
+
+/// M211: `std::key` when `nodes` seed it ([`seeds_std_key`]), for the files
+/// the loader does not run [`collect_std_item_modules`] over: code a macro or
+/// derive GENERATED (read at each place the loader asks what an expansion
+/// demands — the drain's epilogue and its first-round premint, the entry's
+/// expansion over a stored world, a hot set's) and a dependency's `lib.vl` surface (the drain's and the dependency
+/// tier's, which must agree).
+///
+/// `host` is the file generated code lands in: a derive on `std::process`'s
+/// own `enum Key` writes `Key` meaning that enum, since generated items
+/// resolve in the annotated file's module scope ([`StdKeyScope::shadow`]). A
+/// file the loader reads whole passes `None`.
+fn std_key_seed<'src>(
+    nodes: &NodeList<'src>,
+    host: Option<&NodeList<'src>>,
+) -> Option<&'static str> {
+    fn any_seeds<'a, 'src>(node: &'a Spanned<Node<'src>>, scope: &StdKeyScope<'a, 'src>) -> bool {
+        if scope.admits(seeds_std_key(&node.0)) {
+            return true;
+        }
+        let mut found = false;
+        match &node.0 {
+            Node::Module(_, body) => {
+                let inner = StdKeyScope::new(&body.0, None);
+                node.0
+                    .for_each_child(&mut |child| found = found || any_seeds(child, &inner));
+            }
+            _ => node
+                .0
+                .for_each_child(&mut |child| found = found || any_seeds(child, scope)),
+        }
+        found
+    }
+    let scope = StdKeyScope::new(nodes, host.map(Vec::as_slice));
+    nodes
+        .iter()
+        .any(|node| any_seeds(node, &scope))
+        .then_some(STD_KEY_MODULE)
+}
+
+/// M211: the body a seed walk is in, for the one question a bare `Key`
+/// raises — whether the body binds the name itself — answered on first need,
+/// since almost no body writes one.
+struct StdKeyScope<'a, 'src> {
+    body: &'a [Spanned<Node<'src>>],
+    /// The file generated code lands in ([`std_key_seed`]), whose names it
+    /// may take as its own.
+    host: Option<&'a [Spanned<Node<'src>>]>,
+    shadow: std::cell::Cell<Option<StdKeyShadow>>,
+}
+
+impl<'a, 'src> StdKeyScope<'a, 'src> {
+    fn new(body: &'a [Spanned<Node<'src>>], host: Option<&'a [Spanned<Node<'src>>]>) -> Self {
+        StdKeyScope {
+            body,
+            host,
+            shadow: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Whether `seed` stands in this body.
+    fn admits(&self, seed: StdKeySeed) -> bool {
+        match seed {
+            StdKeySeed::No => false,
+            StdKeySeed::Yes => true,
+            StdKeySeed::Names(names) => names & !self.shadow() != 0,
+        }
+    }
+
+    /// The names the body binds itself; for generated code, also the ones
+    /// its host binds in its top level AND every inline `mod` (B201 may place
+    /// generated items into one, where only that body's names are in scope).
+    fn shadow(&self) -> StdKeyShadow {
+        if let Some(shadow) = self.shadow.get() {
+            return shadow;
+        }
+        fn host_bodies(nodes: &[Spanned<Node>], shadow: &mut StdKeyShadow) {
+            *shadow &= std_key_names_shadowed(nodes);
+            for node in nodes {
+                let mut item = &node.0;
+                while let Node::Export(_, inner, _) = item {
+                    item = &inner.0;
+                }
+                if let Node::Module(_, body) = item {
+                    host_bodies(&body.0, shadow);
+                }
+            }
+        }
+        let mut shadow = std_key_names_shadowed(self.body);
+        if let Some(host) = self.host {
+            let mut hosted = StdKeyShadow::MAX;
+            host_bodies(host, &mut hosted);
+            shadow |= hosted;
+        }
+        self.shadow.set(Some(shadow));
+        shadow
+    }
+}
+
+/// M211: the ambient names the preludes publish from `std::key` (`MaybeKey`
+/// since B711 S3a).
+const STD_KEY_AMBIENT: [&str; 2] = ["Key", "MaybeKey"];
+
+/// M211: the request a std prelude's `export import pkg::key::Key;` (and
+/// `MaybeKey`'s) makes, as [`collect_module_paths`] spells it (the module
+/// path joined with the leaf).
+const STD_KEY_REEXPORT_REQUESTS: [&str; 2] = ["key::Key", "key::MaybeKey"];
+
+/// M211: which of [`STD_KEY_AMBIENT`] `node` re-exports when it is `export
+/// import pkg::key::Key;` (or `MaybeKey`'s twin) — the re-exports that
+/// publish an on-demand module's names WITHOUT loading the module. The base
+/// and web preludes write them, and keep `Key` and `MaybeKey` listed beside every other
+/// ambient name, so the prelude file still answers what is in scope; the
+/// laziness is the loader's ([`drop_on_demand_reexports`]) and the resolver's
+/// (`Analyzer::is_deferred_on_demand_import`), not the file's.
+fn is_on_demand_reexport(node: &Node) -> Option<usize> {
+    use crate::node::{ImportBranch, ImportTail};
+    let Node::Export(None, inner, _) = node else {
+        return None;
+    };
+    let Node::Import(ImportBranch::Path("pkg", _, ImportTail::Continue(module)), _) = &inner.0
+    else {
+        return None;
+    };
+    let ImportBranch::Path(STD_KEY_MODULE, _, ImportTail::Continue(leaf)) = module.as_ref() else {
+        return None;
+    };
+    match leaf.as_ref() {
+        ImportBranch::Path(name, _, ImportTail::Leaf) => {
+            STD_KEY_AMBIENT.iter().position(|ambient| ambient == name)
+        }
+        _ => None,
+    }
+}
+
+/// M211: takes the requests a std module's on-demand re-exports made out of
+/// `requests` (its [`collect_module_paths`] under `pkg`) — one per re-export,
+/// so a module that also imports `pkg::key::Key` plainly still loads it. Read
+/// by the drain and by the std import index, which must agree (the std
+/// prefix's closure is the index's).
+fn drop_on_demand_reexports(nodes: &NodeList, requests: &mut Vec<(&str, Span)>) {
+    for which in nodes
+        .iter()
+        .filter_map(|node| is_on_demand_reexport(&node.0))
+    {
+        if let Some(index) = requests
+            .iter()
+            .position(|(request, _)| *request == STD_KEY_REEXPORT_REQUESTS[which])
+        {
+            requests.remove(index);
+        }
+    }
+}
+
+/// M211: the names `std::key` publishes. Writing any of them, anywhere, loads
+/// the module — so `Key` resolves as the ambient name, and `KeyPath` written
+/// without its import is the same miss (with the same import steer) it was.
+const STD_KEY_NAMES: [&str; 4] = ["Key", "KeyPath", "KeyStep", "MaybeKey"];
+
+/// M211: whether this ONE node (its children are the caller's walk) is syntax
+/// that may need `std::key`. Decided syntactically, before any name resolves,
+/// so the loader can seed the module the way it seeds `std::web::style` for a
+/// `css` block — and therefore so every world key, the std prefix's closure
+/// and the hot-set requests, which all read [`collect_std_item_modules`], see
+/// the same answer. Loading on first need during analysis was the other
+/// choice; the analysis runs over a world already loaded (and often cached
+/// whole), so a module arriving mid-walk would mint after the entry's ids and
+/// change what the stored world is a function of.
+///
+/// A key value has three origins, and each is caught where it is written:
+///
+/// 1. A NAME: `Key`, `KeyPath`, `KeyStep` or `MaybeKey` written BARE — as a type, a value,
+///    a struct literal's head or a one-segment pattern: a signature
+///    `k: Key<Task, str>`, a `[field_syntax]` method's parameter, `KeyPath` in
+///    a field. Not in a body that declares or imports that name itself
+///    (`shadowed`, [`std_key_names_shadowed`]), where the bare name is the
+///    body's own and beats the prelude; not as a path's last segment
+///    (`Decoded::Key`), which names a member of what the path reached. An
+///    `import` is not looked at either: an import of `std::key` by path loads
+///    the module anyway, and a prelude's re-export must not.
+/// 2. A KEY LITERAL `Task.title` / `model::Task.title`: a field read whose
+///    subject is a bare name or a path. Only the analyzer knows the subject is
+///    a struct, so the seed over-approximates with the spelling: a subject
+///    whose name does not begin with a lowercase ASCII letter (`Task`, `Self`,
+///    `_t`), and a half-typed one (`Task.`, the member still missing) whose
+///    completion offers the fields as keys. That is never a miss for a struct
+///    named the usual way, and it is
+///    rare otherwise — a field read off an upper-case constant (`LIMITS.max`)
+///    is the one ordinary false positive. A struct named in LOWER case
+///    (`struct point { .. }`) roots a literal this test cannot see, so its
+///    DECLARATION seeds the module instead (when it has fields; a bodyless
+///    `external struct i32;` has none for a key to name), and so does an
+///    import that binds a lower-case alias to a name that is not lower-case
+///    (`import model::Task as task;`), the one other way a lower-case name
+///    can come to stand for a struct. Vilan has no type aliases.
+///    A VARIANT STEP (`Doc.title::Some`, B711 S3a) seeds it whatever its
+///    root is spelled like: `::` after a member stands nowhere else.
+/// 3. A `[field_syntax]` method, whose reads (`app.user`) become key literals
+///    in files that write no key at all; its declaration seeds the module
+///    (its `Key<T, U>` parameter would too, by rule 1).
+///
+/// Every other key value is computed from one of these, so a program none of
+/// whose files seeds the module holds no key. If the analysis ever builds a
+/// key literal with the module absent anyway, it says so as an internal error
+/// (`resolve_key_step`) rather than compiling a different program.
+fn seeds_std_key(node: &Node) -> StdKeySeed {
+    fn name_bit(name: &str) -> StdKeyShadow {
+        STD_KEY_NAMES
+            .iter()
+            .position(|candidate| *candidate == name)
+            .map_or(0, |index| 1 << index)
+    }
+    fn lower_case_led(name: &str) -> bool {
+        name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+    }
+    fn pattern_names(pattern: &crate::node::Pattern) -> StdKeyShadow {
+        use crate::node::Pattern;
+        match pattern {
+            // Only a BARE path can mean the ambient name; `Decoded::Key` is a
+            // variant of `Decoded`.
+            Pattern::Variant(path, payload) => {
+                let own = match path.as_slice() {
+                    [only] => name_bit(only),
+                    _ => 0,
+                };
+                own | payload
+                    .iter()
+                    .flatten()
+                    .fold(0, |names, (sub, _)| names | pattern_names(sub))
+            }
+            Pattern::Tuple(elements) | Pattern::Array(elements) => elements
+                .iter()
+                .fold(0, |names, (sub, _)| names | pattern_names(sub)),
+            Pattern::Labelled(_, inner) => pattern_names(&inner.0),
+            Pattern::Wildcard | Pattern::Binding(..) | Pattern::Literal(_) => 0,
+        }
+    }
+    fn binds_lower_case_alias(branch: &crate::node::ImportBranch) -> bool {
+        use crate::node::{ImportBranch, ImportTail};
+        match branch {
+            ImportBranch::Path(name, _, ImportTail::Alias(alias, _)) => {
+                lower_case_led(alias) && !lower_case_led(name)
+            }
+            ImportBranch::Path(_, _, ImportTail::Continue(child)) => binds_lower_case_alias(child),
+            ImportBranch::Path(_, _, ImportTail::Leaf) | ImportBranch::Selector(_) => false,
+            ImportBranch::Reach(_, inner) => binds_lower_case_alias(inner),
+            ImportBranch::Set(branches) => branches.iter().any(binds_lower_case_alias),
+        }
+    }
+    let yes = |seeds: bool| match seeds {
+        true => StdKeySeed::Yes,
+        false => StdKeySeed::No,
+    };
+    let names = |names: StdKeyShadow| match names {
+        0 => StdKeySeed::No,
+        names => StdKeySeed::Names(names),
+    };
+    match node {
+        // A bare name only: a path's last segment (`Decoded::Key`,
+        // `model::Key`) names a member of what the path reached, and the one
+        // path that reaches std's `Key` goes through an import of the module,
+        // which loads it.
+        Node::Accessor(name) | Node::AccessorWithGenerics(name, _) => names(name_bit(name)),
+        Node::StructInitializer(namespace, name, ..) if namespace.is_empty() => {
+            names(name_bit(name.0))
+        }
+        Node::MemberAccessor(subject, member) => {
+            // An `Error` member is the editor's half-typed `Task.`, whose
+            // completion offers the fields as keys (`Key<Task, str>`).
+            let (member, _) = crate::node::unmark_head_link(member);
+            // B711 S3a: a variant step (`Doc.title::Some`) stands only in a
+            // key's path, whatever its root is spelled like.
+            if matches!(member.0, Node::KeyVariant(..)) {
+                return StdKeySeed::Yes;
+            }
+            yes(matches!(member.0, Node::Accessor(_) | Node::Error)
+                && matches!(
+                    &subject.0,
+                    Node::Accessor(name) | Node::StaticAccessor(_, name, None)
+                        if !lower_case_led(name)
+                ))
+        }
+        Node::Struct(name, _, external, _, fields, _) => {
+            yes(lower_case_led(name.0) && !*external && fields.is_some())
+        }
+        Node::Func(function) => yes(function.field_syntax),
+        Node::Import(branch, ..) | Node::Use(branch) => yes(binds_lower_case_alias(branch)),
+        Node::Is(_, pattern) => names(pattern_names(&pattern.0)),
+        Node::Match(_, legs) => names(legs.0.iter().fold(0, |found, (patterns, ..)| {
+            patterns
+                .iter()
+                .fold(found, |found, (pattern, _)| found | pattern_names(pattern))
+        })),
+        _ => StdKeySeed::No,
+    }
+}
+
+/// M211: what one node says about `std::key` ([`seeds_std_key`]).
+#[derive(Clone, Copy)]
+enum StdKeySeed {
+    No,
+    /// It may need the module, wherever it stands.
+    Yes,
+    /// It writes these of [`STD_KEY_NAMES`] bare (one bit each, by index):
+    /// it needs the module unless its body binds every one itself.
+    Names(StdKeyShadow),
+}
+
+/// M211: which of [`STD_KEY_NAMES`] a module body binds ITSELF — one bit per
+/// name, by its index there. A declaration or an import of the name beats the
+/// prelude (`names.md` §4.4), so a bare `Key` in that body is the body's own
+/// (`std::process`'s `enum Key`, a terminal's key) and needs no `std::key`.
+/// An inline `mod` is a body of its own and is asked afresh; anything the
+/// test cannot see — a glob import, a macro's declaration — leaves the name
+/// unshadowed, which only ever loads the module where it was not needed.
+type StdKeyShadow = u8;
+
+fn std_key_names_shadowed(body: &[Spanned<Node>]) -> StdKeyShadow {
+    fn bind(name: &str, shadow: &mut StdKeyShadow) {
+        if let Some(index) = STD_KEY_NAMES
+            .iter()
+            .position(|candidate| *candidate == name)
+        {
+            *shadow |= 1 << index;
+        }
+    }
+    fn item(node: &Node, shadow: &mut StdKeyShadow) {
+        match node {
+            Node::Export(_, inner, _)
+            | Node::Derive(_, inner)
+            | Node::MacroAttribute(.., inner)
+            | Node::Service(_, inner) => item(&inner.0, shadow),
+            Node::Struct(name, ..) | Node::Enum(name, ..) | Node::Trait(name, ..) => {
+                bind(name.0, shadow)
+            }
+            Node::Let(name, ..) => bind(name.0, shadow),
+            Node::Func(function) => bind(function.name.0, shadow),
+            Node::Import(branch, ..) | Node::Use(branch) => bound(branch, shadow),
+            _ => {}
+        }
+    }
+    // The names an import binds — each leaf, or its alias — walked without
+    // flattening (this runs only where a body writes a bare `Key`, but a
+    // body's imports are many).
+    fn bound(branch: &crate::node::ImportBranch, shadow: &mut StdKeyShadow) {
+        use crate::node::{ImportBranch, ImportTail};
+        match branch {
+            ImportBranch::Path(name, _, ImportTail::Leaf) => bind(name, shadow),
+            ImportBranch::Path(_, _, ImportTail::Alias(alias, _)) => bind(alias, shadow),
+            ImportBranch::Path(_, _, ImportTail::Continue(child)) => bound(child, shadow),
+            ImportBranch::Reach(_, inner) => bound(inner, shadow),
+            ImportBranch::Set(branches) => {
+                for child in branches {
+                    bound(child, shadow);
+                }
+            }
+            ImportBranch::Selector(_) => {}
+        }
+    }
+    let mut shadow = 0;
+    for node in body {
+        item(&node.0, &mut shadow);
+    }
+    shadow
 }
 
 /// The std modules a `[service]` item seeds: `std::rpc`, which hosts the
@@ -82670,9 +86327,22 @@ fn resolve_module_in_roots(roots: &[&Path], name: &str) -> Option<ModuleResoluti
 /// [`Analyzer::refuse_shadowed_submodules`]) — the same answer `a.vl` beside
 /// `a/lib.vl` gets — so neither rule decides a program's meaning silently.
 fn longest_module_prefix(roots: &[&Path], path: &str) -> Option<String> {
+    longest_module_prefix_with(roots, path, &mut module_file_exists)
+}
+
+/// [`longest_module_prefix`] with its existence question asked through
+/// `exists` (see [`resolve_module_file_with`]).
+fn longest_module_prefix_with(
+    roots: &[&Path],
+    path: &str,
+    exists: &mut impl FnMut(&Path) -> bool,
+) -> Option<String> {
     let mut candidate = path.to_string();
     loop {
-        if resolve_module_in_roots(roots, &candidate).is_some() {
+        if roots
+            .iter()
+            .any(|root| resolve_module_file_with(root, &candidate, exists).is_some())
+        {
             return Some(candidate);
         }
         let cut = candidate.rfind("::")?;
@@ -82869,8 +86539,9 @@ pub fn module_source_file(roots: &[&Path], name: &str) -> Option<PathBuf> {
 /// The caller is [`crate::platform_color::file_platforms`]: which entry
 /// *reaches* a module is which platform colors it, and a compile is far too
 /// expensive to ask that question with (the language server asks it per
-/// keystroke). Parses go through the loader's caches, so a saved sibling is
-/// parsed once per distinct content for the whole process.
+/// keystroke, through `crate::package_reach`'s remembered walks since M209).
+/// Parses go through the loader's caches, so a saved sibling is parsed once per
+/// distinct content for the whole process.
 ///
 /// Overlay-served content is **owned and reclaimed here** (`leak-soak.md`
 /// §7.5/§7.9.4): an open buffer's text is a keystroke's and can never recur, so
@@ -82878,6 +86549,21 @@ pub fn module_source_file(roots: &[&Path], name: &str) -> Option<PathBuf> {
 /// text + tree per landed keystroke. Inside an analysis's own collection scope
 /// the walk simply adopts into it, and the analysis reclaims as it always does.
 pub fn package_modules_reachable_from(entry: &Path, pkg_root: &Path) -> HashSet<PathBuf> {
+    package_module_walk(entry, pkg_root, None)
+}
+
+/// [`package_modules_reachable_from`]'s walk, optionally RECORDING every
+/// question it asked of the world (M209): the text each module's import list
+/// was taken from, each candidate file it probed for existence and the answer,
+/// and each path it canonicalized. The walk is a pure function of those
+/// answers, so a caller holding the record can re-ask exactly them and, when
+/// every answer is the same, keep the reach without walking
+/// (`crate::package_reach`). Unrecorded, it is the walk as it always was.
+pub(crate) fn package_module_walk(
+    entry: &Path,
+    pkg_root: &Path,
+    mut record: Option<&mut crate::package_reach::ReachRecord>,
+) -> HashSet<PathBuf> {
     // Activate a scope only when there is none: `CollectionScope` is not
     // re-entrant on a thread, and a walk running inside an analysis's scope
     // wants that analysis's ownership anyway.
@@ -82885,27 +86571,55 @@ pub fn package_modules_reachable_from(entry: &Path, pkg_root: &Path) -> HashSet<
         (!crate::owned_modules::collecting()).then(crate::owned_modules::CollectionScope::activate);
     let mut reached: HashSet<PathBuf> = HashSet::default();
     let mut queue = vec![entry.to_path_buf()];
-    reached.insert(crate::util::canonical_path(entry));
+    let canonical =
+        |path: &Path, record: &mut Option<&mut crate::package_reach::ReachRecord>| match record
+            .as_deref_mut()
+        {
+            None => crate::util::canonical_path(path),
+            Some(record) => record.canonical(path),
+        };
+    reached.insert(canonical(entry, &mut record));
     while let Some(path) = queue.pop() {
         // Names are copied out of the tree before the next iteration, so no
         // borrow of an owned allocation outlives the reclaim below.
-        let siblings: Vec<String> = match load_package_module(&path) {
-            Some(loaded) => collect_module_paths(&loaded.ast.0, "pkg")
-                .into_iter()
-                .map(|(module, _)| module.to_string())
-                .collect(),
-            None => Vec::new(),
+        let siblings: Vec<String> = match record.as_deref_mut() {
+            None => load_package_module(&path)
+                .map(|loaded| pkg_module_paths(&loaded))
+                .unwrap_or_default(),
+            // Recorded: read first, then parse exactly what was read, so the
+            // record's text is the one the import list came from.
+            Some(record) => {
+                let read = crate::util::read_source_traced(&path).ok();
+                let siblings = read.as_ref().map(|(source, provenance)| {
+                    pkg_module_paths(&load_package_module_source(
+                        &path,
+                        source.clone(),
+                        *provenance,
+                    ))
+                });
+                let names = siblings.clone().unwrap_or_default();
+                record.files.push(crate::package_reach::ReadModule {
+                    path: path.clone(),
+                    text: read.map(|(source, _)| source),
+                    siblings,
+                });
+                names
+            }
         };
         for module in siblings {
+            let mut exists = |candidate: &Path| match record.as_deref_mut() {
+                None => module_file_exists(candidate),
+                Some(record) => record.probe(candidate),
+            };
             // A65: the sibling is an import PATH; the longest prefix of it that
             // names a module under this root is the file it reaches.
-            let Some(path) = longest_module_prefix(&[pkg_root], &module) else {
+            let Some(path) = longest_module_prefix_with(&[pkg_root], &module, &mut exists) else {
                 continue;
             };
-            let Some(file) = resolve_module_file(pkg_root, &path) else {
+            let Some(file) = resolve_module_file_with(pkg_root, &path, &mut exists) else {
                 continue;
             };
-            if reached.insert(crate::util::canonical_path(&file.path)) {
+            if reached.insert(canonical(&file.path, &mut record)) {
                 queue.push(file.path);
             }
         }
@@ -82918,6 +86632,16 @@ pub fn package_modules_reachable_from(entry: &Path, pkg_root: &Path) -> HashSet<
         unsafe { scope.drain().reclaim() };
     }
     reached
+}
+
+/// The `pkg::` module paths a loaded module names — [`collect_module_paths`]'
+/// answer copied out of the tree, which is all the reach walk reads of a
+/// module.
+pub(crate) fn pkg_module_paths(loaded: &LoadedModule) -> Vec<String> {
+    collect_module_paths(&loaded.ast.0, "pkg")
+        .into_iter()
+        .map(|(module, _)| module.to_string())
+        .collect()
 }
 
 /// Every name an `import` may bind from the module file at `path`, loaded ON
@@ -86264,7 +89988,15 @@ fn expand_entry_over_world<'src>(
     }
     for generated in &output.items {
         let list = generated.nodes;
-        for (module, _) in collect_module_refs(list, "std") {
+        for module in collect_module_refs(list, "std")
+            .into_iter()
+            .map(|(module, _)| module)
+            .chain(
+                (!world.module_scopes.contains_key(STD_KEY_MODULE))
+                    .then(|| std_key_seed(list, Some(&nodes.0)))
+                    .flatten(),
+            )
+        {
             if !world.module_scopes.contains_key(module) {
                 return true;
             }
@@ -86634,7 +90366,15 @@ fn load_hot_modules<'src>(
                 }
                 return Err(HotLoadRefusal::Refused("generated-new-module"));
             }
-            for (module, _) in collect_module_paths(generated.nodes, "std") {
+            for module in collect_module_paths(generated.nodes, "std")
+                .into_iter()
+                .map(|(module, _)| module)
+                .chain(
+                    (!world.module_scopes.contains_key(STD_KEY_MODULE))
+                        .then(|| std_key_seed(generated.nodes, Some(&ast.0)))
+                        .flatten(),
+                )
+            {
                 let resolved = deepest_module_or_namespace(&std_roots, module)
                     .unwrap_or_else(|| module.to_string());
                 if !world.module_scopes.contains_key(resolved.as_str()) {
@@ -87317,7 +91057,13 @@ fn std_import_index(std: &PackageSpec, platform: Platform) -> std::sync::Arc<Std
     files.dedup_by(|a, b| a.0 == b.0);
     let tree_hash = {
         use std::fmt::Write as _;
-        let mut rendered = String::new();
+        // The analyzer's BUILD rides in the hash: what a file's requests ARE
+        // is this compiler's reading of it (M211 changed it twice: a prelude's
+        // `export import pkg::key::Key;` is no request, and the key seed is
+        // one), and an index another build wrote for the same tree must not
+        // be served — the prefix file's key carries the build for the same
+        // reason.
+        let mut rendered = format!("{}\0", crate::BUILD_ID);
         for (name, path) in &files {
             let hash = crate::util::read_source(path)
                 .map(|text| crate::content_hash(&text))
@@ -87354,7 +91100,10 @@ fn std_import_index(std: &PackageSpec, platform: Platform) -> std::sync::Arc<Std
                 let Some(loaded) = load_package_module(path) else {
                     continue;
                 };
-                let mut requests: Vec<String> = collect_module_paths(&loaded.ast.0, "pkg")
+                let mut siblings = collect_module_paths(&loaded.ast.0, "pkg");
+                // M211: as the drain reads a std module's requests.
+                drop_on_demand_reexports(&loaded.ast.0, &mut siblings);
+                let mut requests: Vec<String> = siblings
                     .into_iter()
                     .map(|(module, _)| module.to_string())
                     .chain(
@@ -87363,7 +91112,9 @@ fn std_import_index(std: &PackageSpec, platform: Platform) -> std::sync::Arc<Std
                             .map(|seed| seed.to_string()),
                     )
                     .chain(
-                        collect_std_item_modules(&loaded.ast.0)
+                        // M211: without the key seed, as the drain reads a std
+                        // module.
+                        collect_std_item_modules_seeding(&loaded.ast.0, false)
                             .into_iter()
                             .map(str::to_string),
                     )
@@ -87549,6 +91300,7 @@ fn premint_expansion<'src>(
     std: &PackageSpec,
     workspace: &Workspace,
     site_counter: u32,
+    want_key: bool,
 ) -> Premint<'src> {
     let mut diagnostics: Vec<(SourceId, Vec<Error>)> = Vec::new();
     let mut registry = crate::macros::MacroRegistry::default();
@@ -87611,6 +91363,12 @@ fn premint_expansion<'src>(
                     .into_iter()
                     .map(|(module, _)| (Origin::Std, module)),
             );
+            // M211: a derive's or macro's output may write a key (asked only
+            // while `std::key` is not already loading).
+            if want_key {
+                requests
+                    .extend(std_key_seed(list, Some(file.ast)).map(|module| (Origin::Std, module)));
+            }
             requests.extend(
                 collect_module_paths(list, "pkg")
                     .into_iter()
@@ -88282,7 +92040,10 @@ fn dependency_tier(
                 .into_iter()
                 .map(|(module, _)| interned_display_name(module.to_string())),
         );
-        if !surface {
+        if surface {
+            // M211: as the drain seeds a surface's key.
+            std_requests.extend(std_key_seed(ast, None));
+        } else {
             std_requests.extend(collect_std_item_modules(ast));
         }
         std_requests.extend(service_seeds(ast).iter().copied());
@@ -89760,6 +93521,8 @@ fn analyze_inner<'src>(
                     .into_iter()
                     .map(|(module, _)| (Origin::Std, module)),
             );
+            // M211: a surface's bodies may write a key.
+            to_load.extend(std_key_seed(&lib_ast.0, None).map(|module| (Origin::Std, module)));
             // A `[service]` in the dependency's surface needs the std `service`
             // macro (hosted in `std::rpc`) loaded BEFORE the expansion epilogue
             // builds the once-only macro registry. The entry scan and the load
@@ -90065,11 +93828,14 @@ fn analyze_inner<'src>(
                     // dependency. (Std modules reference each other via `pkg::` only, so
                     // collecting their `std::` imports would be a no-op — skip it to keep the
                     // std load byte-for-byte unchanged.)
-                    to_load.extend(
-                        collect_module_paths(&ast.0, "pkg")
-                            .into_iter()
-                            .map(|(sibling, _)| (origin, sibling)),
-                    );
+                    // M211: a std prelude's re-export of an on-demand module is
+                    // not a request for it — unless the file is open as the
+                    // entry, where the editor resolves what it shows.
+                    let mut siblings = collect_module_paths(&ast.0, "pkg");
+                    if origin == Origin::Std && !is_entry_file {
+                        drop_on_demand_reexports(&ast.0, &mut siblings);
+                    }
+                    to_load.extend(siblings.into_iter().map(|(sibling, _)| (origin, sibling)));
                     // A `[service]` item means the std `service` macro (hosted in
                     // `std::rpc`, too heavy to always-load) must be in the prelude.
                     for seed in service_seeds(&ast.0) {
@@ -90077,8 +93843,14 @@ fn analyze_inner<'src>(
                     }
                     // B270, the entry's twin: a loaded module's own `css` blocks and
                     // elements seed their std modules, whatever package it belongs to.
+                    // M211's key seed is not asked of a std module (std writes its
+                    // dependency on `std::key` as an import — `std_modules_import_
+                    // the_key_they_seed` holds every file to it), nor once the module
+                    // is loading.
+                    let want_key = !(origin == Origin::Std && !compiling_std)
+                        && !loaded_keys.contains(&(Origin::Std, STD_KEY_MODULE));
                     to_load.extend(
-                        collect_std_item_modules(&ast.0)
+                        collect_std_item_modules_seeding(&ast.0, want_key)
                             .into_iter()
                             .map(|module| (Origin::Std, module)),
                     );
@@ -90228,8 +94000,14 @@ fn analyze_inner<'src>(
                         .iter()
                         .filter(|file| !expanded_sources.contains(&file.source)),
                 );
-                let computed =
-                    premint_expansion(&register, &expand, std, workspace, macro_site_counter);
+                let computed = premint_expansion(
+                    &register,
+                    &expand,
+                    std,
+                    workspace,
+                    macro_site_counter,
+                    !loaded_keys.contains(&(Origin::Std, STD_KEY_MODULE)),
+                );
                 to_load.extend(computed.requests.iter().copied());
                 premint = Some(computed);
                 if to_load.is_empty() {
@@ -90726,30 +94504,38 @@ fn analyze_inner<'src>(
             // (H2 block-scoped imports let a macro emit code carrying its own
             // dependencies). Runs even with an empty registry: an unknown
             // `[attribute]` must error, not silently skip.
-            let seed_generated_refs =
-                |generated: &[crate::macros::GeneratedItems],
-                 origin: Origin,
-                 to_load: &mut Vec<(Origin, &str)>| {
-                    for list in generated.iter().map(|items| items.nodes) {
+            let seed_generated_refs = |generated: &[crate::macros::GeneratedItems],
+                                       origin: Origin,
+                                       to_load: &mut Vec<(Origin, &str)>,
+                                       want_key: bool,
+                                       host: &NodeList| {
+                for list in generated.iter().map(|items| items.nodes) {
+                    to_load.extend(
+                        collect_module_paths(list, "std")
+                            .into_iter()
+                            .map(|(module, _)| (Origin::Std, module)),
+                    );
+                    // M211: a derive's or macro's output may write a key
+                    // (asked only while `std::key` is not already loading).
+                    if want_key {
                         to_load.extend(
-                            collect_module_paths(list, "std")
-                                .into_iter()
-                                .map(|(module, _)| (Origin::Std, module)),
+                            std_key_seed(list, Some(host)).map(|module| (Origin::Std, module)),
                         );
-                        to_load.extend(
-                            collect_module_paths(list, "pkg")
-                                .into_iter()
-                                .map(|(module, _)| (origin, module)),
-                        );
-                        for (dep_name, index) in &workspace.entry_dependencies {
-                            to_load.extend(
-                                collect_module_paths(list, dep_name)
-                                    .into_iter()
-                                    .map(|(module, _)| (Origin::Dep(*index), module)),
-                            );
-                        }
                     }
-                };
+                    to_load.extend(
+                        collect_module_paths(list, "pkg")
+                            .into_iter()
+                            .map(|(module, _)| (origin, module)),
+                    );
+                    for (dep_name, index) in &workspace.entry_dependencies {
+                        to_load.extend(
+                            collect_module_paths(list, dep_name)
+                                .into_iter()
+                                .map(|(module, _)| (Origin::Dep(*index), module)),
+                        );
+                    }
+                }
+            };
             let file_package = |origin: &Origin| match origin {
                 Origin::Std => crate::macros::FilePackage::Std,
                 Origin::Pkg => crate::macros::FilePackage::Entry,
@@ -90785,7 +94571,8 @@ fn analyze_inner<'src>(
                         analyzer.diagnostics.push(error);
                         analyzer.attribute_new_diagnostics(before, defining_source);
                     }
-                    seed_generated_refs(&output.items, origin, to_load);
+                    let want_key = !loaded_keys.contains(&(Origin::Std, STD_KEY_MODULE));
+                    seed_generated_refs(&output.items, origin, to_load, want_key, ast);
                     generated_by_source
                         .entry(source)
                         .or_default()
@@ -91293,6 +95080,18 @@ fn analyze_inner<'src>(
             .get(scope_id)
             .and_then(|scope| scope.name_to_id_map.get("TupleKey").copied())
     });
+    analyzer.key_struct_id = module_scopes.get("key").and_then(|scope_id| {
+        analyzer
+            .scopes
+            .get(scope_id)
+            .and_then(|scope| scope.name_to_id_map.get("Key").copied())
+    });
+    analyzer.maybe_key_struct_id = module_scopes.get("key").and_then(|scope_id| {
+        analyzer
+            .scopes
+            .get(scope_id)
+            .and_then(|scope| scope.name_to_id_map.get("MaybeKey").copied())
+    });
     analyzer.try_trait_id = module_scopes.get("operators").and_then(|scope_id| {
         analyzer
             .scopes
@@ -91545,19 +95344,6 @@ fn analyze_inner<'src>(
         analyzer
             .primitive_struct_ids
             .insert("Context", context_struct_id);
-    }
-
-    // A149 S4: std's store handles, out of the module that DECLARES them — the
-    // receivers `app.user.name` reads through (`crate::field_syntax`). Keyed on
-    // std's own structs, so a user type named `Store` is never one.
-    if let Some(store_core) = module_scopes
-        .get("reactive::store_core")
-        .and_then(|scope_id| analyzer.scopes.get(scope_id))
-    {
-        analyzer.field_syntax_handles = ["Store", "StoreSome"]
-            .iter()
-            .filter_map(|name| store_core.name_to_id_map.get(name).copied())
-            .collect();
     }
 
     // The `std::js::promise` `Promise<T>` struct, so `async`/`await` type precisely.
@@ -92258,6 +96044,7 @@ fn analyze_over_world<'src>(
     if build_twice_forced() {
         analyzer.build();
     }
+    analyzer.settle_key_literal_types();
     analyzer.types_settled = true;
     analyzer.id_windows.phase = id_windows::Phase::Checks;
     analyzer.id_windows.clear_anchor();
@@ -92591,12 +96378,15 @@ fn analyze_over_world<'src>(
         analyzer.check_mutable_arguments();
         analyzer.check_lazy_arguments();
         analyzer.check_mutable_references();
+        analyzer.check_tuple_key_places();
         analyzer.check_view_bindings();
         analyzer.check_view_arguments();
         analyzer.check_view_value_reads();
         analyzer.check_must_use();
         analyzer.check_deprecated();
         analyzer.check_element_attribute_shadowing();
+        analyzer.check_field_syntax_declarations();
+        analyzer.check_partial_door_steps();
         analyzer.check_view_escape();
         analyzer.check_invalidation();
         analyzer.check_reseat_escape();
@@ -93017,6 +96807,42 @@ fn analyze_over_world<'src>(
             }
         }
     }
+    // B711 S1c: `TupleKey`'s own position.
+    if let Some(tuple_key_struct_id) = analyzer.tuple_key_struct_id {
+        for implementation in &analyzer.implementations {
+            let subject_is_the_key = matches!(
+                analyzer.type_id_to_type_map.get(&implementation.subject),
+                Some(Type::Struct(id, _)) if *id == tuple_key_struct_id
+            );
+            if subject_is_the_key
+                && let Some(id) = external_intrinsic_declaration(&analyzer, implementation, "index")
+            {
+                intrinsics.insert(id, Intrinsic::TupleKeyIndex);
+            }
+        }
+    }
+    // B711 S3a: `MaybeKey`'s continuations.
+    if let Some(maybe_key_struct_id) = analyzer.maybe_key_struct_id {
+        for implementation in &analyzer.implementations {
+            let subject_is_the_key = matches!(
+                analyzer.type_id_to_type_map.get(&implementation.subject),
+                Some(Type::Struct(id, _)) if *id == maybe_key_struct_id
+            );
+            if !subject_is_the_key {
+                continue;
+            }
+            for (name, intrinsic) in [
+                ("get", Intrinsic::MaybeKeyGet),
+                ("view", Intrinsic::MaybeKeyView),
+                ("change", Intrinsic::MaybeKeyChange),
+                ("put", Intrinsic::MaybeKeyPut),
+            ] {
+                if let Some(id) = external_intrinsic_declaration(&analyzer, implementation, name) {
+                    intrinsics.insert(id, intrinsic);
+                }
+            }
+        }
+    }
     if let Some(json_value_struct_id) = analyzer.primitive_struct_ids.get("JsonValue").copied() {
         for implementation in &analyzer.implementations {
             let subject_is_json_value = matches!(
@@ -93130,6 +96956,32 @@ fn analyze_over_world<'src>(
         ("range_f64", Intrinsic::RandomFloat),
     ] {
         if let Some(id) = module_member("random", name) {
+            intrinsics.insert(id, intrinsic);
+        }
+    }
+    if let Some(id) = module_member("key", "option_some") {
+        intrinsics.insert(id, Intrinsic::OptionSomeKey);
+    }
+    for name in ["list_at", "array_at"] {
+        if let Some(id) = module_member("key", name) {
+            intrinsics.insert(id, Intrinsic::PositionKey);
+        }
+    }
+    if let Some(id) = module_member("key", "map_entry") {
+        intrinsics.insert(id, Intrinsic::EntryKey);
+    }
+    if let Some(id) = module_member("key", "hash_spelling") {
+        intrinsics.insert(id, Intrinsic::HashSpelling);
+    }
+    // B711 S4: `std::key::erased`, loaded only for a program that imports it.
+    for (name, intrinsic) in [
+        ("shape_of", Intrinsic::KeyShape),
+        ("node_of", Intrinsic::KeyShapeNode),
+        ("forge_key", Intrinsic::ForgeKey),
+        ("forge_maybe_key", Intrinsic::ForgeMaybeKey),
+        ("spelling", Intrinsic::HashSpelling),
+    ] {
+        if let Some(id) = module_member("key::erased", name) {
             intrinsics.insert(id, intrinsic);
         }
     }
@@ -93259,6 +97111,25 @@ fn analyze_over_world<'src>(
     crate::phase_pass_mark("the stage hints and auto fills");
     let has_ascriptions = !analyzer.ascriptions.is_empty();
 
+    // B711 S2a: a keyed field-syntax read is a call of a generic method, and a
+    // call is typed on demand and records nothing; the editor hovers and
+    // completes through the read's type, so it is asked here, once per read
+    // (none in a program without a `[field_syntax]` method).
+    let field_syntax_read_types: Vec<(Id, TypeId)> = {
+        let reads: Vec<Id> = analyzer.field_syntax_keyed.keys().copied().collect();
+        let mut typed = Vec::new();
+        for read in reads {
+            if analyzer.expr_id_to_type_id_map.contains_key(&read) {
+                continue;
+            }
+            let read_type =
+                analyzer.infer_type(read, &Type::Unknown, &SubstitutionContext::default());
+            if !matches!(read_type, Type::Unknown | Type::Unresolved) {
+                typed.push((read, read_type.get_type_id(&mut analyzer)));
+            }
+        }
+        typed
+    };
     // Pre-render a type label for every typed expression (for hover). Done here
     // while the analyzer still holds the type tables; `expr_id_to_type_id_map`
     // is applied last so it wins over `resolved_types`, matching `type_of_expr`.
@@ -93288,6 +97159,13 @@ fn analyze_over_world<'src>(
             analyzer.pretty_print_type(type_, &empty_substitution),
         );
         expr_type_ids.insert(*expr_id, *type_id);
+    }
+    for (read, type_id) in field_syntax_read_types {
+        let type_ = type_id.borrow_type(&analyzer);
+        expr_types
+            .entry(read)
+            .or_insert_with(|| analyzer.pretty_print_type(type_, &empty_substitution));
+        expr_type_ids.entry(read).or_insert(type_id);
     }
     // B389: a literal's settled width, where nothing above typed it.
     for (literal_id, type_id) in &analyzer.literal_types {
@@ -94317,6 +98195,13 @@ fn analyze_over_world<'src>(
         try_dispatch: analyzer.try_dispatch,
         lift_dispatch: analyzer.lift_dispatch,
         compound_rereads: analyzer.compound_reread_ids,
+        key_subscripts: analyzer.key_subscript_ids,
+        tuple_key_subscripts: analyzer.tuple_key_subscripts,
+        key_struct_id: analyzer.key_struct_id,
+        maybe_key_struct_id: analyzer.maybe_key_struct_id,
+        option_enum_id: analyzer.option_enum_id,
+        list_struct_id: analyzer.primitive_struct_ids.get("List").copied(),
+        hash_map_struct_id: analyzer.primitive_struct_ids.get("HashMap").copied(),
         bitwise_u32: analyzer.bitwise_u32,
         integer_division: analyzer.integer_division,
         division_generic_lhs: analyzer.division_generic_lhs,
@@ -94351,7 +98236,10 @@ fn analyze_over_world<'src>(
             .collect(),
         backed_value_members,
         list_new_fn_id,
-        field_syntax_handles: analyzer.field_syntax_handles,
+        field_syntax_methods: analyzer.field_syntax_methods,
+        field_syntax_fields: analyzer.field_syntax_fields,
+        field_syntax_keyed: analyzer.field_syntax_keyed,
+        key_family_elements: analyzer.key_family_elements,
         list_push_fn_id,
         panic_fn_id: analyzer.panic_fn_id,
         divergence_leaves: analyzer.divergence_leaves.clone(),
@@ -94458,6 +98346,7 @@ fn analyze_over_world<'src>(
         module_children_scopes: std::mem::take(&mut analyzer.module_children_scopes),
         generated_expansion_scopes: std::mem::take(&mut analyzer.generated_expansion_scopes),
         prelude_bindings: analyzer.prelude_entry_bindings.clone(),
+        prelude_deferred_names: analyzer.prelude_entry_deferred.clone(),
         expr_types,
         hint_labels,
         stage_hints,
@@ -96568,6 +100457,56 @@ pub fn check_unlowered_externals(program: &mut Program) {
                 msg,
             },
             source,
+        );
+    }
+}
+
+#[cfg(test)]
+mod std_key_seed_tests {
+    //! M211: the loader does not ask a std module for the `std::key` seed —
+    //! the drain and the std import index both skip it — so every std file
+    //! whose syntax would seed the module must import it by path instead (or
+    //! be `std::key` itself). This holds every file of every std layer to it.
+
+    use super::*;
+
+    #[test]
+    fn std_modules_import_the_key_they_seed() {
+        let std_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vilan/std");
+        let spec = crate::manifest::resolve_std(&std_dir);
+        let roots: Vec<&Path> = std::iter::once(spec.base_root.as_path())
+            .chain(spec.layers.iter().map(|layer| layer.root.as_path()))
+            .collect();
+        let mut checked = 0;
+        let mut offenders = Vec::new();
+        for root in &roots {
+            for (_, path) in modules_under_root(root, &roots) {
+                let Some(loaded) = load_package_module(&path) else {
+                    continue;
+                };
+                checked += 1;
+                if path == std_module_path(&spec.base_root, "key.vl")
+                    || !collect_std_item_modules(&loaded.ast.0).contains(&STD_KEY_MODULE)
+                {
+                    continue;
+                }
+                let imports_key =
+                    collect_module_paths(&loaded.ast.0, "pkg")
+                        .iter()
+                        .any(|(request, _)| {
+                            *request == STD_KEY_MODULE
+                                || request.starts_with(&format!("{STD_KEY_MODULE}::"))
+                        });
+                if !imports_key {
+                    offenders.push(path.display().to_string());
+                }
+            }
+        }
+        assert!(checked > 50, "only {checked} std files were found");
+        assert!(
+            offenders.is_empty(),
+            "these std files write syntax that needs `std::key` without importing it \
+             (add `import pkg::key::Key;` or whatever they use): {offenders:#?}"
         );
     }
 }

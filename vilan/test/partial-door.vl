@@ -1,0 +1,94 @@
+// B711 S3c — the partial door (proposal/struct-keys.md §3.4, §3.5): a
+// `[field_syntax]` method taking a `MaybeKey`, and field syntax through it past
+// a variant step (`h.nick::Some`, `h.shape::Rect.1`, `h.depth::Some::Some`) and
+// a subscript (`h.scores["ada"]`). The member before the step folds into the
+// door's key, so what this pins is the emission: the read is the partial door's
+// call with ONE hoisted key literal (`Profile.nick::Some`), never the total
+// door's call followed by a step. std's store takes the same door (`reach`),
+// whose handle is the one `.some()` and the derive's variant handles make.
+import std::hash_map::HashMap;
+import std::io::assert;
+import std::reactive::store::{ Storable, Store };
+import std::shared::Shared;
+
+enum Shape {
+	Circle(f64),
+	Rect(f64, f64),
+}
+
+struct Profile {
+	nick: Option<str>,
+	shape: Shape,
+	depth: Option<Option<i32>>,
+	scores: HashMap<str, i32>,
+}
+
+struct Lens<S, T> {
+	root: Shared<S>,
+	key: MaybeKey<S, T>,
+}
+
+impl Lens<type S, type T> {
+	fun get(self): Option<T> {
+		self.key.get(&self.root.read())
+	}
+
+	fun put(self, value: T): bool {
+		self.key.put(&mut self.root.write(), value)
+	}
+}
+
+struct Root<S> {
+	state: Shared<S>,
+}
+
+impl Root<type S> {
+	[field_syntax]
+	fun at<U>(self, key: Key<S, U>): Lens<S, U> {
+		Lens { root = self.state, key = key.maybe() }
+	}
+
+	[field_syntax]
+	fun maybe<U>(self, key: MaybeKey<S, U>): Lens<S, U> {
+		Lens { root = self.state, key }
+	}
+}
+
+[derive(Storable, PartialEq)]
+struct Person {
+	name: str,
+}
+
+[derive(Storable)]
+struct App {
+	owner: Option<Person>,
+	scores: HashMap<str, i32>,
+}
+
+fun main() {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	let root = Root {
+		state = Shared::new(Profile {
+			nick = Some("al"),
+			shape = Shape::Rect(1.0, 2.0),
+			depth = Some(Some(4)),
+			scores,
+		}),
+	};
+	assert(root.nick::Some.get() == Some("al"), "an option's payload");
+	assert(root.shape::Rect.1.get() == Some(2.0), "one slot of a payload");
+	assert(root.shape::Circle.get() == None, "a variant that is not live");
+	assert(root.depth::Some::Some.put(5), "a nested option");
+	assert(root.scores["ada"].get() == Some(3), "a map's entry");
+	assert(!root.scores["bob"].put(1), "an absent entry is never made");
+	assert(root.maybe(Profile.nick::Some).key == root.nick::Some.key, "one key");
+	let app = Store::new(App { owner = Some(Person { name = "ann" }), scores = HashMap::new() });
+	assert(app.owner::Some.identity() == app.owner.some().identity(), "the store's one node");
+	assert(app.owner::Some.name.patch("bo"), "a write through the step");
+	assert(app.owner.some().name.get() == Some("bo"), "read the old way");
+	assert(!app.scores["ada"].patch(1), "an absent entry is never made in a store");
+	print("partial door ok");
+}
+
+main();

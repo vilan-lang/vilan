@@ -1,0 +1,195 @@
+// B711 S3c on both backends: std's store handles take a partial key through their
+// partial door, `reach`, and field syntax reads through it past a variant step
+// (`app.owner::Some`) and a map entry (`app.scores["ada"]`). The handle reaches the
+// node the old steps reach (`.some()`, the derive's variant handle, `.at(k).some()`):
+// one identity, one slot, the same wakes both ways, the same liveness. On a remote
+// handle the wire is byte-identical: the frames a page read through the new steps
+// puts on the wire, both ways, are the frames the old steps put there (each run's
+// channel number aside, which a process-wide counter mints).
+import std::hash_map::HashMap;
+import std::io::print;
+import std::json::json_codec;
+import std::option::Option::{ self, None, Some };
+import std::reactive::store::{ RemoteStoreSome, Storable, Store, StoreSome, store_census };
+import std::reactive::{ Owner, Signal, Source, run_with_owner };
+import std::rpc::mirror::{ mint_store, read_store_reply, reply_store };
+import std::rpc::{
+	Dispatcher,
+	DuplexTransport,
+	ReactiveClient,
+	RpcRequest,
+	call_reading,
+	duplex_pair,
+	local_rpc,
+	register_session,
+};
+import std::shared::Shared;
+import std::time::{ Duration, sleep_for };
+import std::wire::{ Deserializer, Frame, Wire };
+
+[derive(Storable, Wire, PartialEq)]
+struct Person {
+	name: str,
+	nick: Option<str>,
+}
+
+[derive(Storable, PartialEq)]
+enum Shape {
+	Circle(f64),
+	Rect(f64, f64),
+	Empty,
+}
+
+[derive(Storable)]
+struct App {
+	owner: Option<Person>,
+	shape: Shape,
+	scores: HashMap<str, i32>,
+}
+
+[derive(Storable, Wire)]
+struct Global {
+	motd: Option<str>,
+	owner: Option<Person>,
+}
+
+fun census<T>(store: Store<T>): str {
+	let (slots, nodes) = store_census(store);
+	i"slots={slots} nodes={nodes}"
+}
+
+fun local() {
+	mut scores: HashMap<str, i32> = HashMap::new();
+	scores.insert("ada", 3);
+	let app = Store::new(App {
+		owner = Some(Person { name = "ann", nick = Some("a") }),
+		shape = Shape::Rect(1.0, 2.0),
+		scores,
+	});
+	let owner: StoreSome<Person> = app.owner::Some;
+	print(i"one node: {owner.identity() == app.owner.some().identity()}");
+	let nick_same = app.owner::Some.nick::Some.identity() == app.owner.some().nick.some().identity();
+	print(i"nick: {nick_same}");
+	let ada_same = app.scores["ada"].identity() == app.scores.at("ada").some().identity();
+	print(i"entry: {ada_same}");
+	let held = App.owner::Some.name;
+	print(i"held: {app.reach(held).identity() == app.owner.some().name.identity()}");
+	let watching = Owner::new();
+	run_with_owner(watching, || {
+		app.owner
+			.some().name
+			.effect_on_change(|name| print(i"old name woke {name.unwrap_or("-")}"));
+		app.owner::Some.name.effect_on_change(|name| print(i"new name woke {name.unwrap_or("-")}"));
+		app.owner::Some.nick::Some.effect_on_change(|_nick| print("nick woke"));
+		app.scores["ada"].effect_on_change(|score| print(i"ada woke {score.unwrap_or(0)}"));
+		app.scores["bob"].effect_on_change(|_score| print("bob woke"));
+		app.shape::Rect.1.effect_on_change(|y| print(i"slot 1 woke {y.unwrap_or(0.0)}"));
+		app.shape::Rect.0.effect_on_change(|_x| print("slot 0 woke"));
+	});
+	print(census(app));
+	print(i"patch new: {app.owner::Some.name.patch("bo")}");
+	print(i"patch old: {app.owner.some().name.patch("cy")}");
+	print(i"patch entry: {app.scores["ada"].patch(9)}");
+	print(i"patch absent: {app.scores["bob"].patch(1)} len {app.scores.len()}");
+	print(i"patch slot: {app.shape::Rect.1.patch(5.0)}");
+	app.shape.set(Shape::Empty);
+	print(i"slot after Empty: {app.shape::Rect.1.get().is_none()} {app.shape::Rect.1.patch(6.0)}");
+	app.owner.set(None);
+	print(i"after None: {app.owner::Some.name.get().is_none()} {app.owner::Some.live().get()}");
+	watching.dispose();
+	print(census(app));
+}
+
+/// The client's frames, as text, while `page` reads `g` through `read`.
+fun frames_of(session: i32, read: |RemoteStoreSome<Global>, Owner| void): List<str> {
+	let codec = json_codec();
+	let global = Store::new(Global {
+		motd = Some("welcome"),
+		owner = Some(Person { name = "Ann", nick = None }),
+	});
+	let (client_end, tap_client) = duplex_pair();
+	let (tap_server, server_end) = duplex_pair();
+	let sent: Shared<List<str>> = Shared::new([]);
+	tap_client.on_frame(|frame: Frame| {
+		match frame {
+			Frame::Text(let body) => sent.write().push(body),
+			Frame::Binary(let _bytes) => sent.write().push("<binary>"),
+		}
+		tap_server.send(frame);
+	});
+	tap_server.on_frame(|frame: Frame| {
+		match frame {
+			Frame::Text(let body) => sent.write().push(i"down {body}"),
+			Frame::Binary(let _bytes) => sent.write().push("down <binary>"),
+		}
+		tap_client.send(frame);
+	});
+	register_session(session, server_end, codec);
+	let client = ReactiveClient::new(client_end, codec);
+	let dispatcher = Dispatcher::new()
+		.on("global", |request: RpcRequest| reply_store(request, global));
+	let rpc = local_rpc(dispatcher.into_protocol(codec).for_connection(session));
+	let g: RemoteStoreSome<Global> = mint_store(
+		client,
+		|| call_reading(
+			rpc,
+			codec,
+			"global",
+			[],
+			|reply: Deserializer| read_store_reply<Global>(reply, false),
+		),
+	);
+	let page = Owner::new();
+	read(g, page);
+	sleep_for(Duration::millis(0));
+	let _landed = global.owner.some().name.patch("Bea");
+	global.motd.set(Some("hello"));
+	sleep_for(Duration::millis(0));
+	page.dispose();
+	sleep_for(Duration::millis(0));
+	sent.read()
+}
+
+/// The frames with each one's channel number (the first number in it, which a
+/// process-wide counter mints, so the second run's is the next one) taken out.
+fun unchanneled(frames: List<str>): List<str> {
+	mut out: List<str> = [];
+	for frame in frames {
+		let open = frame.split("[");
+		let head = open[0];
+		let after = frame.substring(head.len() + 1, frame.len());
+		let comma = after.split(",");
+		out.push(head + "[#" + after.substring(comma[0].len(), after.len()));
+	}
+	out
+}
+
+fun remote() {
+	let old = frames_of(9, |g: RemoteStoreSome<Global>, page: Owner| {
+		run_with_owner(page, || {
+			g.owner.some().name.effect(|name| print(i"remote old {name.unwrap_or("-")}"));
+			g.motd.some().effect(|motd| print(i"remote old motd {motd.unwrap_or("-")}"));
+		});
+	});
+	let new = frames_of(10, |g: RemoteStoreSome<Global>, page: Owner| {
+		run_with_owner(page, || {
+			g.owner::Some.name.effect(|name| print(i"remote new {name.unwrap_or("-")}"));
+			g.motd::Some.effect(|motd| print(i"remote new motd {motd.unwrap_or("-")}"));
+		});
+	});
+	let same = unchanneled(old) == unchanneled(new);
+	print(i"frames: {old.len()} and {new.len()}, byte-identical but for the channel: {same}");
+	for frame in old {
+		print(i"old {frame}");
+	}
+	for frame in new {
+		print(i"new {frame}");
+	}
+}
+
+fun main() {
+	local();
+	remote();
+}
+
+main();

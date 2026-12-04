@@ -1,0 +1,877 @@
+// `std::key::erased` — keys made from run-time data, and keys on the wire (B711 S4,
+// `proposal/struct-keys.md` §3.6 and §4).
+//
+// `AnyKey<S>` is a `KeyPath` known to name a place of `S`: read from text
+// (`AnyKey<S>::parse(name)`), listed (`AnyKey<S>::all()`), or decoded from the wire,
+// and turned back into a typed key where its path ends at the type asked for
+// (`any.typed<F>()`, `any.maybe_typed<F>()`). Text or bytes that name no place of `S`
+// are refused; nothing here builds a key that reaches another place.
+//
+// A key on the WIRE goes by its steps' positions (§4, "On the wire: by index"):
+// `Key<S, F>`, `MaybeKey<S, F>` and `AnyKey<S>` are `Wire`, and a decode checks
+// every step against `S` and the place it ends at against `F`. Stored data — a JSON
+// file, a database row, a URL — goes by NAME (§4, "Stored data: by name"): `Json`
+// writes `name()`, `FromJson` reads it back through `parse`.
+//
+// The module loads only for a program that imports it, so a program without
+// `AnyKey` and without a key on the wire pays nothing for it.
+//
+// THE COMPILER ANSWERS FOUR CALLS HERE, each at the instance that makes it:
+// `shape_of<S>()` (every place a key rooted at `S` can name, `key_shape.rs` in the
+// compiler), `node_of<S, F>()` (where `F` sits in that table), and `forge_key` and
+// `forge_maybe_key` (a key over a path this module has already checked: on JS the
+// path is the key; natively the key's access walks the table, ruling R11). The
+// field ORDER of `Shape` and `ShapeNode`, and the `FORM_*` numbers, are the
+// compiler's.
+
+import pkg::compare::PartialEq;
+import pkg::debug::Debug;
+import pkg::hash::{ Hash, Hashable, canonical_hash };
+import pkg::json::{ FromJson, Json, JsonKind, JsonValue, coerce_bool, coerce_str };
+import pkg::key::{ Key, KeyPath, KeyStep, MaybeKey, StepKind };
+import pkg::option::Option::{ self, None, Some };
+import pkg::result::Result::{ self, Err, Ok };
+import pkg::wire::{ Deserialize, Serialize, Wire };
+
+/// A path into `S` known to name a place of `S`, made from run-time data: its types
+/// are erased past the root, so its place's type is checked when it is turned back
+/// into a key (`typed<F>()`).
+///
+/// Made by `AnyKey<S>::parse(text)`, `AnyKey<S>::all()`, `AnyKey<S>::of(key)` or a
+/// decode; there is no other constructor.
+export struct AnyKey<S> {
+	[internal("an erased key's path; read it through `path()`")] erased: KeyPath,
+}
+
+export impl AnyKey<type S> {
+	/// The key `name()` spells: `"meta.owner"`, `"shape::Rect.0"`, `"tags[2]"`,
+	/// `"scores[\"ada\"]"` — the steps as a key literal writes them after its root.
+	/// `None` for text that names no place of `S`, and for text `name()` would not
+	/// write (so `AnyKey<S>::parse(text)` answers a key whose `name()` is `text`).
+	fun parse(text: str): Option<AnyKey<S>> {
+		match parse_path(shape_of<S>(), text) {
+			Some(let path) => Some(AnyKey { erased = path }),
+			None => None,
+		}
+	}
+
+	/// The fields of `S`, one key each, in declaration order: empty when `S` is not
+	/// a struct.
+	fun all(): List<AnyKey<S>> {
+		let shape = shape_of<S>();
+		let root = shape.nodes[0];
+		mut keys: List<AnyKey<S>> = [];
+		if root.form != FORM_STRUCT {
+			ret keys;
+		}
+		mut index: usize = 0;
+		for name in root.names {
+			if name != "" {
+				let step = KeyStep { owner = root.owner, index, name, kind = StepKind::Field };
+				keys.push(AnyKey { erased = KeyPath { parts = [step] } });
+			}
+			index += 1;
+		}
+		keys
+	}
+
+	/// A typed key's path, erased.
+	fun of<F>(key: Key<S, F>): AnyKey<S> {
+		AnyKey { erased = key.path() }
+	}
+
+	/// A partial key's path, erased.
+	fun of_maybe<F>(key: MaybeKey<S, F>): AnyKey<S> {
+		AnyKey { erased = key.path() }
+	}
+
+	/// The path.
+	fun path(self): KeyPath {
+		self.erased
+	}
+
+	/// The steps as written after the root (what `parse` reads).
+	fun name(self): str {
+		self.erased.name()
+	}
+
+	/// Whether `prefix`'s path is the start of this one (a key starts with itself).
+	fun starts_with(self, prefix: AnyKey<S>): bool {
+		self.erased.starts_with(prefix.erased)
+	}
+
+	/// The typed key to this place when its path is TOTAL (field steps only) and
+	/// ends at an `F`; `None` otherwise. It equals the key literal of the same path
+	/// and reaches the same place.
+	fun typed<F>(self): Option<Key<S, F>> {
+		match locate(shape_of<S>(), self.erased) {
+			Some(let found) => if found.total && found.nodes[found.nodes.len() - 1] == node_of<S, F>() {
+				Some(forge_key<S, F>(self.erased, found.nodes))
+			} else {
+				None
+			},
+			None => None,
+		}
+	}
+
+	/// The partial key to this place when its path ends at an `F` (a total path
+	/// too); `None` otherwise. It equals the key literal of the same path.
+	fun maybe_typed<F>(self): Option<MaybeKey<S, F>> {
+		match locate(shape_of<S>(), self.erased) {
+			Some(let found) => if found.nodes[found.nodes.len() - 1] == node_of<S, F>() {
+				Some(forge_maybe_key<S, F>(self.erased, found.nodes))
+			} else {
+				None
+			},
+			None => None,
+		}
+	}
+}
+
+/// Two erased keys are equal when their paths are.
+export impl AnyKey<type S> with PartialEq {
+	fun eq(self, other: AnyKey<S>): bool {
+		self.erased == other.erased
+	}
+}
+
+/// An erased key hashes as its path, so it hashes equal to the typed key of the
+/// same path.
+export impl AnyKey<type S> with Hashable {
+	fun hash(self): Hash {
+		self.erased.hash()
+	}
+}
+
+/// `AnyKey(Task.meta.owner)`: the path as its key literal is written.
+export impl AnyKey<type S> with Debug {
+	fun debug(self): str {
+		let path = self.erased.debug();
+		"AnyKey" + path.substring(7, path.len())
+	}
+}
+
+// --- The shape: what the compiler knows of a root type's places ----------------
+
+/// The forms of a `ShapeNode` (`key_shape.rs`'s `FORM_*`).
+let FORM_STRUCT: usize = 1;
+let FORM_ENUM: usize = 2;
+let FORM_LIST: usize = 3;
+let FORM_ARRAY: usize = 4;
+let FORM_MAP: usize = 5;
+
+/// Every place a key rooted at one type can name: node 0 is the root, one node per
+/// distinct type reached through fields, payload slots, elements and values.
+struct Shape {
+	nodes: List<ShapeNode>,
+}
+
+/// One type of a `Shape`, and the steps into it.
+struct ShapeNode {
+	/// `FORM_*`, or 0: a type no step enters.
+	form: usize,
+	/// A struct's or an enum's declaration, as a step names its owner.
+	owner: str,
+	/// A struct's field names or an enum's variant names; `""` for one a key cannot
+	/// name.
+	names: List<str>,
+	/// The node each step reaches: a struct's per field, an enum's per payload slot
+	/// (variant by variant), a collection's one.
+	children: List<usize>,
+	/// An enum's payload width per variant.
+	widths: List<usize>,
+	/// An array's length; a map's key type's `Hash` kinds (1 a string, 2 a number,
+	/// 4 a boolean; a type the program declares may answer any, so it has all three).
+	extent: usize,
+}
+
+/// The shape of `S`.
+external fun shape_of<S>(): Shape;
+
+/// The node of `S`'s shape whose type is `F`, or the shape's length when `S`
+/// reaches no `F`.
+external fun node_of<S, F>(): usize;
+
+/// The key over `path`, which `locate` has checked against `S`'s shape and found to
+/// end at an `F` with no partial step; `nodes` is what it answered. Natively the
+/// key's access walks the shape (R11); on JS the path is the key.
+external fun forge_key<S, F>(path: KeyPath, nodes: List<usize>): Key<S, F>;
+
+/// The partial key over `path`, checked as for `forge_key`.
+external fun forge_maybe_key<S, F>(path: KeyPath, nodes: List<usize>): MaybeKey<S, F>;
+
+/// An entry step's `Hash` as JSON text (`"ada"`, `3`), as `name()` spells it.
+external fun spelling(hash: Hash): str;
+
+/// Where a checked path goes: the node each step leaves from, then the node it ends
+/// at; and whether every step is a field step.
+struct Located {
+	nodes: List<usize>,
+	total: bool,
+}
+
+/// `path` checked against `shape`, step by step: each step must be one the node it
+/// leaves from has, under the same owner and name a literal writes. `None` for a
+/// path with no steps or with a step that names no place.
+fun locate(shape: Shape, path: KeyPath): Option<Located> {
+	let parts = path.steps();
+	if parts.len() == 0 {
+		ret None;
+	}
+	mut at: usize = 0;
+	mut nodes: List<usize> = [];
+	mut total = true;
+	for step in parts {
+		nodes.push(at);
+		match next_node(shape.nodes[at], step) {
+			Some(let next) => at = next,
+			None => ret None,
+		}
+		if step.may_miss() {
+			total = false;
+		}
+	}
+	nodes.push(at);
+	Some(Located { nodes, total })
+}
+
+/// The node `step` reaches from `node`, or `None` when `node` has no such step.
+fun next_node(node: ShapeNode, step: KeyStep): Option<usize> {
+	match step.kind {
+		StepKind::Field => {
+			if node.form != FORM_STRUCT || step.index >= node.names.len() {
+				ret None;
+			}
+			let name = node.names[step.index];
+			if name == "" || name != step.name || node.owner != step.owner {
+				ret None;
+			}
+			Some(node.children[step.index])
+		},
+		StepKind::Variant(let slot, let width) => {
+			if node.form != FORM_ENUM || step.index >= node.names.len() {
+				ret None;
+			}
+			let name = node.names[step.index];
+			if name == ""
+				|| name != step.name
+				|| node.owner != step.owner
+				|| node.widths[step.index] != width
+				|| slot >= width {
+				ret None;
+			}
+			let start = payload_start(node, step.index);
+			Some(node.children[start + slot])
+		},
+		StepKind::Position => {
+			let fits = node.form == FORM_LIST || node.form == FORM_ARRAY && step.index < node.extent;
+			if !fits || step.owner != "" || step.name != "" {
+				ret None;
+			}
+			Some(node.children[0])
+		},
+		StepKind::Entry(let hash) => {
+			if node.form != FORM_MAP
+				|| !hash_fits(node.extent, hash)
+				|| step.index != 0
+				|| step.owner != ""
+				|| step.name != "" {
+				ret None;
+			}
+			Some(node.children[0])
+		},
+	}
+}
+
+/// Where variant `variant`'s payload slots start in an enum node's `children`.
+fun payload_start(node: ShapeNode, variant: usize): usize {
+	mut start: usize = 0;
+	mut index: usize = 0;
+	for index < variant {
+		start += node.widths[index];
+		index += 1;
+	}
+	start
+}
+
+/// Whether `hash` is of a kind the map's key type makes (`kinds`, `ShapeNode`'s
+/// `extent`): a string, a number or a boolean. A `null` — what a `NaN` or an
+/// infinite number spells — never is, so an entry read back can never stand for
+/// another key's.
+fun hash_fits(kinds: usize, hash: Hash): bool {
+	let text = spelling(hash);
+	if text == "" {
+		ret false;
+	}
+	let lead = text.code_at(0);
+	// `"`, then `t` or `f`, then `n` (`null`); anything else is a number.
+	let kind: usize = if lead == 34 {
+		1
+	} else if lead == 116 || lead == 102 {
+		4
+	} else if lead == 110 {
+		0
+	} else {
+		2
+	};
+	kind != 0 && kinds / kind % 2 == 1
+}
+
+// --- Reading a key by name ------------------------------------------------------
+
+/// `text` read as the steps `KeyPath::name` spells, walking `shape` from its root:
+/// at a struct a field name (after a `.`, except first), at an enum `::Variant` and,
+/// for a payload of more than one slot, `.position`; at a list or an array `[n]`; at
+/// a map `[json]`, the JSON text of the entry's `Hash`. `None` where the text names
+/// no place, or is not the spelling `name()` writes for the path it reads.
+fun parse_path(shape: Shape, text: str): Option<KeyPath> {
+	let length = text.len();
+	mut parts: List<KeyStep> = [];
+	mut at: usize = 0;
+	mut cursor: usize = 0;
+	for cursor < length {
+		let node = shape.nodes[at];
+		if node.form == FORM_STRUCT {
+			if parts.len() > 0 {
+				if text.code_at(cursor) != 46 {
+					ret None;
+				}
+				cursor += 1;
+			}
+			let end = name_end(text, cursor);
+			let name = text.substring(cursor, end);
+			let index = position_of(node.names, name)!;
+			parts.push(KeyStep { owner = node.owner, index, name, kind = StepKind::Field });
+			at = node.children[index];
+			cursor = end;
+		} else if node.form == FORM_ENUM {
+			if cursor + 2 > length || text.substring(cursor, cursor + 2) != "::" {
+				ret None;
+			}
+			let end = name_end(text, cursor + 2);
+			let name = text.substring(cursor + 2, end);
+			let variant = position_of(node.names, name)!;
+			let width = node.widths[variant];
+			if width == 0 {
+				ret None;
+			}
+			cursor = end;
+			mut slot: usize = 0;
+			if width > 1 {
+				if cursor >= length || text.code_at(cursor) != 46 {
+					ret None;
+				}
+				let digits = digits_end(text, cursor + 1);
+				slot = read_number(text.substring(cursor + 1, digits))!;
+				if slot >= width {
+					ret None;
+				}
+				cursor = digits;
+			}
+			parts.push(KeyStep {
+				owner = node.owner,
+				index = variant,
+				name,
+				kind = StepKind::Variant(slot, width),
+			});
+			let start = payload_start(node, variant);
+			at = node.children[start + slot];
+		} else if node.form == FORM_LIST || node.form == FORM_ARRAY || node.form == FORM_MAP {
+			if text.code_at(cursor) != 91 {
+				ret None;
+			}
+			let close = bracket_end(text, cursor + 1)!;
+			let inside = text.substring(cursor + 1, close);
+			if node.form == FORM_MAP {
+				let hash = hash_of_text(inside)!;
+				if !hash_fits(node.extent, hash) {
+					ret None;
+				}
+				parts.push(KeyStep {
+					owner = "",
+					index = 0,
+					name = "",
+					kind = StepKind::Entry(hash),
+				});
+			} else {
+				let index = read_number(inside)!;
+				if node.form == FORM_ARRAY && index >= node.extent {
+					ret None;
+				}
+				parts.push(KeyStep { owner = "", index, name = "", kind = StepKind::Position });
+			}
+			at = node.children[0];
+			cursor = close + 1;
+		} else {
+			ret None;
+		}
+	}
+	if parts.len() == 0 {
+		ret None;
+	}
+	let path = KeyPath { parts };
+	// The one spelling `name()` writes: `[02]`, `["a"]` and `[1.0]` name places,
+	// but not as `name()` spells them.
+	if path.name() != text {
+		ret None;
+	}
+	Some(path)
+}
+
+/// The index of `name` in `names`, unless it is `""` (a name no key can write).
+fun position_of(names: List<str>, name: str): Option<usize> {
+	if name == "" {
+		ret None;
+	}
+	mut index: usize = 0;
+	for candidate in names {
+		if candidate == name {
+			ret Some(index);
+		}
+		index += 1;
+	}
+	None
+}
+
+/// Where the name starting at `start` ends: the run of ASCII letters, digits and
+/// `_`.
+fun name_end(text: str, start: usize): usize {
+	mut end = start;
+	for end < text.len() {
+		let code = text.code_at(end);
+		let letter = code >= 97 && code <= 122 || code >= 65 && code <= 90;
+		if !(letter || code >= 48 && code <= 57 || code == 95) {
+			ret end;
+		}
+		end += 1;
+	}
+	end
+}
+
+/// Where the run of ASCII digits starting at `start` ends.
+fun digits_end(text: str, start: usize): usize {
+	mut end = start;
+	for end < text.len() {
+		let code = text.code_at(end);
+		if code < 48 || code > 57 {
+			ret end;
+		}
+		end += 1;
+	}
+	end
+}
+
+/// `digits` as a number: one to fifteen ASCII digits, nothing else.
+fun read_number(digits: str): Option<usize> {
+	let length = digits.len();
+	if length == 0 || length > 15 || digits_end(digits, 0) != length {
+		ret None;
+	}
+	mut value: usize = 0;
+	mut index: usize = 0;
+	for index < length {
+		value = value * 10 + (digits.code_at(index) - 48).as_usize();
+		index += 1;
+	}
+	Some(value)
+}
+
+/// The `]` closing the bracket whose contents start at `start`: the first one, or,
+/// when the contents are a JSON string, the first after the string's closing quote.
+fun bracket_end(text: str, start: usize): Option<usize> {
+	mut cursor = start;
+	if cursor < text.len() && text.code_at(cursor) == 34 {
+		cursor += 1;
+		mut escaped = false;
+		mut closed = false;
+		for !closed && cursor < text.len() {
+			let code = text.code_at(cursor);
+			if escaped {
+				escaped = false;
+			} else if code == 92 {
+				escaped = true;
+			} else if code == 34 {
+				closed = true;
+			}
+			cursor += 1;
+		}
+		if !closed {
+			ret None;
+		}
+	}
+	for cursor < text.len() {
+		if text.code_at(cursor) == 93 {
+			ret Some(cursor);
+		}
+		cursor += 1;
+	}
+	None
+}
+
+/// The `Hash` whose JSON text is `text`: a string, a number or a boolean (an
+/// entry's key `Hash` is always one of them, or `null`, which no entry reads back
+/// as).
+fun hash_of_text(text: str): Option<Hash> {
+	let value = text.try_parse_json()!;
+	let kind = value.kind();
+	if kind == JsonKind::String {
+		Some(canonical_hash(coerce_str(value)))
+	} else if kind == JsonKind::Bool {
+		Some(canonical_hash(coerce_bool(value)))
+	} else if kind == JsonKind::Number {
+		match f64::from_json_value(value) {
+			Ok(let number) => Some(canonical_hash(number)),
+			Err(_) => None,
+		}
+	} else {
+		None
+	}
+}
+
+// --- Keys on the wire: by step index --------------------------------------------
+
+// A key narrates as a list of steps, each a list of `i32`s led by its kind:
+// `[0, field]`, `[1, variant, slot]`, `[2, position]`, and `[3, hash]` with the
+// entry's `Hash` as its JSON text (a `str`). No owner and no name rides: both are
+// the root's, and a decode reads them back from `S`'s shape, checking every step on
+// the way (`rebuild_path`). `Task.meta.owner` is `[[0,1],[0,0]]` in JSON, for a
+// `Task` whose `meta` is its second field.
+
+/// One past the last position a step carries on the wire. A position rides the
+/// `i32` lane, where a larger index would wrap and name ANOTHER position, and the
+/// lane's last value is where the native JSON reader lands every larger number, so
+/// it is no position either: such a step is written as `-1`, which no decode
+/// accepts, and refused when read. A key that cannot ride the wire fails its
+/// decode; it never arrives as a key to another place.
+let WIRE_POSITIONS: usize = 2147483647;
+
+/// A position as it rides the wire: itself, or `-1` for one the lane cannot carry.
+fun wire_position(index: usize): i32 {
+	if index < WIRE_POSITIONS {
+		index.as_i32()
+	} else {
+		-1
+	}
+}
+
+/// `path`'s steps, by index.
+fun describe_path<Z: Serialize>(path: KeyPath, serializer: &mut Z) {
+	let parts = path.steps();
+	serializer.begin_list(parts.len().as_i32());
+	for step in parts {
+		match step.kind {
+			StepKind::Field => {
+				serializer.begin_list(2);
+				serializer.i32_value(0);
+				step.index.describe(serializer);
+			},
+			StepKind::Variant(let slot, _) => {
+				serializer.begin_list(3);
+				serializer.i32_value(1);
+				step.index.describe(serializer);
+				slot.describe(serializer);
+			},
+			StepKind::Position => {
+				serializer.begin_list(2);
+				serializer.i32_value(2);
+				serializer.i32_value(wire_position(step.index));
+			},
+			StepKind::Entry(let hash) => {
+				serializer.begin_list(2);
+				serializer.i32_value(3);
+				serializer.str_value(spelling(hash));
+			},
+		}
+		serializer.end_list();
+	}
+	serializer.end_list();
+}
+
+/// A path read back by index against `shape`, each step checked as `locate` checks
+/// it, with the owner and name the step's place has: the path and where it goes, or
+/// `None` after failing the deserializer with the reason. Untrusted input: a step
+/// out of range, of the wrong kind for its node, or of the wrong length is refused.
+fun rebuild_path<D: Deserialize>(shape: Shape, deserializer: &mut D): Option<(KeyPath, Located)> {
+	let count = deserializer.begin_list();
+	if count <= 0 {
+		deserializer.fail("a key has at least one step");
+		ret None;
+	}
+	mut parts: List<KeyStep> = [];
+	mut nodes: List<usize> = [];
+	mut total = true;
+	mut at: usize = 0;
+	mut read = 0;
+	for read < count {
+		if deserializer.failed() is Some(_) {
+			ret None;
+		}
+		let node = shape.nodes[at];
+		match rebuild_step(node, deserializer) {
+			Some(let step) => {
+				nodes.push(at);
+				match next_node(node, step) {
+					Some(let next) => at = next,
+					None => {
+						deserializer.fail(i"a key's step {read} names no place of its root");
+						ret None;
+					},
+				}
+				if step.may_miss() {
+					total = false;
+				}
+				parts.push(step);
+			},
+			None => {
+				deserializer.fail(i"a key's step {read} names no place of its root");
+				ret None;
+			},
+		}
+		read += 1;
+	}
+	deserializer.end_list();
+	if deserializer.failed() is Some(_) {
+		ret None;
+	}
+	nodes.push(at);
+	Some((KeyPath { parts }, Located { nodes, total }))
+}
+
+/// One step read back by index at `node`, with the owner and name its place has;
+/// `None` for a step `node` does not have, or one that is not a step at all.
+fun rebuild_step<D: Deserialize>(node: ShapeNode, deserializer: &mut D): Option<KeyStep> {
+	let length = deserializer.begin_list();
+	let kind = deserializer.i32_value();
+	let expected = if kind == 1 { 3 } else { 2 };
+	if length != expected || kind < 0 || kind > 3 {
+		ret None;
+	}
+	if kind == 3 {
+		let text = deserializer.str_value();
+		deserializer.end_list();
+		let hash = hash_of_text(text)!;
+		if node.form != FORM_MAP || !hash_fits(node.extent, hash) || spelling(hash) != text {
+			ret None;
+		}
+		ret Some(KeyStep { owner = "", index = 0, name = "", kind = StepKind::Entry(hash) });
+	}
+	let first = deserializer.i32_value();
+	let second = if kind == 1 { deserializer.i32_value() } else { 0 };
+	deserializer.end_list();
+	if first < 0 || second < 0 {
+		ret None;
+	}
+	let index = first.as_usize();
+	if kind == 2 {
+		let held = node.form == FORM_LIST || node.form == FORM_ARRAY && index < node.extent;
+		if held && index < WIRE_POSITIONS {
+			ret Some(KeyStep { owner = "", index, name = "", kind = StepKind::Position });
+		}
+		ret None;
+	}
+	if index >= node.names.len() || node.names[index] == "" {
+		ret None;
+	}
+	let name = node.names[index];
+	if kind == 0 {
+		if node.form != FORM_STRUCT {
+			ret None;
+		}
+		ret Some(KeyStep { owner = node.owner, index, name, kind = StepKind::Field });
+	}
+	let slot = second.as_usize();
+	if node.form != FORM_ENUM || slot >= node.widths[index] {
+		ret None;
+	}
+	Some(KeyStep {
+		owner = node.owner,
+		index,
+		name,
+		kind = StepKind::Variant(slot, node.widths[index]),
+	})
+}
+
+/// What a failed decode answers in place of a key: the decode reports the failure
+/// and discards it (`Deserializer`'s sticky-error contract). Its one step names no
+/// place of any root, so even a caller that ignored the failure reaches nothing
+/// through it: natively its access panics by name, and a partial key's misses.
+fun refused(): KeyPath {
+	KeyPath {
+		parts = [KeyStep { owner = "", index = 4294967295, name = "", kind = StepKind::Position }],
+	}
+}
+
+/// A typed key on the wire, by step index. A decode checks every step against `S`,
+/// and refuses a path that may miss (naming `MaybeKey`) or ends at a type other
+/// than `F`.
+export impl Key<type S, type F> with Wire {
+	fun describe<Z: Serialize>(self, serializer: &mut Z) {
+		describe_path(self.path(), serializer);
+	}
+
+	fun rebuild<D: Deserialize>(deserializer: &mut D): Key<S, F> {
+		match rebuild_path(shape_of<S>(), deserializer) {
+			Some(let read) => {
+				let found = read.1;
+				let ends_at_field = found.nodes[found.nodes.len() - 1] == node_of<S, F>();
+				if found.total && ends_at_field {
+					ret forge_key<S, F>(read.0, found.nodes);
+				}
+				deserializer.fail(if ends_at_field {
+					i"the key `{read.0.name()}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`"
+				} else {
+					i"the key `{read.0.name()}` reaches a place of another type"
+				});
+			},
+			None => {},
+		}
+		forge_key<S, F>(refused(), [])
+	}
+}
+
+/// A partial key on the wire, by step index. A decode checks every step against `S`,
+/// and refuses a path that ends at a type other than `F`.
+export impl MaybeKey<type S, type F> with Wire {
+	fun describe<Z: Serialize>(self, serializer: &mut Z) {
+		describe_path(self.path(), serializer);
+	}
+
+	fun rebuild<D: Deserialize>(deserializer: &mut D): MaybeKey<S, F> {
+		match rebuild_path(shape_of<S>(), deserializer) {
+			Some(let read) => {
+				let found = read.1;
+				if found.nodes[found.nodes.len() - 1] == node_of<S, F>() {
+					ret forge_maybe_key<S, F>(read.0, found.nodes);
+				}
+				deserializer.fail(i"the key `{read.0.name()}` reaches a place of another type");
+			},
+			None => {},
+		}
+		forge_maybe_key<S, F>(refused(), [])
+	}
+}
+
+/// An erased key on the wire, by step index. A decode checks every step against
+/// `S`.
+export impl AnyKey<type S> with Wire {
+	fun describe<Z: Serialize>(self, serializer: &mut Z) {
+		describe_path(self.erased, serializer);
+	}
+
+	fun rebuild<D: Deserialize>(deserializer: &mut D): AnyKey<S> {
+		match rebuild_path(shape_of<S>(), deserializer) {
+			Some(let read) => AnyKey { erased = read.0 },
+			None => AnyKey { erased = refused() },
+		}
+	}
+}
+
+// --- Stored data: by name -------------------------------------------------------
+
+/// An erased key in stored data is its `name()`, a JSON string.
+export impl AnyKey<type S> with Json {
+	fun to_json(self): str {
+		self.name().to_json()
+	}
+}
+
+/// Read back through `parse`: a name that names no place of `S` is an error.
+export impl AnyKey<type S> with FromJson {
+	fun from_json(text: str): Result<AnyKey<S>, str> {
+		match str::from_json(text) {
+			Ok(let name) => named<S>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+
+	fun from_json_value(value: JsonValue): Result<AnyKey<S>, str> {
+		match str::from_json_value(value) {
+			Ok(let name) => named<S>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+}
+
+/// A typed key in stored data is its `name()`, a JSON string.
+export impl Key<type S, type F> with Json {
+	fun to_json(self): str {
+		self.name().to_json()
+	}
+}
+
+/// Read back through `parse` and `typed`: a name that names no place of `S`, a
+/// place of another type than `F`, or a place a key may miss (a `MaybeKey`'s) is an
+/// error.
+export impl Key<type S, type F> with FromJson {
+	fun from_json(text: str): Result<Key<S, F>, str> {
+		match str::from_json(text) {
+			Ok(let name) => typed_named<S, F>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+
+	fun from_json_value(value: JsonValue): Result<Key<S, F>, str> {
+		match str::from_json_value(value) {
+			Ok(let name) => typed_named<S, F>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+}
+
+/// A partial key in stored data is its `name()`, a JSON string.
+export impl MaybeKey<type S, type F> with Json {
+	fun to_json(self): str {
+		self.name().to_json()
+	}
+}
+
+/// Read back through `parse` and `maybe_typed`.
+export impl MaybeKey<type S, type F> with FromJson {
+	fun from_json(text: str): Result<MaybeKey<S, F>, str> {
+		match str::from_json(text) {
+			Ok(let name) => maybe_named<S, F>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+
+	fun from_json_value(value: JsonValue): Result<MaybeKey<S, F>, str> {
+		match str::from_json_value(value) {
+			Ok(let name) => maybe_named<S, F>(name),
+			Err(let reason) => Err(reason),
+		}
+	}
+}
+
+/// The erased key `name` spells, or the error `FromJson` reports.
+fun named<S>(name: str): Result<AnyKey<S>, str> {
+	match AnyKey<S>::parse(name) {
+		Some(let key) => Ok(key),
+		None => Err(i"`{name}` names no place of the key's root"),
+	}
+}
+
+/// The typed key `name` spells, or the error `FromJson` reports.
+fun typed_named<S, F>(name: str): Result<Key<S, F>, str> {
+	match named<S>(name) {
+		Ok(let key) => match key.typed<F>() {
+			Some(let typed) => Ok(typed),
+			None => if key.maybe_typed<F>() is Some(_) {
+				Err(i"`{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`")
+			} else {
+				Err(i"`{name}` reaches a place of another type")
+			},
+		},
+		Err(let reason) => Err(reason),
+	}
+}
+
+/// The partial key `name` spells, or the error `FromJson` reports.
+fun maybe_named<S, F>(name: str): Result<MaybeKey<S, F>, str> {
+	match named<S>(name) {
+		Ok(let key) => match key.maybe_typed<F>() {
+			Some(let typed) => Ok(typed),
+			None => Err(i"`{name}` reaches a place of another type"),
+		},
+		Err(let reason) => Err(reason),
+	}
+}

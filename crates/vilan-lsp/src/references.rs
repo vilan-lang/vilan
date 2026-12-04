@@ -98,7 +98,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use vilan_core::Span;
-use vilan_core::analyzer::{DERIVED_SOURCE, Expr, Program, SourceId};
+use vilan_core::analyzer::{DERIVED_SOURCE, Expr, KeyLiteralStep, Program, SourceId};
 use vilan_core::id::Id;
 
 /// A definition that identifiers can name.
@@ -576,6 +576,14 @@ impl ReferenceIndex {
         }
 
         // --- Uses, from the entity table ----------------------------------
+        // Key literals no source wrote: a keyed field-syntax read's argument
+        // (B711 S2a) and a field family's elements (S5).
+        let minted_keys: std::collections::HashSet<Id> = program
+            .field_syntax_keyed
+            .values()
+            .chain(&program.key_family_elements)
+            .copied()
+            .collect();
         for (use_id, expr) in &program.entity_map {
             match expr {
                 // An enum variant's DECLARATION is an entity; its `span_map`
@@ -645,12 +653,100 @@ impl ReferenceIndex {
                         false,
                     );
                 }
+                // B711 S1c: a key literal's step (`title` in `Task.title`,
+                // each step of `Task.meta.owner`) names its field, and its
+                // member span is recorded exactly, as a field read's is — so
+                // a field's references list its keys, and a rename rewrites
+                // them.
+                Expr::Key(steps) => {
+                    // B711 S2a: the literal a keyed field-syntax read minted
+                    // as its argument was never written; the read's member
+                    // is the reference (the `Call` arm below). S5: nor were a
+                    // field family's elements, and the call names no field.
+                    if minted_keys.contains(use_id) {
+                        continue;
+                    }
+                    let definition = match steps.last() {
+                        Some(&KeyLiteralStep::Field(struct_id, index)) => {
+                            Definition::Field(struct_id, index)
+                        }
+                        // S3a: a variant step (`Some` in `Doc.title::Some`)
+                        // names its variant, whose member span is the name.
+                        Some(&KeyLiteralStep::Variant(enum_id, variant, _)) => {
+                            match program.variant_entity(enum_id, variant) {
+                                Some(declaration) => Definition::Entity(declaration),
+                                None => continue,
+                            }
+                        }
+                        // S3b: a value step names no declaration.
+                        Some(&KeyLiteralStep::Position(_) | &KeyLiteralStep::Entry(_)) | None => {
+                            continue;
+                        }
+                    };
+                    let Some(name) = name_of(program, definition) else {
+                        continue;
+                    };
+                    push(
+                        &mut rows,
+                        &mut dropped,
+                        source_of.of(*use_id),
+                        program.member_name_spans.get(use_id).copied(),
+                        name,
+                        Anchor::Exact,
+                        definition,
+                        false,
+                    );
+                }
                 // `x.method()` — the member span is recorded under the call's
                 // own id, and the callee is the call's wired subject.
                 Expr::Call(call_id) => {
                     let Some(member_span) = program.member_name_spans.get(use_id) else {
                         continue;
                     };
+                    // B711 S2a: a field-syntax read (`user.name` through a
+                    // `[field_syntax]` method, `app.user` through a store
+                    // projection) is a reference to the FIELD it names, so a
+                    // field's references list it and a rename rewrites it.
+                    // B711 S3c: a partial door's read past a variant step
+                    // (`Online` in `r.presence::Online`) names its VARIANT,
+                    // the last step of the key the read minted.
+                    if let Some(key) = program.field_syntax_keyed.get(use_id)
+                        && let Some(Expr::Key(steps)) = program.entity_map.get(key)
+                        && let Some(&KeyLiteralStep::Variant(enum_id, variant, _)) = steps.last()
+                    {
+                        if let Some(declaration) = program.variant_entity(enum_id, variant) {
+                            let definition = Definition::Entity(declaration);
+                            if let Some(name) = name_of(program, definition) {
+                                push(
+                                    &mut rows,
+                                    &mut dropped,
+                                    source_of.of(*use_id),
+                                    Some(*member_span),
+                                    name,
+                                    Anchor::Exact,
+                                    definition,
+                                    false,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(&(struct_id, index)) = program.field_syntax_fields.get(use_id) {
+                        let definition = Definition::Field(struct_id, index);
+                        if let Some(name) = name_of(program, definition) {
+                            push(
+                                &mut rows,
+                                &mut dropped,
+                                source_of.of(*use_id),
+                                Some(*member_span),
+                                name,
+                                Anchor::Exact,
+                                definition,
+                                false,
+                            );
+                        }
+                        continue;
+                    }
                     let Some(call) = program.function_calls.get(call_id) else {
                         continue;
                     };

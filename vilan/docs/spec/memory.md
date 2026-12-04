@@ -130,7 +130,10 @@ derived `PartialEq` over an enum takes — is not a construction: nothing outliv
 the match, so its patterns bind pieces of the places it names, and each capture
 copies (or shares, when nothing can write the place) exactly as a capture of
 that place alone would. A payload-less variant named bare (`None`) names no
-place at all: every use is a fresh value.
+place at all: every use is a fresh value. A copy of an enum is a copy whatever
+its variants carry: after `let copy = level; set(&mut level)` over `enum Level
+{ Low, Mid, High }`, `copy` keeps its variant, through a field, an element, a
+capture, a return and a `&mut self` write alike (B748).
 
 The return reads **through** a view to reach the place, because a returned
 expression can name storage without being a place: `fun grab(&self): Inner {
@@ -273,7 +276,10 @@ deliberately second-class; a view may not outlive the thing it views:
 
 Mutating through a view writes the viewed place; reading its value
 requires an explicit `*`. A view in **value position** (passed where a
-value is expected, used as an operator's operand, or bound or ASSIGNED to a
+value is expected, used as an operator's operand — a unary one, `!v` and
+`-v`, as much as a binary one and an i-string hole — read as a CONDITION:
+`if v`, `else if v`, `v then a else b`, a `for v` loop's, a `match` leg's
+`if v` guard, or bound or ASSIGNED to a
 value type — `out = v` as much as `let out: T = v`, and a view EXPRESSION
 alike: `out = &a`, `out = inner(&holder)` of a `borrows` function, or a
 branch of a value `if` handing either back — at a binding as at an
@@ -284,7 +290,16 @@ a silent coercion to the pointee (so the `(base, key)` representation of a
 scalar view can't leak); write `*v` to copy the value out. A *scalar* here
 is any type whose runtime value is an immutable host value — the numbers,
 `str`, `bool` and a backed enum (types §5.3) — and a `match` or an `is` over
-a scalar view tests the value it reads, as over `*v`. A method call's
+a scalar view tests the value it reads, as over `*v`. The refusal is for a
+view the expression NAMES: a view binding or parameter, a `&place`, or a
+value `if`/`match`/block handing either back. A view it does not name is
+read through at the same positions, as `*` would read it, on every backend:
+the answer of a `borrows` call (`if flag(&holder)` over `fun flag(holder:
+&Holder): &bool`, `count(&holder) + 1`), and the argument a generic's `T`
+takes beside an option holding a view, whose payload is read out where the
+option is consumed — `shelf.count(i).unwrap_or(&0) + 1` over an
+`Option<&i32>` adds to the payload or to the `0`. A by-value RETURN reads
+its view leaf through as well: that is the copy §6.5 describes. A method call's
 RECEIVER is not a value position: `v.method(..)` reads through the view to
 the referent place, a scalar's as an aggregate's (`n.abs()` with `n: &i32`,
 `s.len()` with `s: &str`). A closure's view
@@ -322,6 +337,15 @@ The parameter conventions:
 | ref | `&x` / `x: &T` | readonly view | readonly view (a loan) |
 | ref mut | `&mut x` / `x: &mut T` | writable view | writable view (a loan) |
 
+A view parameter takes a view, never a bare value (there is no implicit
+borrow), and a `&mut` parameter takes a **writable** one: `&mut place`, a
+`&mut` view binding or parameter passed on, or a `borrows` call answering
+`&mut T`. A readonly view there is refused, whichever form it takes:
+`bump(&x)` over `fun bump(a: &mut i32)` is answered "write `&mut x`", and a
+`&` view binding, a `&` parameter, `&holder.field` or a `borrows` call
+answering `&T` are refused alike, at a `fun`'s, a method's and a closure's
+`&mut` parameter (B684).
+
 The two columns are one rule read at two types, not two rules. **A bare
 parameter is a loan; for data a loan is indistinguishable from a copy** —
 nothing observes the difference, because the callee's copy is private and a
@@ -344,6 +368,28 @@ an aggregate at body entry), with nothing visible to the caller. To
 mutate the *caller's* value, use `&mut`. `mut` combines with neither
 `own` nor a view — an `own` parameter is already the callee's own storage
 and is writable without it, so `mut own x` is a parse error.
+
+**A key subscript is a field access.** `s[k]`, for a struct key `k:
+Key<S, F>` (types §5.13), is the place `s.x` its key names, chosen at run time:
+every rule of this chapter reads it as that field access, rooted at `s`. A
+read copies the field (rule 1), a write needs a mutable root, `&mut s[k]` is a
+view of the field — at a scalar field the `(base, key)` pair of the struct
+holding it and the field's position, as `&mut s.x` is — and a `borrows` return
+may hand it back (§6.5). Natively a view of `s[k]` is a Rust reference to the
+field, as one of `s.x` is. Where the key is held in a value, the analyses that
+ask which field a place is (rule 4's disjointness, a lent place written by a
+later argument) count it as reaching ANY field of `s`. Natively that is also
+why a call handed two loans into one `s`, one of them `&mut` and one through a
+held key, is refused by name: nothing shows the two places apart.
+
+A TUPLE key's subscript (`t[k]`, `k: TupleKey<T, U>`, types §5.9) is the
+position `t.i` its key names, read the same way: a tuple key is always held in
+a value, so the analyses count `t[k]` as reaching ANY position of `t`, and the
+native backend refuses a call handed two loans into one tuple through one by
+name. A scalar element's `&mut t[k]` is the `(base, key)` pair of the tuple and
+the position's flat offset, as `&mut t.1` is. An element that is itself a tuple
+is no place of its own (tuples store flat), so a view of it or a write into it
+is refused by name; it is read and written whole.
 
 ## 6.4 Rule 4 — no invalidating mutation under a live view
 
@@ -393,6 +439,25 @@ it does for the copy in §6.1: `fun copy(&self): Holder { self }` hands back a
 value — the return copies it out of the loan — and projects nothing, so its
 result is an ordinary owned binding (`mut c = h.copy()` is legal). Change the
 return type to `&mut Holder` and the same body is a projection.
+
+Under a view return, a return leaf (the tail, each `ret`'s value, each arm of
+an `if` or `match` among them) that names a place — a binding, a field, a
+tuple position, an element, a `*v` — **is** the view of that place, exactly as
+if `&place` / `&mut place` were written: `fun title(t: &mut Task): &mut str {
+t.title }` is `&mut t.title`, a view like any other, a scalar's as an
+aggregate's. It meets the same checks as the written form, so a leaf naming a
+local or a by-value parameter is refused as an escape, and a `&mut` return
+naming a place under a readonly root is refused as a writable view of it.
+
+A **generic** view return is a view at every instantiation, and which kind is
+the instantiation's: `fun same<T>(x: &mut T): &mut T borrows x { x }` at `T =
+i32` is a scalar's view, so `same(&mut n) = 2` writes `n` and `*same(&mut n)`
+reads it, and at a struct it is the struct's. A generic function has no value
+of its own (only a call instantiates it), so every caller knows the
+instantiation it reads, and the callee hands back that same view: on JS, the
+`(base, key)` pair exactly where the pointee is a scalar there, whether the
+leaf forwards a parameter, reaches into a generic container (`fun inner<T>(b:
+&mut Box<T>): &mut T borrows b { b.value }`), or is another generic call.
 
 That agreement is exact for a **forwarded parameter** and conservative for the
 other leaf shapes: a by-value return whose tail is `&self.inner`, a `borrows`

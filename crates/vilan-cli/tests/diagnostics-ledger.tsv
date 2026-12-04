@@ -629,7 +629,7 @@ row	flagship	key
 605	-	unused pipe: a pipe runs nothing until it is consumed — seal it (`.memo()`), consume it (`.effect(..)`, a binding), or `let _ = …` to discard.
 606	-	`[reactive(name = "..")]` names the field's PROJECTION — a method on the store handle — so it must be an identifier: letters, digits and `_`, not starting with a digit
 607	-	`[reactive(..)]` on a field takes `coarse` (one slot, compared whole, even when the field's type derives `Storable`) and `name = ".."` (the name its store projection is generated under), comma-separated: `[reactive(coarse)]`, `[reactive(name = "nick")]`
-608	-	`[derive(Storable)]` on `{name}`: the field `{field}` would project as `{method}()`, which a store handle already has (`{method}` is a handle member, and an inherent member wins over a projection) — rename the projection with `[reactive(name = "..")]` on the field
+608	-	`[derive(Storable)]` on `{name}`: `[reactive(name = \"{name}\")]` on the field `{field}` renamed its projection, and a store handle has no projections to rename any more: it reads every field through its one door, `field` - write `handle.field({struct}.{field})` where a handle member is also named `{field}`, and `handle.{field}` everywhere else, and drop the attribute
 609	-	`[derive(Storable)]` on `{name}`: the variant `{variant}` would project as `{snake}()`/`{flag}()`, which a store handle already has — rename the variant
 610	-	`[derive(Storable)]` on `{name}`: two variants project as `{snake}()`
 611	-	`return` is not a vilan keyword: vilan spells this `ret` — `ret value;` returns a value, and a bare `ret;` leaves a function that returns nothing
@@ -641,7 +641,7 @@ row	flagship	key
 617	-	this pattern binds {n} {elements}, but the value is a `{type}`, not a tuple: `(a, b)` destructures a tuple
 618	-	`{member_name}` is `{trait_name}`'s, and this file does not import `{trait_name}`: a trait's methods resolve only in a file that imports the trait. Import it (`{import}`)
 619	-	`{type}` is not a trait: a selector's `with` names the trait the block implements, as its declaration does (`(impl Box with One)` selects `impl Box with One`)
-620	-	a declaration's attributes are written in one order — `[derive]` and the other generators, `[deprecated]`, `[internal]`, `[hint]`, `[extern]`, `[must_use]`, `[rpc]`, `[trait_only]`, `[platform]`, `[resource]` or `[element]`: write `{canonical}`
+620	-	a declaration's attributes are written in one order — `[derive]` and the other generators, `[deprecated]`, `[internal]`, `[hint]`, `[extern]`, `[must_use]`, `[rpc]`, `[trait_only]`, `[platform]`, `[resource]`, `[element]` or `[field_syntax]`: write `{canonical}`
 621	-	the left side of this assignment is not a place: it is {what} — only a place can be assigned: a binding (`x`), a field (`p.x`), an element (`list[i]`), a tuple of places (`(a, b)`), or a call that returns a `&mut` view
 622	-	cannot reassign '{place}' while a view into it is live: the view points into the storage this write replaces (rule 4: no invalidating mutation under a live view).
 623	-	`{symbol}` computes on two numbers, but the right operand is `{rhs}`, which is not one: there are no implicit conversions, and the host would compute on its lowering (`2 * true` is `2`, typed `{lhs}`). Compute on the number you mean (`if flag { 1 } else { 0 }`, or a `parse` of the string)
@@ -682,7 +682,7 @@ row	flagship	key
 658	-	`mut {name}` would bind a COPY of a sub-tuple, and its write would not reach `{place}`: a capture of a sub-tuple (or of an element still generic) inside a tuple pattern is a copy even under a view subject, since tuples store flat — bind the tuple whole (`let pair`), which is a view, and write `pair.0`
 659	-	cannot mutate '{name}': a capture of a sub-tuple (or of an element still generic) inside a tuple pattern is a COPY even under a view subject, since tuples store flat and it spans several slots, so a write to it would not reach `{place}` — bind the tuple whole (`let pair`), which is a view, and write `pair.0`
 660	-	`{member_name}` is an `[internal]` field of std's `{struct_name}`, and an internal std field is not a member outside std: {reason}
-661	-	`{member_name}` is a field of `{subject_name}`, and this `{struct_name}<{subject_name}>` has no projection named `{member_name}` to read it through: `{subject_name}` does not `[derive(Storable)]`, or the field's projection is renamed
+661	-	`{field}` is a field of `{subject}`, and field syntax reads it through a method whose impl needs `{type}: {trait}`, which `{type}` does not implement{steer}
 663	-	`{name}` is `[track_caller]`: it takes its caller's location as a hidden argument, and a call through a value cannot pass one
 664	-	`dbg` left in a release build: a release build refuses it, so a debugging line cannot ship by accident
 665	-	`dbg` takes no type arguments: it prints each argument at the type it already has
@@ -803,3 +803,61 @@ NEW	-	this program reaches `std::gfx`, and its `main` answers an exit code: the 
 NEW	-	`{name}` is a hyphenated attribute, which only a web element takes: on `<{tag}>`, an attribute is a method of what `{tag}()` returns, and no method is named `{name}`
 NEW	-	`on:` is the web element's event form: on `<{tag}>`, an event is a method of what `{tag}()` returns, written as an attribute (`on_press(|| …)`)
 NEW	-	a `.method(…)` link is the web element's head form: on `<{tag}>`, every head item is an attribute, a method of what `{tag}()` returns, written without the dot
+NEW	-	{taker}: write `&mut {place}`; a `&` view cannot be written through
+NEW	-	{taker}, and this view is readonly (`&`): pass a writable one, `&mut <place>`
+NEW	-	a field step reaches only struct fields: `{path}` has type `{type}`, an enum{steer}
+NEW	-	a key reaches only struct fields: `{path}` {what}
+NEW	-	`{owner}` is a resource, and a key cannot reach into a resource's fields
+NEW	-	`{field}` is an `[internal]` field of std's `{owner}`, and an internal std field is not a member outside std, so it has no key: {reason}
+NEW	-	struct '{owner}' has no field '{field}'{suggestion}
+NEW	-	this key's struct type arguments are never determined: give the key its type where it is made
+NEW	-	this key reaches into a `{key}`, and the subject is a `{subject}`: a key indexes only the struct it was made from
+NEW	-	this tuple key names an element that is itself a tuple, `{element}`, and {what} is refused: tuples store flat, so a nested tuple reached through a key is no place of its own
+NEW	-	`{name}` is an `external` struct, which no literal can build: {origin}
+NEW	-	this key is a `{key}`, and the subject is a `{subject}`: a tuple key indexes only a tuple of the family it was minted for, or a tuple mapped from that family
+NEW	-	`{member_name}` reads through `[field_syntax]` as {written}, and that key is refused: {reason}
+NEW	-	; `{member_name}` is a field of `{subject}`, {mark}: write `{receiver}.{member_name}` (the call `{receiver}.{method}({subject}.{member_name})`)
+NEW	-	the left side of this assignment is not a place: {read}, {answers} - {how}
+NEW	-	this key is a `MaybeKey`: its place may not be there, so `s[k]` cannot name it; read it with `k.get(&s)` (an `Option`), lend it with `k.view(&s, |place| ..)` or `k.change(&mut s, |place| ..)`, or write it with `k.put(&mut s, value)` (each answers whether it was there)
+NEW	-	a variant step (`::{variant}`) stands only in a key literal's path, rooted at a struct type (`Doc.title::Some`), and {subject} is a value: to test a value's variant write `{subject} is {variant}(..)` or `match`
+NEW	-	a variant step reaches into an `Option` or an enum's payload: `{path}` has type `{type}`, which has no variants
+NEW	-	`{enum}` is a resource, and a key cannot reach into a resource's payload: a resource is moved, never copied, and a key's place reads by copy
+NEW	-	expected a variant name after `::`: `{path}` is a `{type}`, whose payload variants are {variants}
+NEW	-	enum '{enum}' has no variant '{variant}'{suggestion}
+NEW	-	`{enum}::{variant}` is a unit variant: it holds no value, so there is no place for a key to reach; to test for it, read `{path}` and write `is {enum}::{variant}`
+NEW	-	`{enum}::{variant}`'s payload has {positions}: `.{position}` is out of range
+NEW	-	`{enum}::{variant}` holds {slots} values, and a key reaches one slot at a time: name it by its position, `{path}::{variant}.0` to `{path}::{variant}.{last}`
+NEW	-	Expected {expected}, but got {got} instead: this key's path has a step that may find nothing (a variant step, a list's or an array's position, or a map's entry), so it is a `MaybeKey`, which reaches its place with `get`, `view`, `change` or `put`; a `Key` names a place that is always there
+NEW	-	Expected {expected}, but got {got} instead: a total key held in a value becomes a `MaybeKey` with `.maybe()` (a key literal needs no call)
+NEW	-	{rule}, and `{bracket}` has type `{got}`{conversion}
+NEW	-	`{path}` is a `{type}`, so its position step takes a `{index}`, the index `xs[i]` takes
+NEW	-	`{path}` is a `{type}`, so its entry step takes the map's key type, `{key}`
+NEW	-	`{path}` is a `{type}`, whose positions are 0 to {last}: `[{position}]` is never there, so it names no place a key can reach
+NEW	-	`{path}` is a `{type}` whose key type is a parameter of the generic `{root}`, and a map entry step in a key literal needs the key type where it is written: make the key, then step with `.entry({bracket})` where its type is known
+NEW	-	`{path}` is keyed by `{key}`, a resource, and a key holds its entry's key by copy: a resource is moved, never copied
+NEW	-	a value step (`[..]`) in a key reaches a `List`'s or a fixed array's position, or a `HashMap`'s entry, and nothing else: `{path}` is {what}
+NEW	-	cannot index {type}: a value step (`[..]`) stands only in a key literal's path (`Doc.tags[i]`), and this key is held in a value: extend it with `.at(i)` for a list's or an array's position, or `.entry(key)` for a map's entry
+NEW	-	has type `{type}`, whose elements a key reaches with a position step, `{path}[i]`
+NEW	-	has type `{type}`, whose values a key reaches with an entry step, `{path}[key]`
+NEW	-	{lead}, and its step `{step}` leaves a `{parent}`: `{method}` steps through each partial step of its key as field syntax would, and its impl needs `{parent}: {trait}`, which `{parent}` does not implement{steer}
+NEW	-	`{handle}` already has a partial `[field_syntax]` method, `{first}`: a handle type has one taking a `MaybeKey`, so that `handle.name::Some` means one call - read through `{name}` by calling it
+NEW	-	a store handle cannot follow the list position in `{key}`: a position has no node of its own in a store (it shifts under a splice); read an element of a keyed list with `.by_key(key)`
+NEW	-	a remote store handle cannot follow the map entry in `{key}`: an entry on the wire is a demand boundary made from the key's value, which a key holds only as its hash; reach it with `.at(key)`
+NEW	-	a remote store handle cannot follow the list position in `{key}`: a position has no node of its own in a store
+NEW	-	{refusal}; a key is `Wire` (by its steps' positions) through `std::key::erased`, which loads only where it is imported: add `import std::key::erased;`
+NEW	-	a key has at least one step
+NEW	-	a key's step {read} names no place of its root
+NEW	-	the key `{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`
+NEW	-	the key `{name}` reaches a place of another type
+NEW	-	`{name}` names no place of the key's root
+NEW	-	`{name}` may miss, and a `Key` always reaches its place: read it as a `MaybeKey`
+NEW	-	`{name}` reaches a place of another type
+NEW	-	a key a failed decode answered was used: its decode reported the failure
+NEW	-	`Key::fields` is no function value: a struct's field family is answered where it is called, `Key::fields<Task>()`
+NEW	-	`Key::fields` takes one type argument, the struct whose fields it lists, and was given {count}: write `Key::fields<Task>()`
+NEW	-	`Key::fields<S>()` takes no arguments: the struct is its type argument
+NEW	-	`Key::fields<{root}>()`: `{root}` is a type parameter, and the type of its field family is not known while a generic body is checked
+NEW	-	`Key::fields<{root}>()`: `{root}` is an enum, and a field family lists a struct's fields
+NEW	-	`Key::fields<Self>()`: inside the trait `{root}`, `Self` is whichever type implements it, and the type of its field family is not known while the trait's body is checked
+NEW	-	`Key::fields<{root}>()`: `{root}` has no fields a key can name
+NEW	-	`Key::fields<{root}>()`: `{root}` is a resource, and a key cannot reach into a resource's fields

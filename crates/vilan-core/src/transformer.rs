@@ -1,6 +1,6 @@
 use crate::analyzer::{
     BackingValue, CopyDecision, Expr, ExprIfBranch, ExprPattern, Function, GenericDispatch,
-    Intrinsic, LiftDispatch, Program, RENDER_MEMBER, TransferForm, TryDispatch,
+    Intrinsic, KeyLiteralStep, LiftDispatch, Program, RENDER_MEMBER, TransferForm, TryDispatch,
     enum_lowers_to_js_primitive,
 };
 use crate::call_graph::{CallTarget, IndirectReason};
@@ -3134,6 +3134,113 @@ fn helper_source(name: &str) -> &'static str {
              \tthrow __panic(\"index out of bounds: the length is \" + list.length + \" but the index is \" + index, location);\n\
              }"
         }
+        // B711: a key's place (`s[k]`, `s[k] = v`, `&mut s[k]` at a scalar
+        // field). A key is `std::key`'s layout, `[[parts]]`, each part
+        // `[owner, index, name]`; the walk reads each part's `index`. A key
+        // always names a real field, so none of the three can fail.
+        "__key_at" => {
+            "function __key_at(value, key) {\n\
+             \tconst parts = key[0][0];\n\
+             \tfor (let at = 0; at < parts.length; at++) value = value[parts[at][1]];\n\
+             \treturn value;\n\
+             }"
+        }
+        "__key_put" => {
+            "function __key_put(value, key, field) {\n\
+             \tconst parts = key[0][0];\n\
+             \tconst last = parts.length - 1;\n\
+             \tfor (let at = 0; at < last; at++) value = value[parts[at][1]];\n\
+             \treturn value[parts[last][1]] = field;\n\
+             }"
+        }
+        // B711 S3a: a `MaybeKey`'s place — `[container, slot]`, or `null`
+        // where a step misses. A part is `[owner, index, name, kind]`, `kind`
+        // `[0]` for a field, `[1, position, width]` for a variant's payload
+        // slot, whose enum array is `[tag, ..payload]` (the step tests the
+        // tag, then descends past it), `[2]` for a list's or an array's
+        // position `index` (S3b: there while the array is longer) and `[3,
+        // hash]` for a map's entry (S3b: `HashMap { table }`, the table the
+        // pair `[ map, pending ]` holding `[ key, slot ]` under the hash, the
+        // slot an `Option`, there while `Some`).
+        "__mkey_reach" => {
+            "function __mkey_reach(value, key) {\n\
+             \tconst parts = key[0][0];\n\
+             \tconst last = parts.length - 1;\n\
+             \tfor (let at = 0; ; at++) {\n\
+             \t\tconst part = parts[at];\n\
+             \t\tconst kind = part[3][0];\n\
+             \t\tlet slot = part[1];\n\
+             \t\tif (kind === 1) {\n\
+             \t\t\tif (value[0] !== slot) return null;\n\
+             \t\t\tslot = 1 + part[3][1];\n\
+             \t\t} else if (kind === 2) {\n\
+             \t\t\tif (slot >= value.length) return null;\n\
+             \t\t} else if (kind === 3) {\n\
+             \t\t\tconst entry = value[0][0].get(part[3][1]);\n\
+             \t\t\tif (entry === undefined || entry[1][0] !== 0) return null;\n\
+             \t\t\tvalue = entry[1];\n\
+             \t\t\tslot = 1;\n\
+             \t\t}\n\
+             \t\tif (at === last) return [ value, slot ];\n\
+             \t\tvalue = value[slot];\n\
+             \t}\n\
+             }"
+        }
+        // `get`: the place copied out as an `Option` (`[0, v]` / `[1]`); an
+        // aggregate is cloned, so the copy shares nothing with the subject.
+        "__mkey_get" => {
+            "function __mkey_get(value, key, copy) {\n\
+             \tconst place = __mkey_reach(value, key);\n\
+             \tif (place === null) return [ 1 ];\n\
+             \tconst field = place[0][place[1]];\n\
+             \treturn [ 0, copy ? __clone(field) : field ];\n\
+             }"
+        }
+        // `view` / `change`: the place lent to `body` — the `(base, key)`
+        // pair at a scalar, the aggregate itself otherwise.
+        "__mkey_lend" => {
+            "function __mkey_lend(value, key, body, scalar) {\n\
+             \tconst place = __mkey_reach(value, key);\n\
+             \tif (place === null) return false;\n\
+             \tbody(scalar ? place : place[0][place[1]]);\n\
+             \treturn true;\n\
+             }"
+        }
+        "__mkey_put" => {
+            "function __mkey_put(value, key, field) {\n\
+             \tconst place = __mkey_reach(value, key);\n\
+             \tif (place === null) return false;\n\
+             \tplace[0][place[1]] = field;\n\
+             \treturn true;\n\
+             }"
+        }
+        // B711 S2b: a `[field_syntax]` door's key, resolved once at the
+        // door's entry: its field's position for a one-step key, `-1` for a
+        // path; the two `_at` forms take that step and walk only a path.
+        "__key_step" => {
+            "function __key_step(key) {\n\
+             \tconst parts = key[0][0];\n\
+             \treturn parts.length === 1 ? parts[0][1] : -1;\n\
+             }"
+        }
+        "__key_at_step" => {
+            "function __key_at_step(value, key, step) {\n\
+             \treturn step >= 0 ? value[step] : __key_at(value, key);\n\
+             }"
+        }
+        "__key_view_at" => {
+            "function __key_view_at(value, key, step) {\n\
+             \treturn step >= 0 ? [ value, step ] : __key_view(value, key);\n\
+             }"
+        }
+        "__key_view" => {
+            "function __key_view(value, key) {\n\
+             \tconst parts = key[0][0];\n\
+             \tconst last = parts.length - 1;\n\
+             \tfor (let at = 0; at < last; at++) value = value[parts[at][1]];\n\
+             \treturn [ value, parts[last][1] ];\n\
+             }"
+        }
         // `&mut list[i]` — the checked view mint: the scalar `(base, key)` pair
         // exists only for an in-bounds element.
         "__at_view" => {
@@ -3928,6 +4035,16 @@ struct Transformer<'src> {
     /// M89: the emitted tables by SLOT SET — every slot a named function, in
     /// order — so two pairs whose tables would be identical share one object.
     vtables_by_slots: HashMap<Vec<(String, String)>, String>,
+    /// B711: the hoisted constant for each distinct key literal, by its steps —
+    /// `Task.meta.owner` allocates nothing where it is written, however often
+    /// that runs.
+    key_literals: HashMap<Vec<KeyLiteralStep>, String>,
+    /// B711 S3a: one accessor function per partial key literal and the
+    /// continuation it serves ([`Transformer::emit_maybe_key_accessor`]).
+    maybe_key_accessors: HashMap<(Vec<KeyLiteralStep>, MaybeKeyAccess), String>,
+    /// B711 S4: the hoisted shape constant for each root type a
+    /// `shape_of<S>()` names, by the type's shape key.
+    key_shapes: HashMap<String, String>,
     // Per-type `__drop` helpers (destruction.md §7), keyed by `type_key`. `None`
     // records a type whose destruction is a complete no-op (no `Drop` impl, no
     // resource members) so callers skip it; `Some(name)` is the emitted helper.
@@ -4216,6 +4333,59 @@ fn collect_bound_names_in_order(scope: &JsScope, into: &mut Vec<String>) {
     }
 }
 
+/// B711 S3b: the operands of a key literal's value steps, out of the key
+/// [`Transformer::emit_key_value`] built for it (`[[[part, ..]]]`, a
+/// position's operand at its part's `index`, an entry's in its kind), in step
+/// order. Empty for a literal with no value step; `None` when the key is no
+/// such array (a hoisted temp names it).
+fn key_value_operands<'src>(
+    steps: &[KeyLiteralStep],
+    key: &js::Node<'src>,
+) -> Option<Vec<js::Node<'src>>> {
+    if crate::analyzer::key_operands(steps).next().is_none() {
+        return Some(Vec::new());
+    }
+    let js::Node::Array(outer) = key else {
+        return None;
+    };
+    let [js::Node::Array(erased)] = outer.as_slice() else {
+        return None;
+    };
+    let [js::Node::Array(parts)] = erased.as_slice() else {
+        return None;
+    };
+    let mut operands = Vec::new();
+    for (step, part) in steps.iter().zip(parts) {
+        let js::Node::Array(fields) = part else {
+            continue;
+        };
+        match step {
+            KeyLiteralStep::Position(_) => operands.push(fields.get(1)?.clone()),
+            KeyLiteralStep::Entry(_) => {
+                let js::Node::Array(kind) = fields.get(3)? else {
+                    return None;
+                };
+                operands.push(kind.get(1)?.clone());
+            }
+            _ => {}
+        }
+    }
+    Some(operands)
+}
+
+/// B711 S3a: what a `MaybeKey` literal's accessor function does at its
+/// place, once the walk found it there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MaybeKeyAccess {
+    /// `get`: the place as `Some`, cloned when it is an aggregate.
+    Get { copy: bool },
+    /// `view` / `change`: the place lent to the body, as its `(base, key)`
+    /// pair when it is a scalar.
+    Lend { scalar: bool },
+    /// `put`: the place written.
+    Put,
+}
+
 /// What one emission contributed DIRECTLY, recorded the first — and, in the
 /// shared world, only — time it is lowered (`const-eval.md` §10.6).
 ///
@@ -4256,6 +4426,8 @@ struct EmissionRecorder {
     /// G25: a trait object's table, by its emitted NAME — the memo answers a
     /// name, and an M89 alias names the table it repeats.
     vtables: HashMap<String, EmissionId>,
+    /// B711: a key literal's hoisted constant, by its emitted name.
+    key_literals: HashMap<String, EmissionId>,
 }
 
 thread_local! {
@@ -4495,6 +4667,9 @@ impl<'src> Transformer<'src> {
             current_self_type: None,
             default_instances: HashMap::default(),
             vtables: HashMap::default(),
+            key_literals: HashMap::default(),
+            key_shapes: HashMap::default(),
+            maybe_key_accessors: HashMap::default(),
             vtables_by_slots: HashMap::default(),
             drop_helpers: HashMap::default(),
             shared_bodies: HashMap::default(),
@@ -5510,6 +5685,18 @@ impl<'src> Transformer<'src> {
                             vec![js::Node::Local(name)],
                         )),
                     ))
+                } else if self.is_door_key(*parameter_id) && self.subscripts_through(*parameter_id)
+                {
+                    // B711 S2b: a door's key, resolved once
+                    // ([`Self::door_key_step`]).
+                    self.used_helpers.insert("__key_step");
+                    Some(js::Node::ConstVariable(js::Variable {
+                        name: format!("{name}$step"),
+                        value: Box::new(js::Node::Call(
+                            Box::new(js::Node::Local("__key_step".to_string())),
+                            vec![js::Node::Local(name)],
+                        )),
+                    }))
                 } else {
                     None
                 }
@@ -5879,6 +6066,11 @@ impl<'src> Transformer<'src> {
         // creates a slot (growth is `push`), so an out-of-bounds write
         // panics. The read side is `__at`; an assignment target can't
         // be a call, so the write gets its own helper.
+        if let Some(&Expr::Index(subject_id, index_id)) = self.program.entity_map.get(&target_id)
+            && self.program.key_subscripts.contains(&target_id)
+        {
+            return Some(self.key_subscript_write(subject_id, index_id, value, block));
+        }
         if let Some(&Expr::Index(subject_id, index_id)) = self.program.entity_map.get(&target_id) {
             let subject = self
                 .walk_entity(subject_id, block)
@@ -6055,6 +6247,13 @@ impl<'src> Transformer<'src> {
             Expr::Lift(subject, _, continuation) => {
                 self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*continuation)
             }
+            // B711 S3b: a key literal evaluates its value steps' operands.
+            Expr::Key(steps) => crate::analyzer::key_operands(steps)
+                .any(|operand| self.expr_has_side_effects(operand)),
+            // A key subscript (B711) cannot fail: it is as pure as its operands.
+            Expr::Index(subject, index) if self.program.key_subscripts.contains(&expr_id) => {
+                self.expr_has_side_effects(*subject) || self.expr_has_side_effects(*index)
+            }
             // A checked subscript can panic, so an indexing expression is
             // effectful in itself: dropping it would drop its bounds check.
             Expr::Index(_, _) => true,
@@ -6178,7 +6377,7 @@ impl<'src> Transformer<'src> {
                 self.program.scalar_view_calls.contains(&id)
                     || self.call_is_scalar_shared_write(id)
                     || self.call_is_scalar_option_view(id)
-                    || self.generic_view_call_is_scalar(*call_id)
+                    || self.view_call_is_scalar(*call_id)
             }
             // B514: a value `if`/`match`/block evaluates to whatever its tail
             // leaves emit, so it IS a pair when they are — `*if c { &a } else {
@@ -6487,15 +6686,43 @@ impl<'src> Transformer<'src> {
         }
     }
 
+    /// `id` walked where its VALUE is read, read through when it is a scalar
+    /// view, exactly as `*id` would read it: a `&place` reads the place itself,
+    /// anything else whose emission is a `(base, key)` pair reads
+    /// `pair[0][pair[1]]`, and every other expression is its own emission.
+    ///
+    /// The positions (spec §6.3): a condition (`if`, `else if`, a `for`
+    /// loop's, a `match` guard), a unary or a `&&`/`||` operand (B749), a
+    /// `match`/`is` subject (B746, `walk_tested_subject`), and an argument at a
+    /// by-value parameter (B444, B685). The checker refuses a view binding or a
+    /// `&place` at the first three with "write `*`"; what reaches them is a
+    /// view it does not see — a `borrows` call answering `&bool` — and a pair
+    /// tested as a condition is an array, always true. At a by-value argument
+    /// the one `&place` the checker admits is B649's: a generic `T` over an
+    /// option holding a view (`shelf.count(5).unwrap_or(&0)`), whose payload
+    /// B577 reads out, so the fallback is read out beside it.
+    fn walk_value_read(
+        &mut self,
+        id: Id,
+        block: &mut Vec<js::Node<'src>>,
+    ) -> Option<js::Node<'src>> {
+        if let Some(&Expr::Reference(place, _)) = self.program.entity_map.get(&id)
+            && self.emits_scalar_view_ref(id, place)
+        {
+            return self.walk_entity(place, block);
+        }
+        let node = self.walk_entity(id, block)?;
+        Some(self.read_through_a_scalar_view(id, node, block))
+    }
+
     /// The subject of a `match` or an `is` test, as its patterns read it: the
     /// VALUE. An aggregate view is the value's own JS reference, so it is the
     /// subject unchanged (and a payload capture writes through it); a scalar
     /// view is a `(base, key)` pair, which no pattern can test — `x is
     /// Named::B` compared the pair against `"b"`, and a `match` over one fell
     /// to its trap arm (or, over `bool`/`i32`/`str`, silently to the wrong leg).
-    /// So a scalar view subject is read through, exactly as `*subject` would
-    /// read it: a `&place` reads the place itself, anything else holding a pair
-    /// reads `pair[0][pair[1]]`. A scalar has no payload, so no leg can want
+    /// So a scalar view subject is read through (`walk_value_read`), exactly
+    /// as `*subject` would read it. A scalar has no payload, so no leg can want
     /// the pair (B577's wrapped views are an `Option` subject, kept by the
     /// caller). B746 made every backed enum a scalar view, and std's derived
     /// `store_diff` matches `self` and `other`, both `&Self`.
@@ -6504,15 +6731,8 @@ impl<'src> Transformer<'src> {
         subject_id: Id,
         block: &mut Vec<js::Node<'src>>,
     ) -> js::Node<'src> {
-        if let Some(&Expr::Reference(place, _)) = self.program.entity_map.get(&subject_id)
-            && self.emits_scalar_view_ref(subject_id, place)
-        {
-            return self.walk_entity(place, block).unwrap_or(js::Node::Void);
-        }
-        let node = self
-            .walk_entity(subject_id, block)
-            .unwrap_or(js::Node::Void);
-        self.read_through_a_scalar_view(subject_id, node, block)
+        self.walk_value_read(subject_id, block)
+            .unwrap_or(js::Node::Void)
     }
 
     /// Read the value out of a scalar `(base, key)` view: `view[0][view[1]]`.
@@ -6559,13 +6779,23 @@ impl<'src> Transformer<'src> {
         self.is_shared_write(call_expr_id) && self.shared_write_pointee_is_scalar(call_expr_id)
     }
 
-    /// Whether `call_id` calls a `borrows` function whose return is a view of a
-    /// bare GENERIC built by `Option::some_view` (`get_or_insert`, M191) that
-    /// this call instantiates at a scalar. B506 keeps every other generic view
-    /// return on the DECLARED pointee's protocol (the instance hands the value
-    /// back); `some_view` is the one producer that pairs per instance, so its
-    /// callers read the pair it makes.
-    fn generic_view_call_is_scalar(&self, call_id: Id) -> bool {
+    /// Whether `call_id` calls a `borrows` function whose BARE view return
+    /// (`&T` / `&mut T`) has a pointee that is a scalar at THIS call — the
+    /// callee's return type under the binding the call instantiates it with,
+    /// resolved through the active substitution when the caller is itself
+    /// generic. The callee is emitted per instance and decides its return
+    /// leaves at the same instance (the analyzer's `compute_fixed_view_refs`
+    /// leaves them out), so it hands back the `(base, key)` pair exactly here,
+    /// and both sides agree for every `T` (B758).
+    ///
+    /// A concrete scalar pointee is the analyzer's `scalar_view_calls` too;
+    /// this is the per-instance half a generic `T` needs. Read by the DECLARED
+    /// pointee instead, `same(&mut n) = 2` over `fun same<T>(x: &mut T): &mut
+    /// T borrows x { x }` treated the pair it got back as an aggregate (the
+    /// write was lost, `*same(&mut n)` printed `1,0`). M191's
+    /// `get_or_insert`, whose tail is a `some_view`, was the one shape this
+    /// answered for before; it is now an instance of the rule.
+    fn view_call_is_scalar(&self, call_id: Id) -> bool {
         let Some(function_call) = self.program.function_calls.get(&call_id) else {
             return false;
         };
@@ -6576,20 +6806,8 @@ impl<'src> Transformer<'src> {
         let Some(function) = self.program.functions.get(target) else {
             return false;
         };
-        let tail_is_a_some_view = match self.program.entity_map.get(&function.body.1) {
-            Some(Expr::Call(tail_call)) => self
-                .program
-                .function_calls
-                .get(tail_call)
-                .and_then(|tail| self.program.entity_map.get(&tail.subject_id))
-                .is_some_and(|subject| {
-                    matches!(subject, Expr::Local(callee)
-                        if matches!(self.program.intrinsics.get(callee), Some(Intrinsic::OptionSomeView)))
-                }),
-            _ => false,
-        };
-        tail_is_a_some_view
-            && function.returns_mut_view
+        !function.borrows.is_empty()
+            && (function.returns_view || function.returns_mut_view)
             && self.call_result_resolves_to_scalar(call_id)
     }
 
@@ -6680,6 +6898,10 @@ impl<'src> Transformer<'src> {
                     && !self.program.return_view_reads.contains(&initial)
             }
             Some(Expr::Local(_)) => self.emits_scalar_view_pair(initial),
+            // B758: `let v = same(&mut n)` binds the view a generic call hands
+            // back, a pair exactly where its pointee is a scalar at this call
+            // (`view_call_is_scalar`); a concrete one is `primitive_views`.
+            Some(Expr::Call(call_id)) => self.view_call_is_scalar(*call_id),
             _ => false,
         }
     }
@@ -6830,9 +7052,12 @@ impl<'src> Transformer<'src> {
     /// read a pair. B505: the same for a parameter typed `T` itself (`f(&x)`),
     /// which no root rule reached, since only locals were recorded.
     ///
-    /// A view handed back through a return (a leaf, a wrapped view's payload —
-    /// `fixed_view_refs`) keeps the analyzer's verdict: the caller reading it
-    /// decides by the callee's declared pointee, never by an instance.
+    /// A view handed back through a by-value or a wrapped-view return (a
+    /// by-value seam's leaf, a wrapped view's payload — `fixed_view_refs`)
+    /// keeps the analyzer's verdict: the caller reading it decides by the
+    /// callee's declared pointee, never by an instance. A BARE view return's
+    /// leaf is decided here, at the instance, as its caller reads it (B758,
+    /// `view_call_is_scalar`).
     fn emits_scalar_view_ref(&self, ref_id: Id, operand: Id) -> bool {
         self.program.scalar_view_refs.contains(&ref_id)
             || (!self.program.fixed_view_refs.contains(&ref_id)
@@ -6883,6 +7108,9 @@ impl<'src> Transformer<'src> {
                 self.value_resolves_to_scalar(*lhs) && self.value_resolves_to_scalar(*rhs)
             }
             Some(Expr::Unary(_, operand)) => self.value_resolves_to_scalar(*operand),
+            // B753: `*v` is the place `v` views (the analyzer's
+            // `place_is_scalar` answers it the same way).
+            Some(Expr::Dereference(operand)) => self.value_resolves_to_scalar(*operand),
             _ => false,
         }
     }
@@ -7008,6 +7236,11 @@ impl<'src> Transformer<'src> {
             // `(base, key)` pair exists only for an in-bounds element, so a
             // view of an absent element panics at the `&mut`, not at first use
             // through it.
+            Some(&Expr::Index(subject, index))
+                if self.program.key_subscripts.contains(&operand) =>
+            {
+                return self.key_subscript_view(subject, index, block);
+            }
             Some(Expr::Index(subject, index)) => {
                 let base = self.walk_entity(*subject, block).unwrap_or(js::Node::Void);
                 let key = self.walk_entity(*index, block).unwrap_or(js::Node::Void);
@@ -7474,6 +7707,866 @@ impl<'src> Transformer<'src> {
         ))
     }
 
+    /// B711: a key literal (`Task.meta.owner`) as `std::key`'s layout —
+    /// `Key { erased = KeyPath { parts = [KeyStep { owner, index, name }, ..] } }`,
+    /// so `[[[[owner, index, name], ..]]]` — hoisted to one module constant per
+    /// distinct literal and named where it is written. A key's parts are std's
+    /// internal fields and nothing writes them, so the one value is shared.
+    fn emit_key_literal(&mut self, steps: &[KeyLiteralStep]) -> String {
+        if let Some(name) = self.key_literals.get(steps) {
+            let name = name.clone();
+            self.record_hit(|recorder| recorder.key_literals.get(&name).copied());
+            return name;
+        }
+        let name = self.ng.next_name();
+        self.key_literals.insert(steps.to_vec(), name.clone());
+        let emission = self.record_keyed(|recorder, id| {
+            recorder.key_literals.insert(name.clone(), id);
+        });
+        let frame = self.record_enter();
+        let parts = steps
+            .iter()
+            .map(|step| self.key_part(*step, None))
+            .collect();
+        self.monomorphized
+            .push(js::Node::ConstVariable(js::Variable {
+                name: name.clone(),
+                value: Box::new(js::Node::Array(vec![js::Node::Array(vec![
+                    js::Node::Array(parts),
+                ])])),
+            }));
+        self.record_leave(frame, emission);
+        self.record_landed(emission);
+        name
+    }
+
+    /// One `KeyStep { owner, index, name, kind }` of a key literal, `kind`
+    /// std's `StepKind`: `[0]` a field, `[1, position, width]` a variant's
+    /// payload slot (S3a), `[2]` a position and `[3, hash]` an entry (S3b),
+    /// whose run-time value — the position, the hash — is `operand`.
+    fn key_part(&self, step: KeyLiteralStep, operand: Option<js::Node<'src>>) -> js::Node<'src> {
+        let number = |value: usize| js::Node::Number(value.to_string(), None);
+        let (index, step_name, kind) = match step {
+            KeyLiteralStep::Field(owner, index) => (
+                number(index),
+                self.program
+                    .structs
+                    .get(&owner)
+                    .and_then(|struct_| struct_.fields.get(index))
+                    .map_or("", |field| field.name),
+                vec![number(0)],
+            ),
+            KeyLiteralStep::Variant(owner, variant, slot) => {
+                let declared = self
+                    .program
+                    .enums
+                    .get(&owner)
+                    .and_then(|enum_| enum_.variants.get(variant));
+                (
+                    number(variant),
+                    declared.map_or("", |declared| declared.name),
+                    vec![
+                        number(1),
+                        number(slot),
+                        number(declared.map_or(1, |declared| declared.data_type_ids.len())),
+                    ],
+                )
+            }
+            KeyLiteralStep::Position(_) => (operand.unwrap_or(js::Node::Void), "", vec![number(2)]),
+            KeyLiteralStep::Entry(_) => (
+                number(0),
+                "",
+                vec![number(3), operand.unwrap_or(js::Node::Void)],
+            ),
+        };
+        let owner = step
+            .owner()
+            .map(|owner| self.program.key_step_owner(owner))
+            .unwrap_or_default();
+        js::Node::Array(vec![
+            js::Node::String(Cow::Owned(owner)),
+            index,
+            js::Node::String(Cow::Owned(step_name.to_string())),
+            js::Node::Array(kind),
+        ])
+    }
+
+    /// B711 S4: the written type arguments of a `std::key::erased` intrinsic
+    /// call (`shape_of<S>()`, `node_of<S, F>()`), the first `count` of them,
+    /// as shape handles under this instance's substitution.
+    fn key_shape_root(&self, call_expr_id: Option<Id>, count: usize) -> Option<Vec<JsShapeType>> {
+        let Some(Expr::Call(call_id)) = self.program.entity_map.get(&call_expr_id?) else {
+            return None;
+        };
+        let call = self.program.function_calls.get(call_id)?;
+        let handles: Vec<JsShapeType> = call
+            .generic_argument_ids
+            .iter()
+            .take(count)
+            .map(|type_id| JsShapeType {
+                type_id: *type_id,
+                context: std::rc::Rc::new(JsShapeContext::Instance),
+            })
+            .collect();
+        (handles.len() == count).then_some(handles)
+    }
+
+    /// B711 S4: `shape_of<S>()` — every place a key rooted at `S` can name
+    /// (`crate::key_shape`), as std's `Shape { nodes }` layout, `[nodes]`, each
+    /// node `[form, owner, names, children, widths, extent]`: hoisted to one
+    /// module constant per root type, which nothing writes.
+    fn emit_key_shape(&mut self, root: &JsShapeType) -> String {
+        let mut types = JsShapeTypes { transformer: self };
+        let memo = crate::key_shape::ShapeTypes::key(&mut types, root);
+        if let Some(name) = self.key_shapes.get(&memo) {
+            let name = name.clone();
+            self.record_hit(|recorder| recorder.key_literals.get(&name).copied());
+            return name;
+        }
+        let shape = crate::key_shape::build(self.program, &mut types, root.clone());
+        let name = self.ng.next_name();
+        self.key_shapes.insert(memo, name.clone());
+        let emission = self.record_keyed(|recorder, id| {
+            recorder.key_literals.insert(name.clone(), id);
+        });
+        let frame = self.record_enter();
+        let number = |value: usize| js::Node::Number(value.to_string(), None);
+        let numbers =
+            |values: &[usize]| js::Node::Array(values.iter().map(|value| number(*value)).collect());
+        let nodes = shape
+            .nodes
+            .iter()
+            .map(|node| {
+                let owner = node
+                    .owner
+                    .map(|owner| self.program.key_step_owner(owner))
+                    .unwrap_or_default();
+                js::Node::Array(vec![
+                    number(node.form),
+                    js::Node::String(Cow::Owned(owner)),
+                    js::Node::Array(
+                        node.names
+                            .iter()
+                            .map(|name| js::Node::String(Cow::Owned(name.clone())))
+                            .collect(),
+                    ),
+                    numbers(&node.children),
+                    numbers(&node.widths),
+                    number(node.extent),
+                ])
+            })
+            .collect();
+        self.monomorphized
+            .push(js::Node::ConstVariable(js::Variable {
+                name: name.clone(),
+                value: Box::new(js::Node::Array(vec![js::Node::Array(nodes)])),
+            }));
+        self.record_leave(frame, emission);
+        self.record_landed(emission);
+        name
+    }
+
+    /// B711 S3b: a key literal holding a value step (`Doc.tags[i]`) as a
+    /// value, built where it is written — its operands evaluated in step
+    /// order — as `[[[part, ..]]]`. Its constant parts are one hoisted
+    /// constant each, shared as a whole literal's are.
+    fn emit_key_value(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        block: &mut Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let mut parts = Vec::with_capacity(steps.len());
+        for step in steps {
+            let part = match step.operand() {
+                Some(operand) => {
+                    // A scalar VIEW as the bracket (`Doc.tags[i]`, `i: &usize`)
+                    // is read through: the key holds the value.
+                    let value = self
+                        .walk_value_read(operand, block)
+                        .unwrap_or(js::Node::Void);
+                    self.key_part(*step, Some(value))
+                }
+                None => {
+                    let constant = self.emit_key_literal(std::slice::from_ref(step));
+                    js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(js::Node::PropertyIndex(
+                                Box::new(js::Node::Local(constant)),
+                                Box::new(js::Node::Number("0".to_string(), None)),
+                            )),
+                            Box::new(js::Node::Number("0".to_string(), None)),
+                        )),
+                        Box::new(js::Node::Number("0".to_string(), None)),
+                    )
+                }
+            };
+            parts.push(part);
+        }
+        js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(parts)])])
+    }
+
+    /// B711 S3a: `k.get(&s)`, `k.view(&s, body)`, `k.change(&mut s, body)`,
+    /// `k.put(&mut s, v)` — `args` the key, the subject and the third
+    /// argument. The walk tests each variant step's tag before it descends
+    /// (`__mkey_reach`); whether the place is a SCALAR (lent as its
+    /// `(base, key)` pair) or an aggregate (lent as itself, and cloned by
+    /// `get`) is the field type's at this instance.
+    fn emit_maybe_key_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic,
+        args: Vec<js::Node<'src>>,
+        call_expr_id: Option<Id>,
+    ) -> js::Node<'src> {
+        let scalar = call_expr_id.is_some_and(|id| self.maybe_key_place_is_scalar(id));
+        let mut args = args.into_iter();
+        let key = args.next().unwrap_or(js::Node::Void);
+        let subject = args.next().unwrap_or(js::Node::Void);
+        let third = args.next().unwrap_or(js::Node::Void);
+        // A key LITERAL is walked by a function of its own, the code a
+        // hand-written `match` would be: no step is read at run time.
+        // S3b: a literal's value steps are the accessor's arguments, taken
+        // from the key the call's receiver built (`[[[part, ..]]]`), so each
+        // operand runs once, where the literal is written.
+        let literal = call_expr_id
+            .and_then(|id| self.maybe_key_literal_receiver(id))
+            .and_then(|steps| {
+                let operands = key_value_operands(&steps, &key)?;
+                Some((steps, operands))
+            });
+        if let Some((steps, operands)) = literal {
+            // The operands first: the key is written before the subject.
+            let access = match intrinsic {
+                Intrinsic::MaybeKeyGet => MaybeKeyAccess::Get { copy: !scalar },
+                Intrinsic::MaybeKeyPut => MaybeKeyAccess::Put,
+                _ => MaybeKeyAccess::Lend { scalar },
+            };
+            let mut arguments = operands;
+            arguments.push(subject);
+            if !matches!(intrinsic, Intrinsic::MaybeKeyGet) {
+                arguments.push(third);
+            }
+            let name = self.emit_maybe_key_accessor(&steps, access);
+            return js::Node::Call(Box::new(js::Node::Local(name)), arguments);
+        }
+        self.used_helpers.insert("__mkey_reach");
+        let flag = |on: bool| js::Node::Number(if on { "1" } else { "0" }.to_string(), None);
+        let (helper, arguments) = match intrinsic {
+            Intrinsic::MaybeKeyGet => {
+                if !scalar {
+                    self.used_helpers.insert("__clone");
+                }
+                ("__mkey_get", vec![subject, key, flag(!scalar)])
+            }
+            Intrinsic::MaybeKeyPut => ("__mkey_put", vec![subject, key, third]),
+            _ => ("__mkey_lend", vec![subject, key, third, flag(scalar)]),
+        };
+        self.used_helpers.insert(helper);
+        js::Node::Call(Box::new(js::Node::Local(helper.to_string())), arguments)
+    }
+
+    /// B711 S3a: the steps of a `MaybeKey` call's receiver when it is written
+    /// as a key LITERAL (`Doc.title::Some.get(&d)`); `None` for a key held in
+    /// a value.
+    fn maybe_key_literal_receiver(&self, call_expr_id: Id) -> Option<Vec<KeyLiteralStep>> {
+        let Some(Expr::Call(call_id)) = self.program.entity_map.get(&call_expr_id) else {
+            return None;
+        };
+        let receiver = *self
+            .program
+            .function_calls
+            .get(call_id)?
+            .argument_ids
+            .first()?;
+        self.key_literal_steps(receiver)
+            .filter(|steps| crate::analyzer::key_steps_are_partial(steps))
+    }
+
+    /// B711: a key subscript's or call's key when it is written as a key
+    /// LITERAL (an ascription is transparent), and not one a `const` folded.
+    fn key_literal_steps(&self, index_id: Id) -> Option<Vec<KeyLiteralStep>> {
+        let mut current = index_id;
+        while let Some(Expr::Ascribe(inner)) = self.program.entity_map.get(&current) {
+            current = *inner;
+        }
+        match self.program.entity_map.get(&current) {
+            Some(Expr::Key(steps)) => Some(steps.clone()),
+            _ => None,
+        }
+    }
+
+    /// B711 S3a: the accessor function of a partial key LITERAL for one
+    /// continuation — one per distinct literal and access, emitted once and
+    /// named where it is called. Its body is the walk the literal spells, as
+    /// a hand-written `match` would be: each field step an index, each
+    /// variant step a test of the enum's tag (`[tag, ..payload]`) and a
+    /// return of the miss, then the place's access.
+    fn emit_maybe_key_accessor(
+        &mut self,
+        steps: &[KeyLiteralStep],
+        access: MaybeKeyAccess,
+    ) -> String {
+        // One accessor per SHAPE: `Doc.tags[i]` and `Doc.tags[j]` share one.
+        let memo = (steps.iter().map(|step| step.shape()).collect(), access);
+        if let Some(name) = self.maybe_key_accessors.get(&memo) {
+            let name = name.clone();
+            self.record_hit(|recorder| recorder.key_literals.get(&name).copied());
+            return name;
+        }
+        let name = self.ng.next_name();
+        self.maybe_key_accessors.insert(memo, name.clone());
+        let emission = self.record_keyed(|recorder, id| {
+            recorder.key_literals.insert(name.clone(), id);
+        });
+        let frame = self.record_enter();
+        let local = |name: &str| js::Node::Local(name.to_string());
+        let number = |value: usize| js::Node::Number(value.to_string(), None);
+        let miss = match access {
+            MaybeKeyAccess::Get { .. } => js::Node::Array(vec![number(1)]),
+            _ => js::Node::Bool(false),
+        };
+        let mut body = Vec::new();
+        let mut current = local("value");
+        let mut place = (local("value"), number(0));
+        // S3b: each value step's operand is a parameter, `a0`, `a1`, .. in
+        // step order.
+        let mut operands: Vec<String> = Vec::new();
+        for (at, step) in steps.iter().enumerate() {
+            let slot = match *step {
+                KeyLiteralStep::Field(_, index) => number(index),
+                // A position: there while the list (or array) is longer.
+                KeyLiteralStep::Position(_) => {
+                    let position = format!("a{}", operands.len());
+                    operands.push(position.clone());
+                    let tested = format!("v{at}");
+                    body.push(js::Node::ConstVariable(js::Variable {
+                        name: tested.clone(),
+                        value: Box::new(current),
+                    }));
+                    body.push(js::Node::If(js::IfBranch::If(
+                        Box::new(js::Node::Binary(
+                            BinaryOp::GtEq,
+                            Box::new(local(&position)),
+                            Box::new(js::Node::Property(
+                                Box::new(local(&tested)),
+                                "length".to_string(),
+                            )),
+                        )),
+                        vec![js::Node::Return(Box::new(miss.clone()))],
+                        None,
+                    )));
+                    current = local(&tested);
+                    local(&position)
+                }
+                // An entry: the map's table (`HashMap { table }`, a
+                // `NativeMap` pair `[ map, pending ]`) holds `[ key, slot ]`
+                // under the hash, the slot an `Option` — there while `Some`.
+                KeyLiteralStep::Entry(_) => {
+                    let hash = format!("a{}", operands.len());
+                    operands.push(hash.clone());
+                    let entry = format!("v{at}");
+                    let table = js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(current),
+                            Box::new(number(0)),
+                        )),
+                        Box::new(number(0)),
+                    );
+                    body.push(js::Node::ConstVariable(js::Variable {
+                        name: entry.clone(),
+                        value: Box::new(js::Node::Call(
+                            Box::new(js::Node::Property(Box::new(table), "get".to_string())),
+                            vec![local(&hash)],
+                        )),
+                    }));
+                    let slot_tag = js::Node::PropertyIndex(
+                        Box::new(js::Node::PropertyIndex(
+                            Box::new(local(&entry)),
+                            Box::new(number(1)),
+                        )),
+                        Box::new(number(0)),
+                    );
+                    body.push(js::Node::If(js::IfBranch::If(
+                        Box::new(js::Node::Binary(
+                            BinaryOp::Or,
+                            Box::new(js::Node::Binary(
+                                BinaryOp::Eq,
+                                Box::new(local(&entry)),
+                                Box::new(js::Node::Void),
+                            )),
+                            Box::new(js::Node::Binary(
+                                BinaryOp::NotEq,
+                                Box::new(slot_tag),
+                                Box::new(number(0)),
+                            )),
+                        )),
+                        vec![js::Node::Return(Box::new(miss.clone()))],
+                        None,
+                    )));
+                    current = js::Node::PropertyIndex(Box::new(local(&entry)), Box::new(number(1)));
+                    number(1)
+                }
+                KeyLiteralStep::Variant(_, tag, position) => {
+                    let tested = format!("v{at}");
+                    body.push(js::Node::ConstVariable(js::Variable {
+                        name: tested.clone(),
+                        value: Box::new(current),
+                    }));
+                    body.push(js::Node::If(js::IfBranch::If(
+                        Box::new(js::Node::Binary(
+                            BinaryOp::NotEq,
+                            Box::new(js::Node::PropertyIndex(
+                                Box::new(local(&tested)),
+                                Box::new(number(0)),
+                            )),
+                            Box::new(number(tag)),
+                        )),
+                        vec![js::Node::Return(Box::new(miss.clone()))],
+                        None,
+                    )));
+                    current = local(&tested);
+                    number(1 + position)
+                }
+            };
+            if at + 1 == steps.len() {
+                place = (current.clone(), slot);
+            } else {
+                current = js::Node::PropertyIndex(Box::new(current), Box::new(slot));
+            }
+        }
+        let (holder, slot) = place;
+        let field = js::Node::PropertyIndex(Box::new(holder.clone()), Box::new(slot.clone()));
+        let (parameters, tail) = match access {
+            MaybeKeyAccess::Get { copy } => {
+                let value = if copy {
+                    self.used_helpers.insert("__clone");
+                    js::Node::Call(Box::new(local("__clone")), vec![field])
+                } else {
+                    field
+                };
+                (
+                    vec!["value"],
+                    vec![js::Node::Return(Box::new(js::Node::Array(vec![
+                        number(0),
+                        value,
+                    ])))],
+                )
+            }
+            MaybeKeyAccess::Lend { scalar } => {
+                let lent = if scalar {
+                    js::Node::Array(vec![holder, slot])
+                } else {
+                    field
+                };
+                (
+                    vec!["value", "body"],
+                    vec![
+                        js::Node::Call(Box::new(local("body")), vec![lent]),
+                        js::Node::Return(Box::new(js::Node::Bool(true))),
+                    ],
+                )
+            }
+            MaybeKeyAccess::Put => (
+                vec!["value", "field"],
+                vec![
+                    js::Node::Assignment(Box::new(field), Box::new(local("field"))),
+                    js::Node::Return(Box::new(js::Node::Bool(true))),
+                ],
+            ),
+        };
+        body.extend(tail);
+        // The operands, then `value` and the continuation's own argument.
+        let parameters: Vec<String> = operands
+            .into_iter()
+            .chain(parameters.into_iter().map(str::to_string))
+            .collect();
+        self.monomorphized.push(js::Node::Function(js::Function {
+            name: name.clone(),
+            parameters: parameters
+                .into_iter()
+                .map(|parameter| js::Parameter { name: parameter })
+                .collect(),
+            body,
+            is_async: false,
+            origin: None,
+        }));
+        self.record_leave(frame, emission);
+        self.record_landed(emission);
+        name
+    }
+
+    /// B711 S3a: whether the place a `MaybeKey` call's receiver reaches is a
+    /// scalar view pointee at this instance — the `F` of its `MaybeKey<S, F>`.
+    fn maybe_key_place_is_scalar(&self, call_expr_id: Id) -> bool {
+        let Some(Expr::Call(call_id)) = self.program.entity_map.get(&call_expr_id) else {
+            return false;
+        };
+        let Some(function_call) = self.program.function_calls.get(call_id) else {
+            return false;
+        };
+        let field_of = |type_id: TypeId| match self
+            .program
+            .type_id_to_type_map
+            .get(&self.resolve_type_id(type_id))
+        {
+            Some(Type::Struct(_, arguments)) => arguments.get(1).copied(),
+            _ => None,
+        };
+        // The receiver's recorded type. A call result records none (B711
+        // S3b: `key.at(i).change(..)`, `key.some().change(..)` in generic
+        // code), and neither does a field type left at a parameter: the
+        // continuation's OWN `F` is then read through the call's
+        // substitution, which binds it at this instance.
+        let recorded = function_call
+            .argument_ids
+            .first()
+            .and_then(|receiver_id| self.expr_type_id(*receiver_id))
+            .and_then(field_of)
+            .map(|field| self.resolve_type_id(field))
+            .filter(|field| {
+                !matches!(
+                    self.program.type_id_to_type_map.get(field),
+                    Some(Type::Generic(_))
+                )
+            });
+        let field = recorded.or_else(|| {
+            let Some(Expr::Local(callee)) = self.program.entity_map.get(&function_call.subject_id)
+            else {
+                return None;
+            };
+
+            let receiver_parameter = self
+                .program
+                .external_functions
+                .get(callee)?
+                .parameters
+                .first()?;
+            let own = field_of(self.program.parameters.get(receiver_parameter)?.type_id)?;
+            let Some(Type::Generic(own)) = self.program.type_id_to_type_map.get(&own) else {
+                return Some(own);
+            };
+            let substitution = self
+                .program
+                .method_call_substitution
+                .get(&call_expr_id)
+                .or_else(|| self.program.method_call_substitution.get(call_id))?;
+            Some(self.resolve_type_id(*substitution.get(own)?))
+        });
+        field.is_some_and(|field| self.resolves_to_scalar_view_pointee(field))
+    }
+
+    /// B711: the field positions of a key subscript's index when it is written
+    /// as a key LITERAL (`s[Task.meta.owner]`): the place is then a plain field
+    /// chain, emitted as `s.x` would be. `None` for a key held in a value.
+    fn key_literal_positions(&self, index_id: Id) -> Option<Vec<usize>> {
+        self.key_literal_steps(index_id)?
+            .iter()
+            .map(|step| step.field().map(|(_, index)| index))
+            .collect()
+    }
+
+    /// B711 S1c: where a `TupleKey` subscript's element sits in its subject's
+    /// FLAT array at this instance (tuples store flat, so a position's slot is
+    /// a property of the whole tuple type, as `get` reads it): the offset, as
+    /// an expression over the key's position `key[0]` — the position itself
+    /// where every element is one slot, else a lookup in the layout's offsets
+    /// — and, for an element that is itself a tuple, its width. `None` when
+    /// the subscript is through no tuple key.
+    fn tuple_key_slot(
+        &mut self,
+        subject_id: Id,
+        index_id: Id,
+        key: js::Node<'src>,
+    ) -> Option<(js::Node<'src>, Option<usize>)> {
+        let subscript_id = *self.program.tuple_key_subscripts.get(&index_id)?;
+        let at = js::Node::PropertyIndex(
+            Box::new(key),
+            Box::new(js::Node::Number("0".to_string(), None)),
+        );
+        let positions = self
+            .expr_type_id(subject_id)
+            .and_then(|type_id| self.tuple_positions(type_id));
+        let offset = match positions {
+            Some(positions)
+                if positions
+                    .iter()
+                    .enumerate()
+                    .any(|(at, (offset, width, _))| *width != 1 || *offset != at) =>
+            {
+                js::Node::PropertyIndex(
+                    Box::new(js::Node::Array(
+                        positions
+                            .iter()
+                            .map(|(offset, _, _)| js::Node::Number(offset.to_string(), None))
+                            .collect(),
+                    )),
+                    Box::new(at),
+                )
+            }
+            _ => at,
+        };
+        let element_width = self
+            .expr_type_id(subscript_id)
+            .map(|type_id| self.resolve_type_id(type_id))
+            .filter(|type_id| {
+                matches!(
+                    self.program.type_id_to_type_map.get(type_id),
+                    Some(Type::Tuple(..))
+                )
+            })
+            .map(|type_id| self.flat_width(type_id));
+        Some((offset, element_width))
+    }
+
+    /// `(($tuple, $offset[, $value]) => body)(tuple, offset[, value])`: a body
+    /// that reads its tuple and offset more than once, evaluating each once.
+    fn over_tuple_and_offset(
+        tuple: js::Node<'src>,
+        offset: js::Node<'src>,
+        value: Option<js::Node<'src>>,
+        body: impl FnOnce(js::Node<'src>, js::Node<'src>, Option<js::Node<'src>>) -> Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let names = ["$tuple", "$offset", "$value"];
+        let count = if value.is_some() { 3 } else { 2 };
+        let local = |name: &str| js::Node::Local(name.to_string());
+        let body = body(
+            local(names[0]),
+            local(names[1]),
+            value.is_some().then(|| local(names[2])),
+        );
+        let mut arguments = vec![tuple, offset];
+        arguments.extend(value);
+        js::Node::Call(
+            Box::new(js::Node::Closure(js::Closure {
+                parameters: names[..count]
+                    .iter()
+                    .map(|name| js::Parameter {
+                        name: name.to_string(),
+                    })
+                    .collect(),
+                body,
+                is_async: false,
+                origin: None,
+            })),
+            arguments,
+        )
+    }
+
+    /// `subject[i0][i1]..` over the given positions.
+    fn field_chain(subject: js::Node<'src>, positions: &[usize]) -> js::Node<'src> {
+        positions.iter().fold(subject, |place, index| {
+            js::Node::PropertyIndex(
+                Box::new(place),
+                Box::new(js::Node::Number(index.to_string(), None)),
+            )
+        })
+    }
+
+    /// B711: `s[k]` read — the field the key's steps reach. Never fails: a key
+    /// always names a real field.
+    fn key_subscript_read(
+        &mut self,
+        subject_id: Id,
+        index_id: Id,
+        block: &mut Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let subject = self
+            .walk_entity(subject_id, block)
+            .unwrap_or(js::Node::Void);
+        if let Some(positions) = self.key_literal_positions(index_id) {
+            return Self::field_chain(subject, &positions);
+        }
+        let key = self.walk_entity(index_id, block).unwrap_or(js::Node::Void);
+        if let Some(slot) = self.tuple_key_slot(subject_id, index_id, key.clone()) {
+            return match slot {
+                (offset, None) => js::Node::PropertyIndex(Box::new(subject), Box::new(offset)),
+                // An element that is itself a tuple is its slots, copied out.
+                (offset, Some(width)) => {
+                    Self::over_tuple_and_offset(subject, offset, None, |tuple, offset, _| {
+                        vec![js::Node::Return(Box::new(js::Node::Call(
+                            Box::new(js::Node::Property(Box::new(tuple), "slice".to_string())),
+                            vec![
+                                offset.clone(),
+                                js::Node::Binary(
+                                    BinaryOp::Add,
+                                    Box::new(offset),
+                                    Box::new(js::Node::Number(width.to_string(), None)),
+                                ),
+                            ],
+                        )))]
+                    })
+                }
+            };
+        }
+        if let Some(step) = self.door_key_step(index_id) {
+            self.used_helpers.insert("__key_at");
+            self.used_helpers.insert("__key_at_step");
+            return js::Node::Call(
+                Box::new(js::Node::Local("__key_at_step".to_string())),
+                vec![subject, key, step],
+            );
+        }
+        self.used_helpers.insert("__key_at");
+        js::Node::Call(
+            Box::new(js::Node::Local("__key_at".to_string())),
+            vec![subject, key],
+        )
+    }
+
+    /// B711: `s[k] = v`.
+    fn key_subscript_write(
+        &mut self,
+        subject_id: Id,
+        index_id: Id,
+        value: js::Node<'src>,
+        block: &mut Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let subject = self
+            .walk_entity(subject_id, block)
+            .unwrap_or(js::Node::Void);
+        if let Some(positions) = self.key_literal_positions(index_id) {
+            return js::Node::Assignment(
+                Box::new(Self::field_chain(subject, &positions)),
+                Box::new(value),
+            );
+        }
+        let key = self.walk_entity(index_id, block).unwrap_or(js::Node::Void);
+        if let Some(slot) = self.tuple_key_slot(subject_id, index_id, key.clone()) {
+            return match slot {
+                (offset, None) => js::Node::Assignment(
+                    Box::new(js::Node::PropertyIndex(Box::new(subject), Box::new(offset))),
+                    Box::new(value),
+                ),
+                // An element that is itself a tuple writes each of its slots.
+                (offset, Some(width)) => Self::over_tuple_and_offset(
+                    subject,
+                    offset,
+                    Some(value),
+                    |tuple, offset, value| {
+                        let value = value.unwrap_or(js::Node::Void);
+                        let mut body: Vec<js::Node<'src>> = (0..width)
+                            .map(|slot| {
+                                js::Node::Assignment(
+                                    Box::new(js::Node::PropertyIndex(
+                                        Box::new(tuple.clone()),
+                                        Box::new(js::Node::Binary(
+                                            BinaryOp::Add,
+                                            Box::new(offset.clone()),
+                                            Box::new(js::Node::Number(slot.to_string(), None)),
+                                        )),
+                                    )),
+                                    Box::new(js::Node::PropertyIndex(
+                                        Box::new(value.clone()),
+                                        Box::new(js::Node::Number(slot.to_string(), None)),
+                                    )),
+                                )
+                            })
+                            .collect();
+                        body.push(js::Node::Return(Box::new(value)));
+                        body
+                    },
+                ),
+            };
+        }
+        self.used_helpers.insert("__key_put");
+        js::Node::Call(
+            Box::new(js::Node::Local("__key_put".to_string())),
+            vec![subject, key, value],
+        )
+    }
+
+    /// B711: `&mut s[k]` at a SCALAR field — the existing `(base, key)` view
+    /// pair: the struct holding the field, and the field's position in it.
+    fn key_subscript_view(
+        &mut self,
+        subject_id: Id,
+        index_id: Id,
+        block: &mut Vec<js::Node<'src>>,
+    ) -> js::Node<'src> {
+        let subject = self
+            .walk_entity(subject_id, block)
+            .unwrap_or(js::Node::Void);
+        if let Some(positions) = self.key_literal_positions(index_id)
+            && let Some((last, parents)) = positions.split_last()
+        {
+            return js::Node::Array(vec![
+                Self::field_chain(subject, parents),
+                js::Node::Number(last.to_string(), None),
+            ]);
+        }
+        let key = self.walk_entity(index_id, block).unwrap_or(js::Node::Void);
+        // A scalar element of a tuple is a slot of its flat array, as `&mut
+        // t.1` is (B453).
+        if let Some((offset, _)) = self.tuple_key_slot(subject_id, index_id, key.clone()) {
+            return js::Node::Array(vec![subject, offset]);
+        }
+        if let Some(step) = self.door_key_step(index_id) {
+            self.used_helpers.insert("__key_view");
+            self.used_helpers.insert("__key_view_at");
+            return js::Node::Call(
+                Box::new(js::Node::Local("__key_view_at".to_string())),
+                vec![subject, key, step],
+            );
+        }
+        self.used_helpers.insert("__key_view");
+        js::Node::Call(
+            Box::new(js::Node::Local("__key_view".to_string())),
+            vec![subject, key],
+        )
+    }
+
+    /// B711 S2b: whether `parameter_id` is the key of a `[field_syntax]`
+    /// method — the door every field-syntax read calls, std's store handles'
+    /// among them. Its body reads the key through subscripts inside the
+    /// closures it hands back, at every read of the handle, so the key's one
+    /// step is resolved once at entry ([`Self::parameter_entry_preludes`]).
+    fn is_door_key(&self, parameter_id: Id) -> bool {
+        if self.program.field_syntax_methods.is_empty() {
+            return false;
+        }
+        let surface = self.program.field_syntax();
+        let Some(parameter) = self.program.parameters.get(&parameter_id) else {
+            return false;
+        };
+        self.program.field_syntax_methods.iter().any(|(_, member)| {
+            surface.function_of(*member) == Some(parameter.function_id)
+                && self
+                    .program
+                    .functions
+                    .get(&parameter.function_id)
+                    .and_then(|function| function.parameters.get(1))
+                    == Some(&parameter_id)
+        })
+    }
+
+    /// B711 S2b: whether some key subscript's index is `binding` read as
+    /// itself — a door that only stores or composes its key (a cursor's
+    /// `then`) resolves no step.
+    fn subscripts_through(&self, binding: Id) -> bool {
+        self.program.key_subscripts.iter().any(|subscript| {
+            matches!(
+                self.program.entity_map.get(subscript),
+                Some(Expr::Index(_, index))
+                    if matches!(self.program.entity_map.get(index), Some(Expr::Local(read)) if *read == binding)
+            )
+        })
+    }
+
+    /// B711 S2b: the entry-resolved step of a door's key, when a subscript's
+    /// index is that key read as itself: `{key}$step`, the field's position
+    /// for a one-step key and `-1` for a path, which the helpers walk.
+    fn door_key_step(&mut self, index_id: Id) -> Option<js::Node<'src>> {
+        let Some(&Expr::Local(binding)) = self.program.entity_map.get(&index_id) else {
+            return None;
+        };
+        if !self.is_door_key(binding) {
+            return None;
+        }
+        Some(js::Node::Local(format!(
+            "{}$step",
+            self.ng.name_for(binding)
+        )))
+    }
+
     fn walk_entity(&mut self, id: Id, block: &mut Vec<js::Node<'src>>) -> Option<js::Node<'src>> {
         // B462: a tuple variant standing for a closure is its eta-expansion,
         // `(a, b) => variant(a, b)`, built at the site.
@@ -7754,6 +8847,13 @@ impl<'src> Transformer<'src> {
                 )
             }
             Expr::Void => js::Node::Void,
+            // B711 S3b: a literal with a value step is built where it is
+            // written; one without is its hoisted constant.
+            Expr::Key(steps) if crate::analyzer::key_operands(steps).next().is_some() => {
+                let steps = steps.clone();
+                self.emit_key_value(&steps, block)
+            }
+            Expr::Key(steps) => js::Node::Local(self.emit_key_literal(steps)),
             Expr::Null => js::Node::Null,
             Expr::Bool(x) => js::Node::Bool(*x),
             // array-lengths.md §5.3: a length parameter read as a value is the
@@ -7932,6 +9032,10 @@ impl<'src> Transformer<'src> {
             }
             // `list[i]` — the checked read (`__at`): an out-of-bounds subscript
             // panics; `get` is the total, Option-returning form.
+            Expr::Index(subject_id, index_id) if self.program.key_subscripts.contains(&id) => {
+                let (subject_id, index_id) = (*subject_id, *index_id);
+                self.key_subscript_read(subject_id, index_id, block)
+            }
             Expr::Index(subject_id, index_id) => {
                 let subject = self
                     .walk_entity(*subject_id, block)
@@ -7958,13 +9062,20 @@ impl<'src> Transformer<'src> {
                         &late,
                         block,
                         |this, arg, block| {
+                            // B444/B685: whether the parameter here takes a VALUE.
+                            let by_value = function_call
+                                .argument_ids
+                                .iter()
+                                .position(|argument| *argument == arg)
+                                .and_then(|position| value_positions.get(position))
+                                .is_some_and(|by_value| *by_value);
                             // lazy.md §1: an argument standing in a `lazy` position
                             // is not evaluated here at all — it is packaged, or it
                             // forwards a cell it already holds. Both answers are
                             // built whole, so neither passes through `maybe_clone`:
                             // a memo cell is an identity, and copying one would give
                             // the callee a second memo of the same thunk.
-                            if let Some(cell) = this.lazy_argument(arg) {
+                            if let Some(cell) = this.lazy_argument(arg, by_value) {
                                 return Some(cell);
                             }
                             // B505: a receiver a `&self`/`&mut self` borrows
@@ -7989,18 +9100,15 @@ impl<'src> Transformer<'src> {
                             }
                             // An argument to an `own` parameter is copied (marked in
                             // `clone_sites`), like a binding copy.
-                            let node = this.walk_entity(arg, block)?;
+                            //
                             // B444: a scalar view handed to a BY-VALUE parameter
-                            // is read through — the callee wants the value.
-                            let position = function_call
-                                .argument_ids
-                                .iter()
-                                .position(|argument| *argument == arg);
-                            let node =
-                                match position.and_then(|position| value_positions.get(position)) {
-                                    Some(true) => this.read_through_a_scalar_view(arg, node, block),
-                                    _ => node,
-                                };
+                            // is read through — the callee wants the value. B685:
+                            // a written `&place` there too (`walk_value_read`).
+                            let node = if by_value {
+                                this.walk_value_read(arg, block)?
+                            } else {
+                                this.walk_entity(arg, block)?
+                            };
                             Some(this.maybe_clone(arg, node))
                         },
                     )
@@ -8782,11 +9890,14 @@ impl<'src> Transformer<'src> {
                 // and `concat_render_dispatch` never hold one), and they are
                 // neither bitwise nor division.
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    let lhs = self.walk_entity(*lhs_id, block).unwrap_or(js::Node::Void);
+                    // B444/B749: each operand is a VALUE read, as below.
+                    let lhs = self
+                        .walk_value_read(*lhs_id, block)
+                        .unwrap_or(js::Node::Void);
                     let mark = self.pending_temporaries.len();
                     let mut scratch = Vec::new();
                     let t_rhs = self
-                        .walk_entity(*rhs_id, &mut scratch)
+                        .walk_value_read(*rhs_id, &mut scratch)
                         .unwrap_or(js::Node::Void);
                     // The overwhelmingly common case — a right operand that
                     // needed no statement — emits exactly as it always did,
@@ -8987,7 +10098,9 @@ impl<'src> Transformer<'src> {
                 binary(*op, lhs, rhs)
             }
             Expr::Unary(operator, operand) => {
-                let operand = self.walk_entity(*operand, block).unwrap_or(js::Node::Void);
+                let operand = self
+                    .walk_value_read(*operand, block)
+                    .unwrap_or(js::Node::Void);
                 js::Node::Unary(*operator, Box::new(operand))
             }
             // A view of a scalar place lowers to a `[base, key]` pair — a boxed
@@ -9301,7 +10414,7 @@ impl<'src> Transformer<'src> {
                 // loop read the wrong branch — or never ended.
                 let mut prelude = Vec::new();
                 let t_condition = condition
-                    .and_then(|condition| self.walk_entity(condition, &mut prelude))
+                    .and_then(|condition| self.walk_value_read(condition, &mut prelude))
                     .unwrap_or(js::Node::Bool(true));
                 // A loop body owning resource locals drops them each iteration
                 // (destruction.md §7); `jump break`/`continue` leave through the
@@ -9529,7 +10642,7 @@ impl<'src> Transformer<'src> {
                             let mut prelude = Vec::new();
                             let slot = if is_root { &mut *block } else { &mut prelude };
                             let t_condition = t
-                                .walk_entity(*condition, slot)
+                                .walk_value_read(*condition, slot)
                                 .unwrap_or(js::Node::Bool(false));
                             let t_body = t.walk_branch_body(&body.0, body.1, expr_variable_name);
                             let inner = js::IfBranch::If(
@@ -9706,7 +10819,7 @@ impl<'src> Transformer<'src> {
                             self.materialize_captures(&leg.pattern, &mut copies);
                             let mut guard_prelude = Vec::new();
                             let outer_reads = self.is_binding_reads.replace(HashSet::default());
-                            guard_condition = self.walk_entity(guard_id, &mut guard_prelude);
+                            guard_condition = self.walk_value_read(guard_id, &mut guard_prelude);
                             let guard_reads =
                                 std::mem::replace(&mut self.is_binding_reads, outer_reads)
                                     .unwrap_or_default();
@@ -10342,8 +11455,11 @@ impl<'src> Transformer<'src> {
     ///   walked into the closure's OWN block, so every statement its lowering
     ///   needs (temporaries, short-circuit slots, scope-end teardown) lands
     ///   INSIDE the thunk. Walking it into the enclosing block would evaluate at
-    ///   the call site the very thing the whole feature defers.
-    fn lazy_argument(&mut self, argument_id: Id) -> Option<js::Node<'src>> {
+    ///   the call site the very thing the whole feature defers. A thunk for a
+    ///   BY-VALUE parameter (`by_value`) returns the value, read through a
+    ///   scalar view as the eager argument is (B685: `unwrap_or`'s `lazy
+    ///   fallback`, handed `&0` over an option whose payload B577 reads out).
+    fn lazy_argument(&mut self, argument_id: Id, by_value: bool) -> Option<js::Node<'src>> {
         if self.program.lazy_argument_forwards.contains(&argument_id) {
             let Some(Expr::Local(binding)) = self.program.entity_map.get(&argument_id) else {
                 return None;
@@ -10355,7 +11471,11 @@ impl<'src> Transformer<'src> {
         let name = *self.program.lazy_argument_thunks.get(&argument_id)?;
         let mark = self.pending_temporaries.len();
         let mut body: Vec<js::Node<'src>> = Vec::new();
-        let value = self.walk_entity(argument_id, &mut body);
+        let value = if by_value {
+            self.walk_value_read(argument_id, &mut body)
+        } else {
+            self.walk_entity(argument_id, &mut body)
+        };
         if let Some(value) = value {
             // The same tail seam a closure body takes (B152): a divergent tail
             // is the statement, never a value to `return`.
@@ -11378,6 +12498,12 @@ impl<'src> Transformer<'src> {
                 )
             };
             match self.program.entity_map.get(&element).cloned() {
+                Some(Expr::Index(subject_id, index_id))
+                    if self.program.key_subscripts.contains(&element) =>
+                {
+                    let write = self.key_subscript_write(subject_id, index_id, slot, block);
+                    block.push(write);
+                }
                 Some(Expr::Index(subject_id, index_id)) => {
                     let subject = self
                         .walk_entity(subject_id, block)
@@ -12116,6 +13242,61 @@ impl<'src> Transformer<'src> {
                 let transform = args.next().unwrap_or(js::Node::Void);
                 self.emit_tuple_map(receiver, transform, call_expr_id)
             }
+            // B711 S3a: `MaybeKey`'s continuations, over the run-time walk.
+            Intrinsic::MaybeKeyGet
+            | Intrinsic::MaybeKeyView
+            | Intrinsic::MaybeKeyChange
+            | Intrinsic::MaybeKeyPut => {
+                self.emit_maybe_key_intrinsic(intrinsic, args.collect(), call_expr_id)
+            }
+            Intrinsic::OptionSomeKey => match self.program.option_enum_id {
+                Some(option) => {
+                    js::Node::Local(self.emit_key_literal(&[KeyLiteralStep::Variant(option, 0, 0)]))
+                }
+                None => js::Node::Void,
+            },
+            // B711 S3b: the one step `[at]`, rooted at the collection.
+            Intrinsic::PositionKey => {
+                let at = args.next().unwrap_or(js::Node::Void);
+                let part = self.key_part(KeyLiteralStep::Position(Id(0)), Some(at));
+                js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
+            }
+            Intrinsic::EntryKey => {
+                let hash = args.next().unwrap_or(js::Node::Void);
+                let part = self.key_part(KeyLiteralStep::Entry(Id(0)), Some(hash));
+                js::Node::Array(vec![js::Node::Array(vec![js::Node::Array(vec![part])])])
+            }
+            // B711 S4: a root type's shape, a hoisted constant per type; the
+            // node of a type in it, a number; a checked path's key, the path.
+            Intrinsic::KeyShape => match self.key_shape_root(call_expr_id, 1) {
+                Some(handles) => js::Node::Local(self.emit_key_shape(&handles[0])),
+                None => js::Node::Void,
+            },
+            Intrinsic::KeyShapeNode => match self.key_shape_root(call_expr_id, 2) {
+                Some(handles) => {
+                    let mut types = JsShapeTypes { transformer: self };
+                    let shape =
+                        crate::key_shape::build(self.program, &mut types, handles[0].clone());
+                    let node = shape
+                        .node_of(&mut types, &handles[1])
+                        .unwrap_or(shape.nodes.len());
+                    js::Node::Number(node.to_string(), None)
+                }
+                None => js::Node::Void,
+            },
+            Intrinsic::ForgeKey | Intrinsic::ForgeMaybeKey => {
+                js::Node::Array(vec![args.next().unwrap_or(js::Node::Void)])
+            }
+            // B711 S3b: a `Hash` is a JS primitive; its JSON text.
+            Intrinsic::HashSpelling => js::Node::Call(
+                Box::new(js::Node::Local("JSON.stringify".to_string())),
+                vec![args.next().unwrap_or(js::Node::Void)],
+            ),
+            // B711 S1c: a key's position, `[at]`'s one slot.
+            Intrinsic::TupleKeyIndex => js::Node::PropertyIndex(
+                Box::new(args.next().unwrap_or(js::Node::Void)),
+                Box::new(js::Node::Number("0".to_string(), None)),
+            ),
             Intrinsic::TupleLen
             | Intrinsic::TupleKeys
             | Intrinsic::TupleEntries
@@ -17923,5 +19104,192 @@ mod tests {
         assert_eq!(padded.between("-", "-(2)"), " ");
         assert_eq!(padded.between("7", "-"), " ");
         assert_eq!(padded.between("", ""), " ");
+    }
+}
+
+/// B711 S4: a type as the JS emitter walks a key shape (`crate::key_shape`):
+/// a type id, and where its type parameters are bound — the instance being
+/// emitted, or the declaration whose field or payload slot it is. This
+/// emitter mints no types, so a declaration's parameters travel beside the
+/// id rather than substituted into it.
+#[derive(Clone)]
+struct JsShapeType {
+    type_id: TypeId,
+    context: std::rc::Rc<JsShapeContext>,
+}
+
+enum JsShapeContext {
+    /// The instance's own substitution.
+    Instance,
+    /// A declaration's parameters, bound to these types.
+    Declared(Vec<TypeId>, Vec<JsShapeType>),
+}
+
+struct JsShapeTypes<'a, 'src> {
+    transformer: &'a Transformer<'src>,
+}
+
+impl JsShapeTypes<'_, '_> {
+    /// `handle` with every type parameter at its head followed to what binds
+    /// it: the type id that names its type, and the context its arguments
+    /// read under.
+    fn settle(&self, handle: &JsShapeType) -> JsShapeType {
+        let mut current = handle.clone();
+        for _ in 0..64 {
+            let types = &self.transformer.program.type_id_to_type_map;
+            match current.context.as_ref() {
+                JsShapeContext::Declared(generics, arguments) => {
+                    // A declaration's parameter arrives as the constraint id
+                    // itself (an enum payload) or as a `Generic` over it (a
+                    // struct field).
+                    let parameter = match types.get(&current.type_id) {
+                        Some(Type::Generic(constraint_id)) => *constraint_id,
+                        _ => current.type_id,
+                    };
+                    match generics.iter().position(|generic| *generic == parameter) {
+                        Some(position) => current = arguments[position].clone(),
+                        None => return current,
+                    }
+                }
+                JsShapeContext::Instance => {
+                    let direct = self.transformer.current_substitution.get(&current.type_id);
+                    let resolved = match direct {
+                        Some(bound) if *bound != current.type_id => *bound,
+                        _ => self.transformer.resolve_type_id(current.type_id),
+                    };
+                    if resolved == current.type_id {
+                        return current;
+                    }
+                    current.type_id = resolved;
+                }
+            }
+        }
+        current
+    }
+
+    fn write_key(&mut self, handle: &JsShapeType, out: &mut String) {
+        use std::fmt::Write as _;
+        let Some(_guard) = crate::util::RecursionGuard::enter() else {
+            out.push_str("...");
+            return;
+        };
+        let settled = self.settle(handle);
+        let arguments = |out: &mut String, this: &mut Self, arguments: &[TypeId]| {
+            out.push('<');
+            for argument in arguments {
+                this.write_key(
+                    &JsShapeType {
+                        type_id: *argument,
+                        context: settled.context.clone(),
+                    },
+                    out,
+                );
+                out.push(',');
+            }
+            out.push('>');
+        };
+        match self
+            .transformer
+            .program
+            .type_id_to_type_map
+            .get(&settled.type_id)
+        {
+            Some(Type::Struct(id, list)) => {
+                let list = list.clone();
+                let _ = write!(out, "S{}", id.0);
+                arguments(out, self, &list);
+            }
+            Some(Type::Enum(id, list)) => {
+                let list = list.clone();
+                let _ = write!(out, "E{}", id.0);
+                arguments(out, self, &list);
+            }
+            Some(Type::Tuple(list, _)) => {
+                let list = list.clone();
+                out.push('T');
+                arguments(out, self, &list);
+            }
+            Some(Type::Array(element, length)) => {
+                let (element, length) = (*element, *length);
+                out.push('A');
+                arguments(out, self, &[element]);
+                match self.length(&JsShapeType {
+                    type_id: length,
+                    context: settled.context.clone(),
+                }) {
+                    Some(length) => {
+                        let _ = write!(out, "{length}");
+                    }
+                    None => out.push('?'),
+                }
+            }
+            _ => {
+                let _ = write!(out, "?{}", settled.type_id.0);
+            }
+        }
+    }
+
+    /// An array length, read through its context.
+    fn length(&self, handle: &JsShapeType) -> Option<usize> {
+        let settled = self.settle(handle);
+        self.transformer
+            .program
+            .type_id_to_type_map
+            .array_length(self.transformer.resolve_type_id(settled.type_id))
+    }
+}
+
+impl crate::key_shape::ShapeTypes for JsShapeTypes<'_, '_> {
+    type Handle = JsShapeType;
+
+    fn head(&mut self, handle: &JsShapeType) -> crate::key_shape::Head<JsShapeType> {
+        use crate::key_shape::Head;
+        let settled = self.settle(handle);
+        let wrap = |type_id: TypeId| JsShapeType {
+            type_id,
+            context: settled.context.clone(),
+        };
+        match self
+            .transformer
+            .program
+            .type_id_to_type_map
+            .get(&settled.type_id)
+        {
+            Some(Type::Struct(id, arguments)) => Head::Struct(
+                *id,
+                arguments.iter().map(|argument| wrap(*argument)).collect(),
+            ),
+            Some(Type::Enum(id, arguments)) => Head::Enum(
+                *id,
+                arguments.iter().map(|argument| wrap(*argument)).collect(),
+            ),
+            Some(Type::Array(element, length)) => {
+                let length = self.length(&wrap(*length));
+                Head::Array(wrap(*element), length)
+            }
+            Some(Type::Tuple(..)) => Head::Tuple,
+            _ => Head::Other,
+        }
+    }
+
+    fn declared(
+        &mut self,
+        generics: &[TypeId],
+        arguments: &[JsShapeType],
+        declared: TypeId,
+    ) -> JsShapeType {
+        JsShapeType {
+            type_id: declared,
+            context: std::rc::Rc::new(JsShapeContext::Declared(
+                generics.to_vec(),
+                arguments.to_vec(),
+            )),
+        }
+    }
+
+    fn key(&mut self, handle: &JsShapeType) -> String {
+        let mut out = String::new();
+        self.write_key(handle, &mut out);
+        out
     }
 }

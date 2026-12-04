@@ -40,6 +40,7 @@ pub mod impl_select;
 pub mod incremental;
 pub mod init_order;
 pub mod interpreter;
+pub mod key_shape;
 pub mod keyword_table;
 pub mod labels;
 pub mod leak_tally;
@@ -52,6 +53,7 @@ pub mod mono;
 pub mod node;
 pub mod options;
 pub mod owned_modules;
+pub mod package_reach;
 pub mod parsing;
 pub mod platform_color;
 pub(crate) mod prefix_file;
@@ -1031,6 +1033,7 @@ fn analyze_source_unfenced(
                     rpc: false,
                     trait_only: false,
                     element: false,
+                    field_syntax: false,
                     generic_parameters: None,
                     parameters: (Vec::new(), head),
                     return_type: Some(Box::new((Node::Accessor("Source"), head))),

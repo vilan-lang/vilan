@@ -769,6 +769,12 @@ impl Liveness<'_, '_> {
                 self.walk(index_id);
                 self.walk(subject_id);
             }
+            // B711 S3b: a key literal reads its value steps' operands.
+            Expr::Key(steps) => {
+                for operand in crate::analyzer::key_operands(&steps) {
+                    self.walk(operand);
+                }
+            }
             Expr::Reference(operand_id, _) | Expr::Dereference(operand_id) => {
                 self.walk(operand_id);
             }

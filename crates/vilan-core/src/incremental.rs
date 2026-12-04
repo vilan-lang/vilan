@@ -486,6 +486,20 @@ pub enum Plant {
     /// view-capturing closure to a callee whose storing body is restored then
     /// reads the callee as keeping nothing, and the refusal goes.
     RetainRowsUnrestored,
+    /// M208 (Order 59): an item's signature computed WITHOUT its written
+    /// type references — the rows the per-source index hands it dropped. An
+    /// import edited so a written type name binds to another declaration
+    /// then leaves every item that only WRITES the name (a parameter's
+    /// annotation, nothing that references the declaration as an entity)
+    /// with the signature it had, and its record is served: the previous
+    /// declaration's labels and checks.
+    ItemSignatureWithoutTypeReferences,
+    /// M208 (Order 59): a served item's bound-audit sites skipped under ANY
+    /// late-declaration epoch — the epoch a constant. An `impl` removed from
+    /// one re-walked module then leaves a call in ANOTHER module's untouched
+    /// item, whose bound that impl satisfied, unasked: the refusal a clean
+    /// analysis speaks is never spoken.
+    BoundEpochUnguarded,
 }
 
 impl Plant {
@@ -508,6 +522,8 @@ impl Plant {
             Plant::R11RecordUnguarded => 16,
             Plant::AsyncRecordUnguarded => 17,
             Plant::RetainRowsUnrestored => 18,
+            Plant::ItemSignatureWithoutTypeReferences => 19,
+            Plant::BoundEpochUnguarded => 20,
         }
     }
 }
@@ -947,11 +963,14 @@ pub fn fingerprints(program: &Program) -> Fingerprints {
         // `[track_caller]` is interface: a caller's emitted call gains or loses
         // the hidden trailing `Location` argument when it flips. So is
         // `[element]` (native-ui.md §12): a tag naming the function lowers to
-        // a typed chain with it and to the web `view(..)` chain without.
+        // a typed chain with it and to the web `view(..)` chain without. And
+        // `[field_syntax]` (B711 S2a): a member read on the method's receiver
+        // type is a call of it with the attribute and a missing field without.
         let rendered = format!(
-            "{signature}|track_caller={}|element={}|async={}|contexts={}|declared={:?}|borrows={:?}|bumps={:?}|{}",
+            "{signature}|track_caller={}|element={}|field_syntax={}|async={}|contexts={}|declared={:?}|borrows={:?}|bumps={:?}|{}",
             function.track_caller,
             program.element_functions.contains(id),
+            function.field_syntax,
             function.is_async || program.async_functions.contains(id),
             program.context_dependent_functions.contains(id),
             context_names(program.declared_function_contexts.get(id)),
