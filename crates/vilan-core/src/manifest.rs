@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::analyzer::{Layer, PackageSpec, Workspace};
 use crate::git_dep::{GitDeps, GitRef, GitSource};
 use crate::options::{BuildOptions, Preset};
-use crate::target::{Platform, PlatformPattern};
+use crate::target::{Backend, Platform, PlatformPattern};
 
 /// A parsed `vilan.toml`. Exactly one of `[package]` (an app) / `[library]` (an
 /// importable library) / `[project]` (a workspace) is present for a current-shape
@@ -60,10 +60,279 @@ pub struct Manifest {
 /// manifest (the language server's completion, the editor's JSON schema) is
 /// pinned against. `server` / `client` are here only so [`Manifest::validate`]
 /// can point their users at the replacement; they are not valid content.
-pub const KNOWN_SECTIONS: &[&str] = &[
-    "package", "library", "project", "build", "fmt", "macro", "lints", "check", "entry", "server",
-    "client",
-];
+///
+/// Read off [`Manifest`]'s own derive ([`serde_field_names`]), so a section
+/// added to the struct is known here the day it is added (N215).
+pub fn known_sections() -> &'static [&'static str] {
+    serde_field_names::<Manifest>()
+}
+
+/// The top-level sections that are parsed only to be refused — never offered
+/// as the near miss of an unknown key.
+const RETIRED_SECTIONS: &[&str] = &["server", "client"];
+
+/// The keys a struct's derived `Deserialize` reads, as the manifest spells
+/// them (every `rename` applied), in declaration order.
+///
+/// This is how the unknown-key check (N215) knows a table's keys without a
+/// second, hand-kept list that could drift from the struct: serde's derive
+/// hands its field list to `Deserializer::deserialize_struct`, and this
+/// deserializer does nothing but keep that argument. Every manifest table is a
+/// plain derived struct (no `flatten`, which would hide its fields the same
+/// way an untagged enum does — why [`DependencyTable`] is a struct of its own).
+fn serde_field_names<T: serde::de::DeserializeOwned>() -> &'static [&'static str] {
+    struct FieldNames<'out>(&'out mut &'static [&'static str]);
+    impl<'de> serde::Deserializer<'de> for FieldNames<'_> {
+        type Error = serde::de::value::Error;
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("not a derived struct"))
+        }
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            Err(serde::de::Error::custom("only the field names were wanted"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+    let mut fields: &'static [&'static str] = &[];
+    // The `Err` is the point: the derive stops at the first thing it asks for.
+    let _ = T::deserialize(FieldNames(&mut fields));
+    fields
+}
+
+/// One table of the manifest whose keys are a closed set: where the set comes
+/// from (a struct's derive), and which of its keys hold further tables. The
+/// unknown-key walk (N215, [`unknown_key_warnings`]) and the listing other
+/// surfaces are pinned against ([`known_tables`]) both read this one tree.
+struct TableShape {
+    keys: fn() -> &'static [&'static str],
+    children: &'static [(&'static str, ChildShape)],
+}
+
+/// How a key of a [`TableShape`] holds further tables.
+#[derive(Clone, Copy)]
+enum ChildShape {
+    /// `[parent.key]`: one table of this shape.
+    Table(&'static TableShape),
+    /// `[parent.key.<name>]`: a map whose keys are the USER's names — entry
+    /// names, dependency names, layer names, never checked — each value a
+    /// table of this shape (a value that is not a table, a bare dependency
+    /// version string, has no keys to check).
+    MapOf(&'static TableShape),
+    /// `[[parent.key]]`: an array of tables of this shape.
+    ArrayOf(&'static TableShape),
+}
+
+static DEPENDENCY_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<DependencyTable>,
+    children: &[],
+};
+static PACKAGE_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<Package>,
+    children: &[("dependencies", ChildShape::MapOf(&DEPENDENCY_SHAPE))],
+};
+static LAYER_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<LayerDecl>,
+    children: &[],
+};
+static LIBRARY_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<Library>,
+    children: &[
+        ("layer", ChildShape::MapOf(&LAYER_SHAPE)),
+        ("dependencies", ChildShape::MapOf(&DEPENDENCY_SHAPE)),
+    ],
+};
+static PROJECT_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<Project>,
+    children: &[("dependencies", ChildShape::MapOf(&DEPENDENCY_SHAPE))],
+};
+static ENTRY_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<EntryDecl>,
+    children: &[],
+};
+static HOOK_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<HookDeclaration>,
+    children: &[],
+};
+static BUILD_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<Build>,
+    children: &[("hook", ChildShape::ArrayOf(&HOOK_SHAPE))],
+};
+static FMT_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<Fmt>,
+    children: &[],
+};
+static MACRO_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<MacroSection>,
+    children: &[],
+};
+// `[lints]` and `[check]` refuse an unknown key outright
+// (`deny_unknown_fields`), so the walk never finds one there; they are in the
+// tree so that [`known_tables`] lists every table.
+static LINTS_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<LintsSection>,
+    children: &[],
+};
+static CHECK_SHAPE: TableShape = TableShape {
+    keys: serde_field_names::<CheckSection>,
+    children: &[],
+};
+/// The whole file. The retired `[server]` / `[client]` sections are absent on
+/// purpose: validation refuses them, so their keys are not worth checking.
+static ROOT_SHAPE: TableShape = TableShape {
+    keys: known_sections,
+    children: &[
+        ("package", ChildShape::Table(&PACKAGE_SHAPE)),
+        ("library", ChildShape::Table(&LIBRARY_SHAPE)),
+        ("project", ChildShape::Table(&PROJECT_SHAPE)),
+        ("build", ChildShape::Table(&BUILD_SHAPE)),
+        ("fmt", ChildShape::Table(&FMT_SHAPE)),
+        ("macro", ChildShape::Table(&MACRO_SHAPE)),
+        ("lints", ChildShape::Table(&LINTS_SHAPE)),
+        ("check", ChildShape::Table(&CHECK_SHAPE)),
+        ("entry", ChildShape::MapOf(&ENTRY_SHAPE)),
+    ],
+};
+
+/// Every closed-key table of the manifest below the top level, as
+/// `(header pattern, keys)`: the pattern spelled the way the language
+/// server's listing spells it — `package`, `library.layer.*`, `entry.*`,
+/// `build.hook`, `package.dependencies.*` — where `*` is a name the user
+/// chooses. This is the set the listing and the editor's JSON schema are
+/// pinned against (`vilan-lsp`'s `manifest_completion` tests), which is what
+/// keeps those two from drifting from the structs (N215).
+pub fn known_tables() -> Vec<(String, &'static [&'static str])> {
+    fn walk(shape: &TableShape, prefix: &str, tables: &mut Vec<(String, &'static [&'static str])>) {
+        for (key, child) in shape.children {
+            let path = if prefix.is_empty() {
+                key.to_string()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            let (path, child) = match child {
+                ChildShape::Table(child) | ChildShape::ArrayOf(child) => (path, *child),
+                ChildShape::MapOf(child) => (format!("{path}.*"), *child),
+            };
+            tables.push((path.clone(), (child.keys)()));
+            walk(child, &path, tables);
+        }
+    }
+    let mut tables = Vec::new();
+    walk(&ROOT_SHAPE, "", &mut tables);
+    tables
+}
+
+/// N215: a warning per key, at any depth, that the table holding it does not
+/// read — the forward-compatible half of a manifest (an older toolchain keeps
+/// reading a newer file) made audible, so a typo is not a silent no-op. Each
+/// names its table and the key, and the nearest known key when one is clearly
+/// close ([`crate::closest_name::closest_name`]).
+fn unknown_key_warnings(document: &toml::Table) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let sections = known_sections();
+    for key in document.keys() {
+        if sections.contains(&key.as_str()) {
+            continue;
+        }
+        let suggestable = sections
+            .iter()
+            .copied()
+            .filter(|section| !RETIRED_SECTIONS.contains(section));
+        warnings.push(format!(
+            "unknown `vilan.toml` key `{key}` (ignored){}",
+            did_you_mean(key, suggestable)
+        ));
+    }
+    check_children(&ROOT_SHAPE, document, "", &mut warnings);
+    warnings
+}
+
+/// `; did you mean `x`?`, or nothing when no known key is clearly close.
+fn did_you_mean<'a>(key: &str, known: impl IntoIterator<Item = &'a str>) -> String {
+    crate::closest_name::closest_name(key, known)
+        .map(|nearest| format!("; did you mean `{nearest}`?"))
+        .unwrap_or_default()
+}
+
+/// The unknown keys of one table (`label` names it in the message: `` `[package]` ``),
+/// then of the tables below it. `path` is its dotted header (`package`).
+fn check_table(
+    shape: &TableShape,
+    table: &toml::Table,
+    label: &str,
+    path: &str,
+    warnings: &mut Vec<String>,
+) {
+    let known = (shape.keys)();
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            warnings.push(format!(
+                "{label} has no key `{key}` (ignored){}",
+                did_you_mean(key, known.iter().copied())
+            ));
+        }
+    }
+    check_children(shape, table, path, warnings);
+}
+
+fn check_children(shape: &TableShape, table: &toml::Table, path: &str, warnings: &mut Vec<String>) {
+    for (key, child) in shape.children {
+        let Some(value) = table.get(*key) else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            key.to_string()
+        } else {
+            format!("{path}.{key}")
+        };
+        match child {
+            ChildShape::Table(child) => {
+                if let Some(inner) = value.as_table() {
+                    check_table(child, inner, &format!("`[{path}]`"), &path, warnings);
+                }
+            }
+            ChildShape::MapOf(child) => {
+                let Some(map) = value.as_table() else {
+                    continue;
+                };
+                for (name, entry) in map {
+                    if let Some(inner) = entry.as_table() {
+                        let path = format!("{path}.{name}");
+                        check_table(child, inner, &format!("`[{path}]`"), &path, warnings);
+                    }
+                }
+            }
+            ChildShape::ArrayOf(child) => {
+                let Some(array) = value.as_array() else {
+                    continue;
+                };
+                for (index, element) in array.iter().enumerate() {
+                    let Some(inner) = element.as_table() else {
+                        continue;
+                    };
+                    // An array element has no name of its own; a hook's
+                    // `name` is the one its author wrote, so it is the label.
+                    let label = match inner.get("name").and_then(toml::Value::as_str) {
+                        Some(name) => format!("`[[{path}]]` named `{name}`"),
+                        None => format!("`[[{path}]]` number {}", index + 1),
+                    };
+                    check_table(child, inner, &label, &path, warnings);
+                }
+            }
+        }
+    }
+}
 
 /// The `[lints]` section as written (E221): the warnings a package asks for
 /// that the compiler does not raise by default. Every key is optional and
@@ -217,6 +486,13 @@ pub struct Package {
     /// several node entries (A15's follow-up). `--entry` still overrides it.
     #[serde(rename = "default-entry")]
     pub default_entry: Option<String>,
+    /// Which emitter `vilan build` / `vilan run` use for this package when no
+    /// `--backend` flag says (F190): `"js"` (the default) or `"rust"`, the
+    /// native backend. The flag, when given, overrides it either way. It is a
+    /// fact about the PACKAGE, so a file of the package addressed by path
+    /// takes it too; a workspace leg never does — the native backend builds
+    /// one entry, and its refusal of a workspace names this key.
+    pub backend: Option<String>,
     /// The package's ambient scope — the module whose exports are in scope in
     /// every one of this package's files with no `import` (`prelude.md` §6).
     /// Absent means [`DEFAULT_PRELUDE`]. See [`PreludeDecl`].
@@ -403,50 +679,58 @@ pub struct EntrySection {
 #[serde(untagged)]
 pub enum Dependency {
     Version(String),
-    Detailed {
-        version: Option<String>,
-        registry: Option<String>,
-        path: Option<PathBuf>,
-        /// The repository URL of a git dependency.
-        git: Option<String>,
-        /// The tag it pins (exactly one of `tag` / `rev`).
-        tag: Option<String>,
-        /// The commit SHA it pins (exactly one of `tag` / `rev`).
-        rev: Option<String>,
-        /// Parsed only to reject it: a branch moves, so it cannot pin anything
-        /// (the error steers to `tag`/`rev`).
-        branch: Option<String>,
-        /// `project = true`: take this dependency's whole declaration from the
-        /// enclosing workspace root's `[project.dependencies]`. Opt-in, per
-        /// member, per dependency — never automatic (see [`enclosing_project`]).
-        project: Option<bool>,
-        /// `build-hooks = true` — **tier 2's opt-in** (`build-trust.md` §3,
-        /// specified by `build-hooks.md` §8's S2 under the owner's Q6 ruling
-        /// of 2026-08-28: tier 2's threshold is the git dependency, i.e. now).
-        ///
-        /// It grants this one dependency permission to run *its* `[build]`
-        /// hooks with your privileges. It satisfies §3's three properties by
-        /// construction: it is **per dependency** (there is no project-wide
-        /// spelling), it is **recorded in the manifest** (a word on the line a
-        /// reviewer already reads when a dependency changes, which a revert
-        /// undoes), and **absent means no**.
-        ///
-        /// It lives on the dependency's own declaration rather than in a
-        /// grant table of its own for two reasons that are properties, not
-        /// taste: you cannot grant what you do not declare, so no grant can
-        /// name a package that is not there; and removing the dependency
-        /// removes the grant, so a grant can never outlive its subject.
-        ///
-        /// **Nothing honors it yet, deliberately.** Every dependency hook is
-        /// refused in this slice, opted in or not; the point of shipping the
-        /// key now is that the syntax is fixed and reviewable *before*
-        /// anything can cross it, and a registry inherits a spelling that
-        /// already exists rather than minting one under pressure
-        /// (`build-hooks.md` §4.2). `false` is accepted and means exactly what
-        /// absence means — a considered "no" is worth being able to write down.
-        #[serde(rename = "build-hooks")]
-        build_hooks: Option<bool>,
-    },
+    Detailed(DependencyTable),
+}
+
+/// The table form of a dependency declaration (`{ path = "../common" }`, or a
+/// `[package.dependencies.<name>]` table). A struct of its own, rather than
+/// fields on [`Dependency::Detailed`], so its key set can be read off the
+/// derive like every other table's ([`table_shapes`], N215): an untagged
+/// enum's variant hides its fields from that reading.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DependencyTable {
+    pub version: Option<String>,
+    pub registry: Option<String>,
+    pub path: Option<PathBuf>,
+    /// The repository URL of a git dependency.
+    pub git: Option<String>,
+    /// The tag it pins (exactly one of `tag` / `rev`).
+    pub tag: Option<String>,
+    /// The commit SHA it pins (exactly one of `tag` / `rev`).
+    pub rev: Option<String>,
+    /// Parsed only to reject it: a branch moves, so it cannot pin anything
+    /// (the error steers to `tag`/`rev`).
+    pub branch: Option<String>,
+    /// `project = true`: take this dependency's whole declaration from the
+    /// enclosing workspace root's `[project.dependencies]`. Opt-in, per
+    /// member, per dependency — never automatic (see [`enclosing_project`]).
+    pub project: Option<bool>,
+    /// `build-hooks = true` — **tier 2's opt-in** (`build-trust.md` §3,
+    /// specified by `build-hooks.md` §8's S2 under the owner's Q6 ruling
+    /// of 2026-08-28: tier 2's threshold is the git dependency, i.e. now).
+    ///
+    /// It grants this one dependency permission to run *its* `[build]`
+    /// hooks with your privileges. It satisfies §3's three properties by
+    /// construction: it is **per dependency** (there is no project-wide
+    /// spelling), it is **recorded in the manifest** (a word on the line a
+    /// reviewer already reads when a dependency changes, which a revert
+    /// undoes), and **absent means no**.
+    ///
+    /// It lives on the dependency's own declaration rather than in a
+    /// grant table of its own for two reasons that are properties, not
+    /// taste: you cannot grant what you do not declare, so no grant can
+    /// name a package that is not there; and removing the dependency
+    /// removes the grant, so a grant can never outlive its subject.
+    ///
+    /// **Nothing honors it yet, deliberately.** Every dependency hook is
+    /// refused in this slice, opted in or not; the point of shipping the
+    /// key now is that the syntax is fixed and reviewable *before*
+    /// anything can cross it, and a registry inherits a spelling that
+    /// already exists rather than minting one under pressure
+    /// (`build-hooks.md` §4.2). `false` is accepted and means exactly what
+    /// absence means — a considered "no" is worth being able to write down.
+    #[serde(rename = "build-hooks")]
+    pub build_hooks: Option<bool>,
 }
 
 /// What a dependency resolves against — the four kinds [`Dependency::source`]
@@ -497,9 +781,9 @@ impl Dependency {
     /// The local path, if this is a path dependency.
     pub fn path(&self) -> Option<&Path> {
         match self {
-            Dependency::Detailed {
+            Dependency::Detailed(DependencyTable {
                 path: Some(path), ..
-            } => Some(path),
+            }) => Some(path),
             _ => None,
         }
     }
@@ -510,10 +794,10 @@ impl Dependency {
     pub fn grants_build_hooks(&self) -> bool {
         matches!(
             self,
-            Dependency::Detailed {
+            Dependency::Detailed(DependencyTable {
                 build_hooks: Some(true),
                 ..
-            }
+            })
         )
     }
 
@@ -524,7 +808,7 @@ impl Dependency {
     /// The messages name the mistake and the fix; the caller prefixes them with
     /// the dependency's name (the manifest keys are per-dependency).
     pub fn source(&self) -> Result<DependencySource<'_>, String> {
-        let Dependency::Detailed {
+        let Dependency::Detailed(DependencyTable {
             version,
             registry,
             path,
@@ -534,7 +818,7 @@ impl Dependency {
             branch,
             project,
             build_hooks,
-        } = self
+        }) = self
         else {
             // A bare version string.
             return Ok(DependencySource::Registry);
@@ -790,6 +1074,14 @@ impl Package {
     /// The resolved ambient scope (`prelude.md` §6.2).
     pub fn prelude(&self) -> PreludeSpec {
         prelude_spec(self.prelude.as_ref())
+    }
+
+    /// The declared backend, if any (validated by [`Manifest::validate`]).
+    /// `None` is "the package does not say", which the CLI reads as `js`.
+    pub fn resolved_backend(&self) -> Option<Backend> {
+        self.backend
+            .as_deref()
+            .and_then(|name| Backend::parse(name).ok())
     }
 }
 
@@ -1199,16 +1491,12 @@ impl Manifest {
         // for an observed failure — the pins below are guards.
         let text = crate::util::strip_bom(text);
         let manifest: Manifest = toml::from_str(text).map_err(|error| error.to_string())?;
-        // Unknown top-level keys are ignored (forward-compat), but worth flagging
-        // so a typo doesn't silently do nothing. A second, untyped parse keeps the
-        // typed deserialize free of a catch-all field.
+        // Unknown keys are ignored (forward-compat), but worth flagging so a
+        // typo doesn't silently do nothing — at the top level and inside every
+        // closed table (N215). A second, untyped parse keeps the typed
+        // deserialize free of a catch-all field.
         let table: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
-        let warnings = table
-            .keys()
-            .filter(|key| !KNOWN_SECTIONS.contains(&key.as_str()))
-            .map(|key| format!("unknown `vilan.toml` key `{key}` (ignored)"))
-            .collect();
-        Ok((manifest, warnings))
+        Ok((manifest, unknown_key_warnings(&table)))
     }
 
     /// The declared generated root (`build-hooks.md` §12), relative to this
@@ -1353,6 +1641,11 @@ impl Manifest {
             && let Err(error) = Platform::parse(target)
         {
             errors.push(format!("invalid `[package] target`: {error}"));
+        }
+        if let Some(backend) = &package.backend
+            && let Err(error) = Backend::parse(backend)
+        {
+            errors.push(format!("invalid `[package] backend`: {error}"));
         }
         if let Some(generated) = &package.generated {
             errors.extend(generated_root_problem(
@@ -2539,7 +2832,7 @@ mod tests {
 
     /// A `{ path = "…" }` declaration, built directly (no TOML round-trip).
     fn path_dependency(path: &str) -> Dependency {
-        Dependency::Detailed {
+        Dependency::Detailed(DependencyTable {
             version: None,
             registry: None,
             path: Some(PathBuf::from(path)),
@@ -2549,7 +2842,7 @@ mod tests {
             branch: None,
             project: None,
             build_hooks: None,
-        }
+        })
     }
 
     /// The single dependency of a `[package]` manifest whose `[package.dependencies]`
@@ -5405,16 +5698,418 @@ mod tests {
         // HMR instrumentation is never a `vilan.toml` setting (A13 S2a): it is set
         // only by an HMR-active `run --watch`. An `hmr` key under `[build]` is
         // ignored exactly like any unknown build key — it never turns on the
-        // `BuildOptions.hmr` flag.
-        let manifest = parse("[package]\nname = \"x\"\n[build]\nhmr = true\n");
+        // `BuildOptions.hmr` flag — and, like any unknown build key since N215,
+        // it is warned about.
+        let (manifest, warnings) =
+            Manifest::parse("[package]\nname = \"x\"\n[build]\nhmr = true\n").unwrap();
         let options = manifest.build_options().unwrap();
         assert!(!options.hmr, "a `[build] hmr` key must not set the flag");
+        assert_eq!(warnings, ["`[build]` has no key `hmr` (ignored)"]);
     }
 
     #[test]
     fn unknown_top_level_key_warns() {
         let (_, warnings) = Manifest::parse("[package]\nname = \"x\"\n[wat]\nk = 1\n").unwrap();
-        assert!(warnings.iter().any(|w| w.contains("wat")));
+        // A far miss: the table is named, nothing is guessed at — and the
+        // unknown section's own keys are not walked (it has no known keys).
+        assert_eq!(warnings, ["unknown `vilan.toml` key `wat` (ignored)"]);
+    }
+
+    // ── N215: an unknown key inside a manifest table is reported ──
+
+    /// The warnings `text` parses with (it must parse).
+    fn warnings_of(text: &str) -> Vec<String> {
+        let (_, warnings) = Manifest::parse(text).expect("the manifest parses");
+        warnings
+    }
+
+    #[test]
+    fn a_top_level_near_miss_suggests_the_section() {
+        assert_eq!(
+            warnings_of("[packge]\nname = \"x\"\n"),
+            ["unknown `vilan.toml` key `packge` (ignored); did you mean `package`?"]
+        );
+    }
+
+    #[test]
+    fn a_top_level_near_miss_is_never_steered_to_a_retired_section() {
+        // `clinet` is a transposition from the retired `client`, which
+        // validation refuses outright: offering it would steer into an error.
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\n[clinet]\nk = 1\n"),
+            ["unknown `vilan.toml` key `clinet` (ignored)"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_package_key_warns_with_the_near_miss() {
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\ndefualt-entry = \"server\"\n"),
+            ["`[package]` has no key `defualt-entry` (ignored); did you mean `default-entry`?"]
+        );
+    }
+
+    #[test]
+    fn a_far_miss_names_the_key_and_suggests_nothing() {
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\nwindowing = true\n"),
+            ["`[package]` has no key `windowing` (ignored)"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_library_key_warns() {
+        assert_eq!(
+            warnings_of("[library]\nname = \"x\"\nrooot = \"src\"\n"),
+            ["`[library]` has no key `rooot` (ignored); did you mean `root`?"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_library_layer_key_warns_and_the_layer_name_is_the_users() {
+        // `browser` is the user's layer NAME (never checked); `platforms` is a
+        // key of the layer's table.
+        assert_eq!(
+            warnings_of(
+                "[library]\nname = \"x\"\n\n[library.layer.browser]\nplatforms = [\"browser\"]\n"
+            ),
+            [
+                "`[library.layer.browser]` has no key `platforms` (ignored); did you mean \
+                 `platform`?"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_project_key_warns() {
+        assert_eq!(
+            warnings_of("[project]\npackages = []\nmembers = [\"a\"]\n"),
+            ["`[project]` has no key `members` (ignored)"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_entry_key_warns_naming_the_entry() {
+        assert_eq!(
+            warnings_of(
+                "[package]\nname = \"x\"\n\n[entry.server]\ntarget = \"node\"\nsplitt = true\n"
+            ),
+            ["`[entry.server]` has no key `splitt` (ignored); did you mean `split`?"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_build_key_warns() {
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\n[build]\npreset = \"debug\"\nindnet = true\n"),
+            ["`[build]` has no key `indnet` (ignored); did you mean `indent`?"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_build_hook_key_warns_naming_the_hook() {
+        assert_eq!(
+            warnings_of(
+                "[package]\nname = \"x\"\n\n[[build.hook]]\nname = \"icons\"\nrun = \"gen\"\n\
+                 ouputs = [\"out\"]\n\n[[build.hook]]\nrun = \"other\"\ninput = [\"in\"]\n"
+            ),
+            [
+                "`[[build.hook]]` named `icons` has no key `ouputs` (ignored); did you mean \
+                 `outputs`?",
+                "`[[build.hook]]` number 2 has no key `input` (ignored); did you mean `inputs`?",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_fmt_key_warns() {
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\n[fmt]\nwrap_comment = true\n"),
+            ["`[fmt]` has no key `wrap_comment` (ignored); did you mean `wrap_comments`?"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_macro_key_warns() {
+        assert_eq!(
+            warnings_of("[package]\nname = \"x\"\n[macro]\nfuell = 10\n"),
+            ["`[macro]` has no key `fuell` (ignored); did you mean `fuel`?"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_dependency_key_warns_in_every_dependency_table_and_form() {
+        // Inline, and as a table of its own; under each of the three sections
+        // that declare dependencies.
+        assert_eq!(
+            warnings_of(
+                "[package]\nname = \"x\"\n\n[package.dependencies]\n\
+                 shapes = { pth = \"../shapes\" }\n\n\
+                 [package.dependencies.lucide]\npath = \"../lucide\"\nbuild_hooks = true\n"
+            ),
+            [
+                "`[package.dependencies.lucide]` has no key `build_hooks` (ignored); did you mean \
+                 `build-hooks`?",
+                "`[package.dependencies.shapes]` has no key `pth` (ignored); did you mean `path`?",
+            ]
+        );
+        assert_eq!(
+            warnings_of(
+                "[library]\nname = \"x\"\n\n[library.dependencies]\n\
+                 shapes = { path = \"../shapes\", tags = \"v1\" }\n"
+            ),
+            ["`[library.dependencies.shapes]` has no key `tags` (ignored); did you mean `tag`?"]
+        );
+        assert_eq!(
+            warnings_of(
+                "[project]\npackages = []\n\n[project.dependencies]\n\
+                 shapes = { path = \"shapes\", revision = \"abc1234\" }\n"
+            ),
+            ["`[project.dependencies.shapes]` has no key `revision` (ignored)"]
+        );
+    }
+
+    #[test]
+    fn the_users_own_names_are_never_checked() {
+        // Dependency names (bare version strings among them), entry names and
+        // layer names are the user's to choose: none of them is a key.
+        assert_eq!(
+            warnings_of(
+                "[package]\nname = \"x\"\n\n[package.dependencies]\n\
+                 anything_at_all = { path = \"../a\" }\nversioned = \"1.2\"\n\n\
+                 [entry.whatever_i_like]\ntarget = \"node\"\n\n\
+                 [entry.another]\ntarget = \"browser\"\n"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            warnings_of(
+                "[library]\nname = \"x\"\n\n[library.layer.my_layer]\nplatform = [\"node\"]\n"
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_closed_sections_still_refuse_an_unknown_key() {
+        // `[lints]` and `[check]` were `deny_unknown_fields` before N215 and
+        // stay errors: a lint that does not exist is a mistake to fix, not a
+        // forward-compatible key.
+        for text in [
+            "[package]\nname = \"x\"\n[lints]\ninternal_uses = \"warn\"\n",
+            "[package]\nname = \"x\"\n[check]\nautos = \"all\"\n",
+        ] {
+            assert!(Manifest::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_table_lists_the_keys_its_struct_reads() {
+        // The field-name reader is the one source of the known keys; this is
+        // its sanity check against a hand-written expectation for two tables
+        // (renames applied, a nested-table key included).
+        let tables = known_tables();
+        let keys_of = |pattern: &str| {
+            tables
+                .iter()
+                .find(|(path, _)| path == pattern)
+                .unwrap_or_else(|| panic!("no table `{pattern}`"))
+                .1
+        };
+        assert_eq!(
+            keys_of("fmt"),
+            ["wrap_comments", "comment_width"].as_slice()
+        );
+        assert!(keys_of("package").contains(&"default-entry"));
+        assert!(keys_of("package").contains(&"dependencies"));
+        assert!(keys_of("package").contains(&"backend"));
+        assert!(keys_of("build").contains(&"hook"));
+        assert!(keys_of("package.dependencies.*").contains(&"build-hooks"));
+        assert_eq!(
+            known_sections(),
+            [
+                "package", "library", "project", "build", "fmt", "macro", "lints", "check",
+                "entry", "server", "client"
+            ]
+            .as_slice()
+        );
+    }
+
+    /// The editor's JSON schema, parsed.
+    fn editor_schema() -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../editors/vscode/schemas/vilan-toml.schema.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        serde_json::from_str(&text).expect("the schema is valid JSON")
+    }
+
+    /// The schema node describing the table at `pattern` (`library.layer.*`,
+    /// `build.hook`, `package.dependencies.*`): `*` steps into
+    /// `additionalProperties`, a name into `properties`, and a `$ref`, an
+    /// array's `items` and a `oneOf`'s table alternative are seen through.
+    fn schema_table<'schema>(
+        schema: &'schema serde_json::Value,
+        pattern: &str,
+    ) -> &'schema serde_json::Value {
+        let resolve = |mut node: &'schema serde_json::Value| loop {
+            if let Some(reference) = node.get("$ref").and_then(|r| r.as_str()) {
+                let name = reference.trim_start_matches("#/definitions/");
+                node = &schema["definitions"][name];
+            } else if let Some(items) = node.get("items") {
+                node = items;
+            } else if let Some(alternatives) = node.get("oneOf").and_then(|o| o.as_array()) {
+                node = alternatives
+                    .iter()
+                    .find(|alternative| {
+                        alternative.get("type").and_then(|t| t.as_str()) != Some("string")
+                    })
+                    .expect("a table alternative");
+            } else {
+                return node;
+            }
+        };
+        let mut node = schema;
+        for segment in pattern.split('.') {
+            node = resolve(if segment == "*" {
+                &node["additionalProperties"]
+            } else {
+                &node["properties"][segment]
+            });
+        }
+        node
+    }
+
+    /// N215's anti-drift pin, from the editor's side: every table the editor's
+    /// JSON schema describes lists exactly the keys its struct reads, and every
+    /// key the schema lists is accepted without a warning. (`vilan-lsp`'s
+    /// `manifest_completion` tests hold the server's listing to the same
+    /// [`known_tables`], so the struct, the listing and the schema are one set.)
+    #[test]
+    fn the_editor_schema_lists_exactly_the_keys_the_manifest_reads() {
+        let schema = editor_schema();
+        let mut sections: Vec<String> = schema["properties"]
+            .as_object()
+            .expect("top-level properties")
+            .keys()
+            .cloned()
+            .collect();
+        sections.sort();
+        let mut known: Vec<String> = known_sections()
+            .iter()
+            .filter(|section| !RETIRED_SECTIONS.contains(section))
+            .map(|section| section.to_string())
+            .collect();
+        known.sort();
+        assert_eq!(sections, known, "the top-level sections differ");
+        for (pattern, keys) in known_tables() {
+            let node = schema_table(&schema, &pattern);
+            let mut listed: Vec<String> = node["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("the schema describes no `[{pattern}]`"))
+                .keys()
+                .cloned()
+                .collect();
+            listed.sort();
+            let mut read: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+            read.sort();
+            assert_eq!(
+                listed, read,
+                "`[{pattern}]` differs between the schema and the struct"
+            );
+            // And each is accepted without a warning, through the walk itself:
+            // a document holding the key at that table's place.
+            for key in listed {
+                assert_eq!(
+                    unknown_key_warnings(&document_with_key_at(&pattern, &key)),
+                    Vec::<String>::new(),
+                    "`{key}` in `[{pattern}]`"
+                );
+            }
+        }
+    }
+
+    /// A document whose only key is `key`, in the table at `pattern` (a `*`
+    /// segment becomes a name of the user's; an array-of-tables segment, read
+    /// off the shape tree, holds one table).
+    fn document_with_key_at(pattern: &str, key: &str) -> toml::Table {
+        let segments: Vec<&str> = pattern.split('.').collect();
+        let mut is_array = Vec::new();
+        let mut shape = &ROOT_SHAPE;
+        while is_array.len() < segments.len() {
+            let segment = segments[is_array.len()];
+            let (_, child) = shape
+                .children
+                .iter()
+                .find(|(name, _)| *name == segment)
+                .unwrap_or_else(|| panic!("no table `{segment}` in `{pattern}`"));
+            shape = match child {
+                ChildShape::Table(child) => {
+                    is_array.push(false);
+                    child
+                }
+                ChildShape::ArrayOf(child) => {
+                    is_array.push(true);
+                    child
+                }
+                ChildShape::MapOf(child) => {
+                    is_array.extend([false, false]);
+                    child
+                }
+            };
+        }
+        let mut leaf = toml::Table::new();
+        leaf.insert(key.to_string(), toml::Value::Boolean(true));
+        let mut value = toml::Value::Table(leaf);
+        for (segment, array) in segments.iter().zip(is_array).rev() {
+            if array {
+                value = toml::Value::Array(vec![value]);
+            }
+            let name = if *segment == "*" {
+                "some_name"
+            } else {
+                segment
+            };
+            let mut outer = toml::Table::new();
+            outer.insert(name.to_string(), value);
+            value = toml::Value::Table(outer);
+        }
+        match value {
+            toml::Value::Table(document) => document,
+            _ => unreachable!("the outermost value is a table"),
+        }
+    }
+
+    // ── F190: `[package] backend` ──
+
+    #[test]
+    fn package_backend_absent_is_undeclared() {
+        let manifest = parse("[package]\nname = \"x\"\n");
+        assert_eq!(manifest.package.unwrap().resolved_backend(), None);
+    }
+
+    #[test]
+    fn package_backend_names_either_backend() {
+        for (written, backend) in [("rust", Backend::Rust), ("js", Backend::Js)] {
+            let manifest = parse(&format!(
+                "[package]\nname = \"x\"\nbackend = \"{written}\"\n"
+            ));
+            assert!(manifest.validate().is_empty(), "{written}");
+            assert_eq!(
+                manifest.package.unwrap().resolved_backend(),
+                Some(backend),
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_backend_is_an_error_naming_the_two_that_exist() {
+        let manifest = parse("[package]\nname = \"x\"\nbackend = \"native\"\n");
+        assert_eq!(
+            manifest.validate(),
+            ["invalid `[package] backend`: unknown backend `native` (expected `js` or `rust`)"]
+        );
     }
 
     #[test]

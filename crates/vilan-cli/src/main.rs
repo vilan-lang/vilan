@@ -511,7 +511,7 @@ fn run_cli() -> ExitCode {
             rerun_hooks,
             explain,
             source_maps,
-        } => match effective_backend(backend.as_deref()) {
+        } => match effective_backend(backend.as_deref(), file.as_deref()) {
             Err(message) => report_error(&message),
             // `--stdout` prints a bundle, not a build: it writes no output
             // directory at all, and its one stream is the JavaScript. There
@@ -537,7 +537,7 @@ fn run_cli() -> ExitCode {
                         file.clone(),
                         stdout,
                         platform.clone(),
-                        backend,
+                        &backend,
                         debug,
                         rerun_hooks,
                         watch_state.as_mut(),
@@ -553,7 +553,7 @@ fn run_cli() -> ExitCode {
             watch,
             fix,
             explain_cost,
-        } => match effective_backend(backend.as_deref()) {
+        } => match effective_backend(backend.as_deref(), file.as_deref()) {
             _ if explain_cost == Some(0) => {
                 report_error("--explain-cost takes a count of at least 1")
             }
@@ -588,23 +588,30 @@ fn run_cli() -> ExitCode {
             backend,
             inspect,
             inspect_brk,
-        } => match effective_backend(backend.as_deref()) {
+        } => match effective_backend(backend.as_deref(), file.as_deref()) {
             Err(message) => report_error::<ExitCode>(&message),
-            Ok(Backend::Rust) if inspect.is_some() || inspect_brk.is_some() => {
-                report_error::<ExitCode>(concat!(
-                    "`--inspect` starts node's inspector, and `--backend rust` runs no node: ",
-                    "debug the native binary with lldb or gdb (CodeLLDB in VS Code)."
+            Ok(chosen)
+                if chosen.backend == Backend::Rust
+                    && (inspect.is_some() || inspect_brk.is_some()) =>
+            {
+                report_error::<ExitCode>(&format!(
+                    "`--inspect` starts node's inspector, and {} runs no node: \
+                     debug the native binary with lldb or gdb (CodeLLDB in VS Code).",
+                    chosen.native_request()
                 ))
             }
             // `--watch` is the JS dev loop — HMR, a swapped bundle, a restarted
             // node process. None of it exists natively yet (the round would be a
             // full `cargo build`), so the combination is refused rather than
             // silently taking the JS path.
-            Ok(Backend::Rust) if watch => report_error::<ExitCode>(concat!(
-                "`--backend rust` has no `--watch` yet: the native round is a full ",
-                "`cargo build`, and the dev loop's swap is the JS backend's. ",
-                "Re-run `vilan run --backend rust` after an edit."
-            )),
+            Ok(chosen) if chosen.backend == Backend::Rust && watch => {
+                report_error::<ExitCode>(&format!(
+                    "{} has no `--watch` yet: the native round is a full `cargo build`, \
+                     and the dev loop's swap is the JS backend's. Re-run `vilan run` after an \
+                     edit.",
+                    chosen.native_request()
+                ))
+            }
             Ok(backend) => {
                 let inspect = Inspect::from_flags(inspect, inspect_brk);
                 if inspect.is_some() {
@@ -613,7 +620,7 @@ fn run_cli() -> ExitCode {
                 if watch {
                     run_watch(file, args, no_hmr, hmr_port, entry, inspect)
                 } else {
-                    run_once(file, &args, entry.as_deref(), backend, inspect.as_ref())
+                    run_once(file, &args, entry.as_deref(), &backend, inspect.as_ref())
                 }
             }
         },
@@ -890,7 +897,7 @@ fn build_once(
     file: Option<PathBuf>,
     stdout: bool,
     platform: Option<String>,
-    backend: Backend,
+    chosen: &ChosenBackend,
     debug: bool,
     rerun_hooks: bool,
     // `Some` only under `--watch` (backlog M22): what the previous round
@@ -901,6 +908,7 @@ fn build_once(
     // `--watch` explains itself, and a round must not inherit the previous
     // one's outputs.
     explain::begin();
+    let backend = chosen.backend;
     with_project(file, |project| {
         if let Err(outcome) = run_build_hooks(&project, rerun_hooks) {
             return outcome;
@@ -924,14 +932,35 @@ fn build_once(
             // are a browser bundle and a node server, and the native backend
             // has neither. Refused rather than silently building the JS legs
             // and calling it a native build.
-            Project::Workspace { .. } => report_error(concat!(
-                "`--backend rust` builds ONE entry, not a workspace: a workspace's legs are a ",
-                "browser bundle and a process server, and the native backend has neither yet. ",
-                "Point it at a `.vl` file."
-            )),
+            Project::Workspace { .. } => report_error(&native_workspace_refusal(chosen, true)),
             Project::Library { name, .. } => not_buildable_library(&name),
         }
     })
+}
+
+/// The native backend's refusal of a workspace (a `[project]`, or a package
+/// with `[entry.<name>]` sections): its legs are a browser bundle and a
+/// process server, and the native backend has neither. `building` picks the
+/// command's verb (`build` / `run`). When the request came from a manifest
+/// (F190), the way out names the flag that overrides it.
+fn native_workspace_refusal(chosen: &ChosenBackend, building: bool) -> String {
+    let native = chosen.native_request();
+    let head = if building {
+        format!("{native} builds ONE entry, not a workspace: a workspace's legs are a ")
+    } else {
+        format!("{native} runs ONE entry, not a workspace: a workspace's legs are a ")
+    };
+    let way_out = match chosen.source {
+        BackendSource::Manifest(_) => {
+            "Point it at a `.vl` file, or pass `--backend js` to build the workspace's legs as \
+             JavaScript."
+        }
+        BackendSource::Default | BackendSource::Flag => "Point it at a `.vl` file.",
+    };
+    format!(
+        "{head}browser bundle and a process server, and the native backend has neither yet. \
+         {way_out}"
+    )
 }
 
 /// Runs the project's build hooks before it is built (A9), reporting and
@@ -1118,9 +1147,10 @@ fn run_once(
     file: Option<PathBuf>,
     args: &[String],
     entry: Option<&str>,
-    backend: Backend,
+    chosen: &ChosenBackend,
     inspect: Option<&Inspect>,
 ) -> ExitCode {
+    let backend = chosen.backend;
     with_project(file, |project| {
         // `--rerun-hooks` is a `vilan build` flag: `run` is the dev loop, where
         // the whole point of the staleness gate is that an expensive hook stops
@@ -1150,12 +1180,9 @@ fn run_once(
             } if backend == Backend::Js => {
                 run_workspace(&root, &members, args, entry, &default_entry, inspect)
             }
-            Project::Workspace { .. } => report_error::<RoundOutcome>(concat!(
-                "`--backend rust` runs ONE entry, not a workspace: a workspace's legs are a ",
-                "browser bundle and a process server, and the native backend has neither yet. ",
-                "Point it at a `.vl` file."
-            ))
-            .into(),
+            Project::Workspace { .. } => {
+                report_error::<RoundOutcome>(&native_workspace_refusal(chosen, false)).into()
+            }
             Project::Library { name, .. } => not_buildable_library(&name).into(),
         }
     })
@@ -2620,16 +2647,107 @@ fn effective_platform(flag: Option<&str>, package: Option<Platform>) -> Result<P
     }
 }
 
-/// Validates a `--backend` flag value (`js` / `rust`) and answers which emitter
-/// runs. `rust` is F1's native backend (slice S1a): `build` writes a cargo
-/// project and builds it, `run` runs the binary it produced. An unknown name is
-/// rejected at the CLI boundary rather than silently ignored.
-fn effective_backend(flag: Option<&str>) -> Result<Backend, String> {
-    match flag {
-        Some(name) => Backend::parse(name)
-            .ok_or_else(|| format!("unknown backend `{name}` (expected `js` or `rust`)")),
-        None => Ok(Backend::default()),
+/// The backend a command compiles with, and who chose it (F190) — so a refusal
+/// can name the setting the user actually wrote rather than a flag they never
+/// typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChosenBackend {
+    backend: Backend,
+    source: BackendSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BackendSource {
+    /// Nobody said: the JavaScript default.
+    Default,
+    /// `--backend <name>`.
+    Flag,
+    /// `[package] backend = "<name>"` in this manifest.
+    Manifest(PathBuf),
+}
+
+impl ChosenBackend {
+    /// How the user asked for the native backend, as a refusal quotes it:
+    /// "`--backend rust`", or "`backend = "rust"` (in <path>)".
+    fn native_request(&self) -> String {
+        match &self.source {
+            BackendSource::Manifest(path) => {
+                format!("`backend = \"rust\"` (in {})", path.display())
+            }
+            BackendSource::Default | BackendSource::Flag => "`--backend rust`".to_string(),
+        }
     }
+}
+
+/// Which emitter runs: a `--backend` flag (`js` / `rust`) when given — it
+/// overrides the manifest either way — else the addressed package's
+/// `[package] backend` (F190), else JavaScript. `rust` is F1's native backend
+/// (slice S1a): `build` writes a cargo project and builds it, `run` runs the
+/// binary it produced. An unknown flag value is rejected at the CLI boundary
+/// rather than silently ignored; an unknown manifest value is the manifest's
+/// validation error, reported when the project resolves.
+fn effective_backend(flag: Option<&str>, path: Option<&Path>) -> Result<ChosenBackend, String> {
+    if let Some(name) = flag {
+        return Backend::parse(name).map(|backend| ChosenBackend {
+            backend,
+            source: BackendSource::Flag,
+        });
+    }
+    Ok(match declared_backend(path) {
+        Some((backend, manifest)) => ChosenBackend {
+            backend,
+            source: BackendSource::Manifest(manifest),
+        },
+        None => ChosenBackend {
+            backend: Backend::default(),
+            source: BackendSource::Default,
+        },
+    })
+}
+
+/// The backend the project a command addresses declares, with the manifest
+/// that declares it — found the way [`resolve_project`] finds the project: an
+/// explicit directory's own `vilan.toml`, the package that owns an explicit
+/// file, or the enclosing project of the working directory. A bare file with
+/// no manifest above it declares nothing.
+///
+/// A `[project]` workspace declares no backend of its own; it answers `rust`
+/// when a MEMBER declares it, so that building the workspace is refused by
+/// name (the native backend builds one entry) rather than quietly building
+/// that member as JavaScript. `--backend js` overrides that like any other.
+///
+/// Read quietly and forgivingly: a manifest that does not read or validate
+/// declares nothing here, and the project's own resolution, which follows,
+/// reports it.
+fn declared_backend(path: Option<&Path>) -> Option<(Backend, PathBuf)> {
+    let directory = match path {
+        Some(path) if path.is_dir() => path.to_path_buf(),
+        Some(file) => file.parent().and_then(find_project_root)?,
+        None => find_project_root(&env::current_dir().ok()?)?,
+    };
+    let (manifest, _warnings) = read_manifest_quietly(&directory).ok()?;
+    if let Some(package) = &manifest.package {
+        return package
+            .resolved_backend()
+            .map(|backend| (backend, directory.join("vilan.toml")));
+    }
+    // A file addressed under a workspace root has no package to take one from.
+    if path.is_some_and(|path| !path.is_dir()) {
+        return None;
+    }
+    manifest
+        .project
+        .as_ref()?
+        .packages
+        .iter()
+        .find_map(|member| {
+            let member = directory.join(member);
+            let (member_manifest, _warnings) = read_manifest_quietly(&member).ok()?;
+            match member_manifest.package?.resolved_backend()? {
+                Backend::Rust => Some((Backend::Rust, member.join("vilan.toml"))),
+                Backend::Js => None,
+            }
+        })
 }
 
 /// A package's source root from a bare entry file (no manifest): the entry's
@@ -4395,12 +4513,14 @@ fn is_package_module(pkg_root: &Path, manifest: &Manifest, file: &Path) -> bool 
 /// `directory`.
 fn read_manifest(directory: &Path) -> Result<Manifest, String> {
     let (manifest, warnings) = read_manifest_quietly(directory)?;
+    // The file first: a warning may end in a question (N215's "did you mean
+    // `default-entry`?"), which a trailing "in <path>" would follow oddly.
     for warning in &warnings {
         eprintln!(
-            "{} {} in {}",
+            "{} {}: {}",
             paint::warning_prefix(),
-            warning,
-            directory.join("vilan.toml").display()
+            directory.join("vilan.toml").display(),
+            warning
         );
     }
     Ok(manifest)

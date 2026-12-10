@@ -10,9 +10,11 @@ not builds its window from [`std::ui`](ui.md)'s elements, laid out for it. The
 [native guide](../guide/native.md#a-gpu-drawn-window) walks through a whole
 program.
 
-**Native only.** A GPU window is part of a `--backend rust` build. The
-JavaScript build refuses a program that reaches this module, naming it; `vilan
-check` accepts one, because a check is the same for both backends. It is a
+**Native only.** A GPU window is part of a native build: `vilan run --backend
+rust .`, or a plain `vilan run .` in a package whose `vilan.toml` sets
+`backend = "rust"` under `[package]`. The JavaScript build refuses a program
+that reaches this module, naming it; `vilan check` accepts one, because a check
+is the same for both backends. It is a
 process module, so a browser build that reaches it is refused at the platform
 check. What is plain vilan — lengths, geometry, colours, the builders — runs
 anywhere; the refusal is by reach, at the first call that needs the GPU or the

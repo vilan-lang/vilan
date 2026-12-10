@@ -9465,6 +9465,13 @@ fn gfx_p1_the_javascript_build_refuses_gfx_by_the_modules_name() {
         "which only the native backend builds: a GPU window is drawn by a renderer linked into \
          a native binary, and a JavaScript build has none",
     );
+    // F190: the way out names the manifest setting beside the flag, so a
+    // package that always builds natively can say so once.
+    assert_fails_with(
+        &gfx_p1_program(GFX_P1_OPEN),
+        "and a JavaScript build has none. Build it with `vilan build --backend rust`, or set \
+         `backend = \"rust\"` under `[package]` in `vilan.toml`",
+    );
 }
 
 /// Shaping text is a `std::gfx` host call too: reaching it alone is refused.

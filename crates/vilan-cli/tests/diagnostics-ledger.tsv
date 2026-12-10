@@ -524,9 +524,9 @@ row	flagship	key
 500	-	a view cannot escape its scope: this closure captures one, and `{callee}` keeps what it is handed past the call
 501	-	the `rust` backend does not emit {what} yet
 502	-	`--backend rust` does not split: route chunks are a browser artifact
-503	-	`--backend rust` builds ONE entry, not a workspace: a workspace's legs are a
-504	-	`--backend rust` runs ONE entry, not a workspace: a workspace's legs are a
-505	-	`--backend rust` has no `--watch` yet: the native round is a full
+503	-	{native} builds ONE entry, not a workspace: a workspace's legs are a
+504	-	{native} runs ONE entry, not a workspace: a workspace's legs are a
+505	-	{native} has no `--watch` yet: the native round is a full
 506	-	a `context` clause after an UN-PARENTHESIZED closure return type binds to the closure's own return type, which cannot carry one. Parenthesize the closure type to say which clause you mean: {...}
 507	-	{} is not available at expansion time
 508	-	output during evaluation (an inferred fold must be observably silent)
@@ -797,7 +797,7 @@ NEW	-	`::*` names every export of a module, and is written only as a RE-EXPORT �
 NEW	-	`{spelled}::*` re-exports a MODULE's names, and `{spelled}` is not a module: re-export the names it holds one by one
 NEW	-	`{name}` is a function, not a module: `{name}::{member}` looks `{member}` up in `{name}`, and a function has no members
 NEW	-	`[track_caller]` on `{trait}`'s `{member}`, which the compiler calls implicitly — {how} — with no argument list to pass a location through; drop the attribute
-NEW	-	this program reaches `{module}` (its `{symbol}`), which only the native backend builds: {why}. Build it with `vilan build --backend rust`
+NEW	-	this program reaches `{module}` (its `{symbol}`), which only the native backend builds: {why}. Build it with `vilan build --backend rust`, or set `backend = "rust"` under `[package]` in `vilan.toml`
 NEW	-	this program reaches both `std::window` and `std::gfx`, and each needs the main thread for its own window system's loop (a webview's, a GPU window's): one program opens one kind of window. Draw the page's content with `std::gfx`, or show it in `std::window`
 NEW	-	this program reaches `std::gfx`, and its `main` answers an exit code: the process exits the moment `main` returns, so no window loop would run. Declare `fun main()` with no return type, and end the program by closing its last window
 NEW	-	`{name}` is a hyphenated attribute, which only a web element takes: on `<{tag}>`, an attribute is a method of what `{tag}()` returns, and no method is named `{name}`
@@ -861,3 +861,4 @@ NEW	-	`Key::fields<{root}>()`: `{root}` is an enum, and a field family lists a s
 NEW	-	`Key::fields<Self>()`: inside the trait `{root}`, `Self` is whichever type implements it, and the type of its field family is not known while the trait's body is checked
 NEW	-	`Key::fields<{root}>()`: `{root}` has no fields a key can name
 NEW	-	`Key::fields<{root}>()`: `{root}` is a resource, and a key cannot reach into a resource's fields
+NEW	-	invalid `[package] backend`: {error}

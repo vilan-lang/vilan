@@ -157,6 +157,16 @@ the hook is watching. And `default-entry` names the entry `vilan run`
 should drive when a package has several. All are covered in
 [the dev loop](../guide/dev-loop.md).
 
+`backend` picks the emitter `vilan build` and `vilan run` use: `"js"`,
+the default, or `"rust"` for a package that is always a
+[native binary](../guide/native.md) — a GPU-drawn window, say. The
+`--backend` flag overrides it either way.
+
+A key the toolchain does not know — a typo, or one from a newer release —
+is ignored with a warning that names its table and, when one is close,
+the key you probably meant: `` `[package]` has no key `defualt-entry`
+(ignored); did you mean `default-entry`? ``.
+
 ## Workspaces
 
 A workspace groups several packages so they build together with one

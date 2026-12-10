@@ -2791,6 +2791,7 @@ const MIXED_BINARIES: &[&str] = &[
     "split",
     "serve_build",
     "parallel_build",
+    "workspace",
 ];
 
 /// The name substrings the filterset's `test(/watch|round/)` matches.

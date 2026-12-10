@@ -62,10 +62,11 @@ struct ProjectContext {
     /// F27 R1: per color, the KIND of fact that chose it — the one word the
     /// status line shows (`PlatformReason::kind`).
     platform_kinds: Vec<(BuildPlatform, &'static str)>,
-    /// Why the project didn't resolve, when it didn't (F5 S5). Everything below
-    /// still degrades exactly as it did — the difference is that the reason is
-    /// now published instead of swallowed.
-    manifest_problem: Option<ManifestProblem>,
+    /// Why the project didn't resolve, when it didn't (F5 S5), and the
+    /// manifest's own warnings — an unknown key in any of its tables (N215).
+    /// Everything below still degrades exactly as it did — the difference is
+    /// that the reasons are published instead of swallowed.
+    manifest_problems: Vec<ManifestProblem>,
     /// The directory of the `vilan.toml` this context resolved from — the
     /// package's identity for E124's clock, which is keyed per PACKAGE and not
     /// per file or per source root. `None` when no manifest was found.
@@ -92,7 +93,7 @@ impl ProjectContext {
             workspace: BuildWorkspace::default(),
             platform_reasons: Vec::new(),
             platform_kinds: Vec::new(),
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             manifest_dir: None,
             unloaded_by_entries: None,
             generated: false,
@@ -229,22 +230,33 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
     let Ok(contents) = std::fs::read_to_string(&manifest_path) else {
         return ProjectContext::none();
     };
-    let manifest = match Manifest::parse(&contents) {
-        Ok((manifest, _warnings)) => manifest,
+    let (manifest, warnings) = match Manifest::parse(&contents) {
+        Ok(parsed) => parsed,
         // A manifest that doesn't parse resolves nothing, and until F5 S5 said
         // nothing either — the file the user is editing just quietly lost its
         // package. The wording is the CLI's, so both surfaces agree.
         Err(error) => {
             return ProjectContext {
-                manifest_problem: Some(ManifestProblem {
+                manifest_problems: vec![ManifestProblem {
                     path: manifest_path.clone(),
                     message: format!("invalid {}: {error}", manifest_path.display()),
                     warning: false,
-                }),
+                }],
                 ..ProjectContext::none()
             };
         }
     };
+
+    // N215: the manifest's own warnings (an unknown key, in the CLI's words),
+    // published on `vilan.toml` beside whatever else the manifest says.
+    let mut manifest_problems: Vec<ManifestProblem> = warnings
+        .into_iter()
+        .map(|warning| ManifestProblem {
+            path: manifest_path.clone(),
+            message: warning,
+            warning: true,
+        })
+        .collect();
 
     // A package: root `pkg::` at its declared source root and resolve its
     // dependency workspace (best-effort — a resolution error degrades to no
@@ -296,7 +308,8 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
         let mut platforms = choices.into_iter().map(|choice| choice.platform);
         let platform = platforms.next();
         let shared_platforms: Vec<BuildPlatform> = platforms.collect();
-        let (mut workspace, manifest_problem) = resolve_dependencies(root, &manifest_path);
+        let (mut workspace, dependency_problem) = resolve_dependencies(root, &manifest_path);
+        manifest_problems.extend(dependency_problem);
         workspace.platform_reason = platform.and_then(|platform| {
             platform_reasons
                 .iter()
@@ -347,7 +360,7 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             workspace,
             platform_reasons,
             platform_kinds,
-            manifest_problem,
+            manifest_problems,
             manifest_dir: Some(vilan_core::util::canonical_path(root)),
             unloaded_by_entries,
             generated,
@@ -386,7 +399,8 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             .max_by_key(|layer| layer.root.as_os_str().len())
             .map(|layer| layer.root.clone())
             .unwrap_or(spec.base_root);
-        let (mut workspace, manifest_problem) = resolve_dependencies(root, &manifest_path);
+        let (mut workspace, dependency_problem) = resolve_dependencies(root, &manifest_path);
+        manifest_problems.extend(dependency_problem);
         workspace.generated_root = manifest
             .generated_root()
             .map(|generated| vilan_core::util::canonical_path(root.join(generated)));
@@ -399,7 +413,7 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             // above), so there is no colour to explain.
             platform_reasons: Vec::new(),
             platform_kinds: Vec::new(),
-            manifest_problem,
+            manifest_problems,
             // A `[library]` has no entries — validation refuses them outright —
             // so it has no union and gets NO top-level gray, workspace member
             // or not (`dead-code-paint.md` §4, determination 9). Every top-level
@@ -1017,9 +1031,10 @@ pub struct Document {
     /// rendered lines like ``requires the `@process` platform its file declares (via `…`)``
     /// — appended to the hover of any function that carries one.
     platform_requirements: Arc<HashMap<Id, String>>,
-    /// The `vilan.toml` failure behind this analysis, if any — published as one
-    /// diagnostic on the manifest itself (see [`ManifestProblem`]).
-    manifest_problem: Option<ManifestProblem>,
+    /// The `vilan.toml` failure behind this analysis, if any, and the
+    /// manifest's warnings — each published as a diagnostic on the manifest
+    /// itself (see [`ManifestProblem`]).
+    manifest_problems: Vec<ManifestProblem>,
     /// What the OTHER legs of a multi-entry package say about this file (E113):
     /// a module shared between a browser entry and a node one is compiled once
     /// per leg and must type-check under each, so the editor reports the union
@@ -1925,7 +1940,7 @@ impl Document {
             retained_tail: Vec::new(),
             retained_tail_start: usize::MAX,
             platform_requirements: Arc::default(),
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             shared_diagnostics: Vec::new(),
             import_roots: None,
             analysis_revision: 0,
@@ -2033,7 +2048,7 @@ impl Document {
             LeakSite::LspEntryText,
             text.len(),
         );
-        let manifest_problem = context.manifest_problem.take();
+        let manifest_problems = std::mem::take(&mut context.manifest_problems);
         let manifest_dir = context.manifest_dir.take();
         let unloaded_by_entries = context.unloaded_by_entries.take();
         let generated = context.generated;
@@ -2294,7 +2309,7 @@ impl Document {
             retained_tail: Vec::new(),
             retained_tail_start: usize::MAX,
             platform_requirements,
-            manifest_problem,
+            manifest_problems,
             shared_diagnostics,
             import_roots: Some(import_roots),
             analysis_revision: 0,
@@ -2617,7 +2632,7 @@ impl Document {
             platform_requirements: Arc::clone(&world.platform_requirements),
             // The entry's analysis owns the manifest's diagnostic and every
             // leg's; a view publishes neither.
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             shared_diagnostics: Vec::new(),
             import_roots: world.import_roots.clone(),
             analysis_revision: world.analysis_revision,
@@ -2824,7 +2839,8 @@ impl Document {
                 published.push(shared.clone());
             }
         }
-        // The manifest channel (F5 S5): ONE diagnostic, on `vilan.toml` itself
+        // The manifest channel (F5 S5): its diagnostics — the failure, and
+        // since N215 each unknown-key warning — on `vilan.toml` itself
         // — which is where the mistake is, and where the planner already knows
         // how to publish (it addresses every non-entry file the same way, open
         // or not). The span is the start of the file: the failure belongs to
@@ -2832,7 +2848,7 @@ impl Document {
         // TOML for spans, which this slice deliberately does not do. Two open
         // files in one broken package publish the identical diagnostic, and the
         // planner's union dedups it to one.
-        if let Some(problem) = &self.manifest_problem {
+        for problem in &self.manifest_problems {
             published.push(PublishedDiagnostic {
                 path: Some(problem.path.clone()),
                 span: Span::from(0..0),
@@ -3304,7 +3320,7 @@ impl Document {
             field_spans,
             reference_index,
             platform_requirements,
-            manifest_problem,
+            manifest_problems,
             shared_diagnostics,
             import_roots,
             analysis_revision,
@@ -3369,7 +3385,7 @@ impl Document {
         self.field_spans = field_spans;
         self.reference_index = reference_index;
         self.platform_requirements = platform_requirements;
-        self.manifest_problem = manifest_problem;
+        self.manifest_problems = manifest_problems;
         self.shared_diagnostics = shared_diagnostics;
         self.import_roots = import_roots;
         self.analysis_revision = analysis_revision;
@@ -15751,8 +15767,9 @@ pub(crate) mod tests {
     // ── the `vilan.toml` diagnostic channel (F5 S5; distribution.md §7's S4
     // residual: manifest failures were swallowed) ──
     //
-    // The whole channel is ONE diagnostic per analysis, addressed to the
-    // manifest, with the severity the failure deserves.
+    // The channel is the failure (one per analysis) and, since N215, each of
+    // the manifest's unknown-key warnings — addressed to the manifest, with
+    // the severity each deserves.
 
     /// The manifest diagnostic in `document`'s published set, if any: the one
     /// item attributed to a `vilan.toml`.
@@ -15867,6 +15884,53 @@ pub(crate) mod tests {
             item.message
         );
         assert!(item.message.contains("vilan build"), "{}", item.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N215: an unknown key in a manifest table is published on the manifest
+    /// as a WARNING, in the CLI's words — beside the failure, when the
+    /// manifest has one too, rather than instead of it.
+    #[test]
+    fn an_unknown_manifest_key_publishes_a_warning_on_the_manifest() {
+        let (dir, document) = analyze_workspace(&[
+            ("src/main.vl", "fun main() {}\n"),
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\ndefualt-entry = \"server\"\n\
+                 [package.dependencies]\nshapes = { path = \"../missing\" }\n",
+            ),
+        ]);
+        let manifest_items: Vec<PublishedDiagnostic> = document
+            .published_diagnostics()
+            .into_iter()
+            .filter(|item| {
+                item.path
+                    .as_ref()
+                    .is_some_and(|path| path.ends_with("vilan.toml"))
+            })
+            .collect();
+        let warning = manifest_items
+            .iter()
+            .find(|item| item.message.contains("defualt-entry"))
+            .expect("the unknown key is published");
+        assert!(
+            warning.warning,
+            "an unknown key is a warning, never an error"
+        );
+        assert_eq!(
+            warning.message,
+            "`[package]` has no key `defualt-entry` (ignored); did you mean `default-entry`?"
+        );
+        assert!(
+            manifest_items
+                .iter()
+                .any(|item| !item.warning && item.message.contains("shapes")),
+            "the dependency failure is still published beside it: {:?}",
+            manifest_items
+                .iter()
+                .map(|item| &item.message)
+                .collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

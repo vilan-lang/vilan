@@ -142,7 +142,10 @@ dbg = "strip"    # dbg(x) is x and dbg_stack() nothing; "keep" prints in release
   module-level binding, `async`, any host binding — is refused by name
   rather than mis-compiled. [Native binaries](../guide/native.md) has the
   whole list. `vilan run --backend rust` runs the binary it built; it
-  takes no `--watch`.
+  takes no `--watch`. Without the flag, the package's own
+  `[package] backend = "js" | "rust"` decides (a package that is always
+  native writes `backend = "rust"` once); the flag, when given, overrides
+  it either way.
 
 Every build of a `browser` entry writes `<name>.chunks.json`, the leg's
 build manifest — what it emitted, for `std::build::build_of` to read. A

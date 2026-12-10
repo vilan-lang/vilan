@@ -1373,7 +1373,8 @@ fn native_only_refusal(symbol: &str, native_only: NativeOnly) -> Error {
         span: Span::default(),
         msg: format!(
             "this program reaches `{module}` (its `{symbol}`), which only the native backend \
-             builds: {why}. Build it with `vilan build --backend rust`"
+             builds: {why}. Build it with `vilan build --backend rust`, or set \
+             `backend = \"rust\"` under `[package]` in `vilan.toml`"
         ),
     }
 }

@@ -9,6 +9,27 @@ vilan build --backend rust hello.vl   # writes dist/native/hello/ and builds it
 vilan run   --backend rust hello.vl   # builds, then runs the binary
 ```
 
+A package that is always native — a window, a GPU-drawn UI — says so once, in
+its manifest, and then needs no flag:
+
+```toml
+[package]
+name = "counter"
+backend = "rust"   # "js" (the default) or "rust"
+```
+
+```sh
+vilan run .                    # the native binary
+vilan run --backend js .       # the flag overrides the manifest, either way
+```
+
+The key belongs to the package, so a file of the package addressed by path
+(`vilan run src/main.vl`) takes it too. It does not reach a workspace's legs:
+the native backend builds one entry, so a package with `[entry.<name>]`
+sections, or a workspace with a member that asks for it, is refused by name
+when built natively — point the command at a `.vl` file, or pass
+`--backend js`.
+
 The program is the same program. The point of the backend is that its output is
 a binary with no runtime host — no Node, no browser, no garbage collector — and
 the way that is kept honest is a differential: every program the backend accepts
@@ -184,7 +205,7 @@ main();
 ```
 
 ```sh
-vilan run --backend rust .
+vilan run .   # with `backend = "rust"` in vilan.toml, or: vilan run --backend rust .
 ```
 
 **Closing the window ends the program cleanly.** Closing the last window — by
@@ -192,9 +213,9 @@ hand or with `Window::close` — is the program's graceful stop, the one SIGTERM
 makes: the server stops accepting and drains, `main` returns, and the process
 exits with code 0. SIGTERM does the same with the window open.
 
-**Native only, by name.** `vilan build` (the JavaScript backend) refuses a
-program that reaches `std::window`, saying so; `vilan check` accepts it, since
-a check is the same for both backends.
+**Native only, by name.** The JavaScript backend refuses a program that
+reaches `std::window`, saying so and naming both ways to ask for the native
+one; `vilan check` accepts it, since a check is the same for both backends.
 
 **What happens underneath.** A window system wants the process's main thread
 — macOS refuses any other, and GTK and Windows bind a window to the thread
@@ -309,7 +330,7 @@ main();
 ```
 
 ```sh
-vilan run --backend rust .
+vilan run .   # with `backend = "rust"` in vilan.toml, or: vilan run --backend rust .
 ```
 
 **Frames on demand.** Nothing draws on a timer. A frame is drawn when the window
@@ -325,8 +346,10 @@ after that turn, and closing the last window is the graceful stop SIGTERM makes
 — servers drain, `main` returns, exit code 0. A failure in a callback is the
 program's failure, exit code 1.
 
-**Native only, by name.** `vilan build` (the JavaScript backend) refuses a
-program that reaches `std::gfx`, saying so; `vilan check` accepts it.
+**Native only, by name.** The JavaScript backend refuses a program that
+reaches `std::gfx`, saying so and naming both ways to ask for the native one
+(`--backend rust`, or `backend = "rust"` under `[package]`); `vilan check`
+accepts it.
 
 **What happens underneath.** The window system's loop (`winit`) owns the
 process's main thread, and the program runs ON THAT THREAD, inside it: the
