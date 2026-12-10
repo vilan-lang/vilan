@@ -8048,7 +8048,7 @@ fn compile_to_js(
                     trace: Vec::new(),
                     note: None,
                     span: vilan_core::span::Span::new((), 0..0),
-                    msg: "`--backend rust` does not split: route chunks are a browser artifact"
+                    msg: "the `rust` backend does not split: route chunks are a browser artifact"
                         .to_string(),
                 }),
                 Some((leg, sink)) => {

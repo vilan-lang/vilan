@@ -523,7 +523,7 @@ row	flagship	key
 499	-	`{module}::{leaf}` is exported only into `{scope}`, and this path reaches it from outside. The spelling that says so is a marked import: `import {module}::{{ #{leaf} }};`, and then `{leaf}` on its own
 500	-	a view cannot escape its scope: this closure captures one, and `{callee}` keeps what it is handed past the call
 501	-	the `rust` backend does not emit {what} yet
-502	-	`--backend rust` does not split: route chunks are a browser artifact
+502	-	the `rust` backend does not split: route chunks are a browser artifact
 503	-	{native} builds ONE entry, not a workspace: a workspace's legs are a
 504	-	{native} runs ONE entry, not a workspace: a workspace's legs are a
 505	-	{native} has no `--watch` yet: the native round is a full

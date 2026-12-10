@@ -685,7 +685,7 @@ pub enum Dependency {
 /// The table form of a dependency declaration (`{ path = "../common" }`, or a
 /// `[package.dependencies.<name>]` table). A struct of its own, rather than
 /// fields on [`Dependency::Detailed`], so its key set can be read off the
-/// derive like every other table's ([`table_shapes`], N215): an untagged
+/// derive like every other table's ([`known_tables`], N215): an untagged
 /// enum's variant hides its fields from that reading.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DependencyTable {
