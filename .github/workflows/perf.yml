@@ -88,7 +88,15 @@ jobs:
   macos:
     # §6.3's class M: a common dev machine's CPU time on the generated app.
     # Wall and CPU both, never budgeted.
-    runs-on: macos-14
+    #
+    # `macos-latest`, as release.yml's builds ask for, and not a pinned image:
+    # the pinned `macos-14` stopped being offered on 2026-11-06 ("The
+    # configuration 'macos-14-arm64-us-default' is not supported"), the job was
+    # never given a runner, and every scheduled run read "cancelled" for five
+    # weeks with the counts job green beside it. The figures are informational,
+    # so the image may move under them; the time file names the machine it ran
+    # on, which is what lets two nights be compared.
+    runs-on: macos-latest
     continue-on-error: true
     timeout-minutes: 60
     env:
@@ -105,7 +113,11 @@ jobs:
           python3 scripts/perf_genapp.py target/perf-gate/genapp
           cd target/perf-gate/genapp
           ../../release/vilan check . > /dev/null 2>&1 || true
-          for run in 1 2 3; do /usr/bin/time -p ../../release/vilan check . > /dev/null; done 2>&1 | tee ../macos-time.txt
+          {
+            sw_vers -productVersion || true
+            sysctl -n machdep.cpu.brand_string || true
+            for run in 1 2 3; do /usr/bin/time -p ../../release/vilan check . > /dev/null; done
+          } 2>&1 | tee ../macos-time.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

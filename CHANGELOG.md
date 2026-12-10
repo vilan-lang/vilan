@@ -23,6 +23,16 @@ written down.
 -->
 
 
+## Unreleased
+
+<!-- family: tooling -->
+**The lockfile moves `serde_json` 1.0.150 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, published after v0.57.0).** CI's `audit` leg went red on `next` with no commit of ours: a `RawValue` read from a map skipped validation, parsing a `Value` from deep input could overflow the stack, and a `bool` map key could produce an error message that is not UTF-8. In the toolchain `serde_json` is linked by `vilan-lsp` alone (with `lsp-types` and `tower-lsp`), which reads JSON from the editor that started it; `vilan-rt` and the programs Vilan builds do not link it. The notices are regenerated, which also corrects the versions they gave for the workspace's own crates.
+
+---
+
+<!-- family: tooling -->
+**The nightly `perf` workflow's macOS job asks for `macos-latest`: the pinned `macos-14` image was never given a runner, and every scheduled run since 2026-11-06 read "cancelled" with the counts job green beside it.** The job is informational (class M, never budgeted), so the image may move under it; its time file now begins with the OS version and the CPU it ran on, so two nights can be told apart (N209).
+
 ## v0.57.0 — 2026-12-04
 
 <!-- family: breaking -->
