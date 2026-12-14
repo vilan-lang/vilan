@@ -20533,6 +20533,297 @@ pub(crate) mod tests {
         }
     }
 
+    // --- E372: a `.` after a trait member that returns `Self` -------------
+    //
+    // The owner's report: in a `std::ui` builder chain, a `.` typed after
+    // `.padding(dp(4))` — mid-chain, the `.child(..)` continuation on the next
+    // line — offered none of `Row`'s members. Not a mid-chain fault: the dot
+    // at the END of the chain (`….child(page()).`) was as silent, and so was
+    // every `.` after a call to a TRAIT member declaring `Self` as its result
+    // (`Attributes::padding`, `Parent::child`). Completion typed such a call
+    // from the declaration alone, which reads the trait's abstract self type
+    // and names no struct; the analyzer's own call typing specializes `Self`
+    // to the receiver, and completion now asks the signature the same
+    // question (`vilan_ide::analysis::returns_trait_self`).
+
+    /// The `std::ui` imports the E372 pins share — the owner's own set, less
+    /// what his program extended `Color` and `Border` with.
+    const E372_UI_PRELUDE: &str = "import std::gfx::{ Color, dp };\n\
+         import std::ui::kit::buttons::button;\n\
+         import std::ui::{ Row, hovered, row, style, text };\n";
+
+    fn e372_ui_completions(items: &str) -> Vec<String> {
+        completions_at_marker(&format!("{E372_UI_PRELUDE}{items}"), '~')
+    }
+
+    /// `Row`'s members: `padding` (`Attributes`), `child` (`Parent`) and
+    /// `gap` (`Flex`, which only rows and columns have — the receiver is the
+    /// ROW, not some other element).
+    fn assert_offers_row_members(labels: &[String], shape: &str) {
+        for member in ["padding", "child", "gap"] {
+            assert!(
+                labels.iter().any(|label| label == member),
+                "{shape}: `{member}` must be offered: {labels:?}"
+            );
+        }
+    }
+
+    /// The owner's `toolbar`, its `Border` and `Color::hex` extensions
+    /// replaced by std's own calls, with the cursor after `.padding(dp(4)).`
+    /// and the `.child(..)` continuation on the next line. `head` is the
+    /// function's signature line.
+    fn e372_owner_toolbar(head: &str) -> String {
+        format!(
+            "{head} {{\n\
+             \trow()\n\
+             \t\t.style(style().background(Color::white()))\n\
+             \t\t.padding(dp(4)).~\n\
+             \t\t.child(button(\"Search\", || {{\n\
+             \t\t\tlet _pressed = 1;\n\
+             \t\t}}).padding(dp(4)).style(style().radius(dp(4)).when(hovered(), |x| x.background(Color::white().faded(0.1)))))\n\
+             }}\n"
+        )
+    }
+
+    // E372, the owner's shape verbatim: mid-chain, the chain continuing on the
+    // next line, inside a `fun` whose return type is `auto`.
+    #[test]
+    fn e372_member_completion_mid_chain_continuing_on_the_next_line_in_an_auto_fun() {
+        let labels = e372_ui_completions(&e372_owner_toolbar("fun toolbar(): auto Row"));
+        assert_offers_row_members(&labels, "mid-chain, `auto Row`");
+    }
+
+    // E372: the same chain under a WRITTEN return type.
+    #[test]
+    fn e372_member_completion_mid_chain_in_a_fun_with_a_written_return_type() {
+        let labels = e372_ui_completions(&e372_owner_toolbar("fun toolbar(): Row"));
+        assert_offers_row_members(&labels, "mid-chain, written `Row`");
+    }
+
+    // E372: the continuation on the SAME line (`a.m().|.n()`).
+    #[test]
+    fn e372_member_completion_mid_chain_continuing_on_the_same_line() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\trow().padding(dp(4)).~.child(text())\n}\n",
+        );
+        assert_offers_row_members(&labels, "mid-chain, same line");
+    }
+
+    // E372: the receiver is a call whose ARGUMENT holds a closure — the
+    // owner's `.child(button("Search", || { … }))`.
+    #[test]
+    fn e372_member_completion_after_a_call_whose_argument_holds_a_closure() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \trow()\n\
+             \t\t.child(button(\"Search\", || {\n\
+             \t\t\tlet _pressed = 1;\n\
+             \t\t})).~\n\
+             \t\t.padding(dp(4))\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "after `.child(button(.., || {..}))`");
+    }
+
+    // E372: the receiver's method is GENERIC over a trait bound —
+    // `Parent::child<C: ChildSlot>(self, own content: C): Self`.
+    #[test]
+    fn e372_member_completion_after_a_method_generic_over_a_trait_bound() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \trow()\n\
+             \t\t.child(text()).~\n\
+             \t\t.child(text())\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "after `.child(text())`");
+    }
+
+    // E372's comparison case: the dot at the END of the chain, nothing after
+    // it — as silent as the mid-chain one before the fix.
+    #[test]
+    fn e372_member_completion_at_the_end_of_the_chain() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): auto Row {\n\
+             \trow()\n\
+             \t\t.padding(dp(4))\n\
+             \t\t.child(text()).~\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "end of the chain");
+    }
+
+    // E372: mid-chain inside a CLOSURE body.
+    #[test]
+    fn e372_member_completion_mid_chain_inside_a_closure_body() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \tlet build = || {\n\
+             \t\trow()\n\
+             \t\t\t.padding(dp(4)).~\n\
+             \t\t\t.child(text())\n\
+             \t};\n\
+             \tbuild()\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "inside a closure body");
+    }
+
+    /// E372 reduced to user types: a trait whose defaults return `Self` — one
+    /// plain, one generic over a bound, one with its result left to inference
+    /// — inherited by a struct with a field and an inherent method of its own.
+    const E372_USER_PRELUDE: &str = "trait Slot {}\n\
+         impl i32 with Slot {}\n\
+         trait Builder {\n\
+         \tfun pad(self): Self { self }\n\
+         \tfun add<C: Slot>(self, own content: C): Self { self }\n\
+         \tfun again(self) { self }\n\
+         }\n\
+         struct Panel { width: i32 }\n\
+         impl Panel { fun panel_only(self): i32 { self.width } }\n\
+         impl Panel with Builder {}\n";
+
+    /// The `Panel` members missing from `labels` — empty when the receiver's
+    /// own field, its inherent method and both trait defaults are offered.
+    fn missing_panel_members(labels: &[String]) -> Vec<&'static str> {
+        ["width", "panel_only", "pad", "add"]
+            .into_iter()
+            .filter(|member| !labels.iter().any(|label| label == member))
+            .collect()
+    }
+
+    fn assert_offers_panel_members(labels: &[String], shape: &str) {
+        let missing = missing_panel_members(labels);
+        assert!(
+            missing.is_empty(),
+            "{shape}: misses {missing:?}: {labels:?}"
+        );
+    }
+
+    /// Every case of a looped pin is checked before the pin fails, so a red
+    /// run names each case that is red rather than the first.
+    fn assert_each_offers_panel_members(cases: &[(&str, Vec<String>)]) {
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(shape, labels)| {
+                let missing = missing_panel_members(labels);
+                (!missing.is_empty()).then(|| format!("{shape:?} misses {missing:?}: {labels:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // E372 without `std::ui`: mid-chain after a plain `Self` default, and
+    // after one generic over a trait bound (the `.child(..)` shape).
+    #[test]
+    fn e372_member_completion_after_a_user_traits_self_returning_default() {
+        let cases: Vec<(&str, Vec<String>)> = [
+            "\tPanel { width = 1 }\n\t\t.pad().~\n\t\t.add(1)\n",
+            "\tPanel { width = 1 }\n\t\t.add(1).~\n\t\t.pad()\n",
+            "\tPanel { width = 1 }.pad().add(1).~\n",
+        ]
+        .into_iter()
+        .map(|chain| {
+            let source = format!("{E372_USER_PRELUDE}fun build(): Panel {{\n{chain}}}\n");
+            (chain, completions_at_marker(&source, '~'))
+        })
+        .collect();
+        assert_each_offers_panel_members(&cases);
+    }
+
+    // E372: a default whose `Self` result is INFERRED (no annotation, body
+    // `self`) — the declaration carries no return, the analyzer's memo does.
+    // Both arms: a named receiver is typed by the live token walk, a struct
+    // literal by the analyzed tree's call record.
+    #[test]
+    fn e372_member_completion_after_a_default_with_an_inferred_self_result() {
+        let cases: Vec<(&str, Vec<String>)> = [
+            "\tlet panel = Panel { width = 1 };\n\tpanel.again().~\n",
+            "\tPanel { width = 1 }.again().~\n",
+        ]
+        .into_iter()
+        .map(|body| {
+            let source = format!("{E372_USER_PRELUDE}fun build() {{\n{body}}}\n");
+            (body, completions_at_marker(&source, '~'))
+        })
+        .collect();
+        assert_each_offers_panel_members(&cases);
+    }
+
+    // E372, the LIVE arm: the chain typed SINCE the last analysis landed, so
+    // the analyzed tree has no call to read (E131's gate) and the answer is
+    // the live token walk's alone. Both a `std::ui` builder and the user-type
+    // reduction, each with a declared and an inferred `Self` result.
+    #[test]
+    fn e372_member_completion_after_a_self_default_typed_since_the_landing() {
+        let mut failures = Vec::new();
+        // The receiver's binding is in the landed analysis; the chain on it is
+        // what was typed since.
+        for (prelude, binding, live_body, members) in [
+            (
+                E372_UI_PRELUDE,
+                "\tlet built = row();\n",
+                "\tbuilt.padding(dp(4)).~\n",
+                &["padding", "child", "gap"][..],
+            ),
+            (
+                E372_UI_PRELUDE,
+                "\tlet built = row();\n",
+                "\tbuilt\n\t\t.child(text()).~\n\t\t.padding(dp(4));\n",
+                &["padding", "child", "gap"][..],
+            ),
+            (
+                E372_USER_PRELUDE,
+                "\tlet panel = Panel { width = 1 };\n",
+                "\tpanel.add(1).~\n",
+                &["width", "panel_only", "pad", "add"][..],
+            ),
+            (
+                E372_USER_PRELUDE,
+                "\tlet panel = Panel { width = 1 };\n",
+                "\tpanel.again().~\n",
+                &["width", "panel_only", "pad", "add"][..],
+            ),
+        ] {
+            let base = format!("{prelude}fun build() {{\n{binding}\tlet _n = 1;\n}}\n");
+            let live = format!("{prelude}fun build() {{\n{binding}{live_body}}}\n");
+            let offset = live.find('~').expect("the live body needs a `~` cursor");
+            let mut document = Document::analyze(&base, &std_root(), Path::new("test.vl"));
+            document.set_text(&live.replace('~', ""));
+            let labels: Vec<String> = document
+                .completion(offset)
+                .into_iter()
+                .map(|completion| completion.label)
+                .collect();
+            let missing: Vec<&str> = members
+                .iter()
+                .copied()
+                .filter(|member| !labels.iter().any(|label| label == member))
+                .collect();
+            if !missing.is_empty() {
+                failures.push(format!(
+                    "{live_body:?} (stale) misses {missing:?}: {labels:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // E372, the ANALYZED arm: a block receiver is a shape the live token walk
+    // does not type, so the call inside it is typed through the analyzed
+    // tree's call record — the same `Self` question, its receiver the call's
+    // first argument.
+    #[test]
+    fn e372_member_completion_on_a_block_ending_in_a_self_returning_default() {
+        let labels = completions_at_marker(
+            &format!(
+                "{E372_USER_PRELUDE}fun build() {{\n\tlet panel = Panel {{ width = 1 }};\n\t{{ panel.pad() }}.~\n}}\n"
+            ),
+            '~',
+        );
+        assert_offers_panel_members(&labels, "after `{ panel.pad() }`");
+    }
+
     // (c) The same classifier failing the other way: inside a string body there
     // is no code position, so there is nothing to offer. Observed: the whole
     // scope, functions included.

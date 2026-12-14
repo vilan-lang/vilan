@@ -284,7 +284,10 @@ Where the cursor is decides what is offered.
   defaults** — `xs.iter().` offers the whole `Iterator` surface, not the one
   method `ListIterator`'s own `impl` block writes out, and a type that
   implements `Ord` offers `min`/`max`/`clamp` with the comparisons its
-  supertraits provide. A method **every type has** — one of a trait
+  supertraits provide. A default that returns `Self` returns the receiver's
+  own type, so after a builder link such as `row().padding(dp(4))` or
+  `.child(text())` the next `.` offers the row's members again. A method
+  **every type has** — one of a trait
   implemented for all types by a blanket `impl type T with …`, such as
   `bind` or `store_diff` — is offered the way an `[internal]` name is: only
   once three characters of it are typed, sorted last, with a detail naming

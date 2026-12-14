@@ -24,7 +24,8 @@ use vilan_core::type_::{Type, TypeId};
 use vilan_core::{PackageSpec, Platform as BuildPlatform, Span};
 
 use crate::analysis::{
-    Analysis, binding_type_id, call_parameter_names, nominal_type_id, signature_label,
+    Analysis, binding_type_id, call_parameter_names, nominal_type_id, returns_trait_self,
+    signature_label,
 };
 
 /// N115: the engine's own pins, driven without a protocol layer.
@@ -3417,10 +3418,22 @@ impl<'a, 'src> Analysis<'a, 'src> {
     /// The binding walk is the analyzer's own
     /// ([`vilan_core::impl_select::bind_subject`]), keyed by the constraint id
     /// both the subject's `Generic` and the return's carry (B366).
+    ///
+    /// And a trait member whose result is the trait's own `Self` (E372):
+    /// `Attributes::padding<V>(self, …): Self` on a `Row` is a `Row`, the
+    /// specialization the analyzer's own call typing performs. Reading the
+    /// declaration verbatim answered the trait's abstract self type, which
+    /// names no struct, so every `.` after a builder default went silent.
     fn receiver_grounded_result_type_id(&self, member: Id, receiver: TypeId) -> Option<TypeId> {
         let program = self.program;
         let target = self.function_target(member).unwrap_or(member);
         let declared = if let Some(function) = program.functions.get(&target) {
+            let declared = function
+                .return_type_id
+                .or_else(|| program.inferred_return_types.get(&target).copied())?;
+            if returns_trait_self(program, function, declared) {
+                return Some(receiver);
+            }
             function.return_type_id?
         } else {
             program.external_functions.get(&target)?.return_type_id
@@ -3529,7 +3542,8 @@ impl<'a, 'src> Analysis<'a, 'src> {
     /// [`Self::substituted_return_type_id`] (E130).
     fn call_result_type_id(&self, call_id: Id, depth: usize) -> Option<TypeId> {
         let program = self.program;
-        let subject_id = program.function_calls.get(&call_id)?.subject_id;
+        let call = program.function_calls.get(&call_id)?;
+        let subject_id = call.subject_id;
         // The callee is reached as a bare reference to its declaration.
         let callee_id = match program.entity_map.get(&subject_id) {
             Some(Expr::Local(binding))
@@ -3538,6 +3552,16 @@ impl<'a, 'src> Analysis<'a, 'src> {
             _ => subject_id,
         };
         if let Some(function) = program.functions.get(&callee_id) {
+            // A trait member returning its trait's `Self` returns the
+            // RECEIVER's type (E372) — the call's first argument, the
+            // analyzer's own reading of the same signature.
+            if let Some(declared) = function
+                .return_type_id
+                .or_else(|| program.inferred_return_types.get(&callee_id).copied())
+                && returns_trait_self(program, function, declared)
+            {
+                return self.expression_type_id(*call.argument_ids.first()?, depth + 1);
+            }
             if let Some(return_type_id) = function.return_type_id {
                 return Some(self.substituted_return_type_id(call_id, return_type_id));
             }
