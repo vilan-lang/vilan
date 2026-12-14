@@ -25,6 +25,11 @@ written down.
 
 ## Unreleased
 
+<!-- family: fix -->
+**Literals that meet only each other take their default together: `c then 0.5 else 1`, `if c { 1 } else { 0.5 }`, `match c { true => 0.5, false => 1 }` and `[1, 0.5]` are `f64`, in either order (B788).** Each was refused ("`if` arms have mismatched types: expected f64, but got i32 instead", or the list's element mismatch), as an argument to an `f64` parameter, as an unannotated `let`, as a returned value and in a closure body alike, while `0.5 + 1`, `[0.5, 1]` and `let x: f64 = c then 0.5 else 1` were accepted. With no context to type them, the arms of an `if` or `match` and the elements of a list were defaulted one at a time, so the integer literal stood as an `i32` beside the float's `f64` and whichever came first decided the verdict; an expression of literals (`0.5 + 1`) already took `f64` as a whole. The arms and elements now take that same rule as one expression: `f64` as soon as any of them has a fraction, `i32` for integer literals alone. Only unsuffixed literals (with their negations and arithmetic) count: an `i32`-typed binding or a `1i32` beside `0.5` is still refused, as are `c then 0.5 else "x"` and no implicit conversion anywhere; a typed sibling (a `1.5f32`, an `n: u53`) still gives the literal its type. An `f32` parameter still makes the arms `f32`. Both backends; no golden moved.
+
+---
+
 <!-- family: tooling -->
 **The lockfile moves `serde_json` 1.0.150 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, published after v0.57.0).** CI's `audit` leg went red on `next` with no commit of ours: a `RawValue` read from a map skipped validation, parsing a `Value` from deep input could overflow the stack, and a `bool` map key could produce an error message that is not UTF-8. In the toolchain `serde_json` is linked by `vilan-lsp` alone (with `lsp-types` and `tower-lsp`), which reads JSON from the editor that started it; `vilan-rt` and the programs Vilan builds do not link it. The notices are regenerated, which also corrects the versions they gave for the workspace's own crates.
 

@@ -51546,7 +51546,10 @@ impl<'src> Analyzer<'src> {
                                     .is_some()
                                     .then_some(sibling)
                             }
-                            None => None,
+                            // B788: every element a literal — the elements
+                            // take their default together (`[1, 0.5]` is a
+                            // `List<f64>`, as `[0.5, 1]` already was).
+                            None => self.literal_siblings_default(&item_ids),
                         }
                     }
                     None => None,
@@ -64429,12 +64432,32 @@ impl<'src> Analyzer<'src> {
     /// WHOLE where no context states a type: `f64` as soon as one of its
     /// literals has a fraction (`1 / 4.0` is float division, `0.25`), and
     /// nothing otherwise (each integer literal's own default, `i32`, stands).
+    /// One expression is the one-sibling case of
+    /// [`Self::literal_siblings_default`], so the rule is stated once.
     fn fractional_literal_default(&self, expr_id: Id) -> Option<Type> {
-        let mut shape = LiteralShape::default();
-        (self.literal_numeric_shape(expr_id, false, &mut shape)
-            && shape.saw_literal
-            && shape.fractional)
-            .then(|| self.primitive_struct_type("f64"))
+        self.literal_siblings_default(&[expr_id])
+    }
+
+    /// B788 — the default SIBLING expressions of unsuffixed literals take
+    /// together where none of them has a type of its own and no context
+    /// states one: the arms of an `if`/`match`, the elements of a list
+    /// literal. They are one expression of literals split into places, so
+    /// they take [`Self::fractional_literal_default`]'s rule as one — `f64`
+    /// as soon as any of them has a fraction — and the order they are
+    /// written in cannot decide it. An empty list has no literal and no
+    /// default. `None` when one is not a literal shape
+    /// (its own type is the peer, the callers' business) or none has a
+    /// fraction (each integer literal's own default, `i32`, stands).
+    fn literal_siblings_default(&self, sibling_ids: &[Id]) -> Option<Type> {
+        let mut fractional = false;
+        for sibling_id in sibling_ids {
+            let mut shape = LiteralShape::default();
+            if !(self.literal_numeric_shape(*sibling_id, false, &mut shape) && shape.saw_literal) {
+                return None;
+            }
+            fractional |= shape.fractional;
+        }
+        fractional.then(|| self.primitive_struct_type("f64"))
     }
 
     /// B602 — whether an operand beside a FLOAT takes the float's type
@@ -69649,26 +69672,39 @@ impl<'src> Analyzer<'src> {
     /// arm. The peer step B389 gives a stalled binding (`let m = 0; m = n`),
     /// at the arms.
     ///
-    /// `Ok(None)` when no arm is literal-shaped, none is typed, or the typed
-    /// arms are not numeric (the arms' own rule reports whatever follows —
-    /// two literal arms keep their default); `Err` while a typed arm is still
+    /// B788 — where EVERY arm is literal-shaped there is no sibling to take a
+    /// type from, and the arms are one expression of literals split across
+    /// branches: they take B389's default for such an expression TOGETHER
+    /// (`fractional_literal_default`), `f64` as soon as one arm has a
+    /// fraction. `c then 0.5 else 1` is the `if` form of `0.5 + 1` and
+    /// `[0.5, 1]`; defaulted arm by arm, its `1` stood as an `i32` against
+    /// the `0.5`'s `f64` and the arms were refused as mismatched, in whichever
+    /// order they were written. Integer arms alone keep each literal's own
+    /// default, `i32`.
+    ///
+    /// `Ok(None)` when no arm is literal-shaped, the arms are integer
+    /// literals alone, or the typed arms are not numeric (the arms' own rule
+    /// reports whatever follows); `Err` while a typed arm is still
     /// unresolved, which the caller defers on. The FIRST typed arm answers:
     /// two typed arms that disagree are the arms' mismatch to report, not
     /// this step's to choose between.
     fn literal_arm_peer_type(&mut self, bodies: &[(Vec<Id>, Id)]) -> Result<Option<Type>, ()> {
-        let mut literal_arms = false;
+        let mut literal_arms = Vec::new();
         let mut typed_arms = Vec::new();
         for (statements, body_id) in bodies {
             if self.block_diverges(statements, *body_id) {
                 continue;
             }
             match self.is_unsuffixed_numeric(*body_id) {
-                true => literal_arms = true,
+                true => literal_arms.push(*body_id),
                 false => typed_arms.push(*body_id),
             }
         }
-        if !literal_arms || typed_arms.is_empty() {
+        if literal_arms.is_empty() {
             return Ok(None);
+        }
+        if typed_arms.is_empty() {
+            return Ok(self.literal_siblings_default(&literal_arms));
         }
         for body_id in typed_arms {
             let arm_type = self.infer_type(body_id, &Type::Unknown, &HashMap::default());
