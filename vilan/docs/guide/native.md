@@ -340,6 +340,12 @@ when the count does. An idle window costs no CPU and no GPU time. Text is
 shaped into a `TextLayout` once, when it changes, and drawn in every frame that
 shows it.
 
+**The window's own options** — no title bar or border, not resizable, a
+smallest and largest size, a position or centred, out of the taskbar — are more
+calls on the builder, and an open window can change them, move and be dragged
+by the pointer where the program says: `std::gfx`'s
+[Window options](../std/gfx.md#window-options) has them and where each applies.
+
 **Closing the window ends the program cleanly**, as a desktop window's does:
 the close button's request arrives as `Event::CloseRequested`, the window closes
 after that turn, and closing the last window is the graceful stop SIGTERM makes

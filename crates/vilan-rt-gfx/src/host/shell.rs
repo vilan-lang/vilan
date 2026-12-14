@@ -56,6 +56,7 @@ use winit::window::{Window, WindowId};
 
 use super::access::{self, WindowAccess};
 use super::input::{RawEvent, enqueue};
+use super::options::{self, Placement, WindowOptions};
 use super::{HostWake, STATE, TEXT_SCALE, report, with_text};
 use crate::units::Units;
 use crate::window::{FrameOutcome, WindowRenderer};
@@ -262,17 +263,24 @@ impl Shell<'_> {
     /// Makes every window the program asked for since the last settle, and
     /// leaves each answer for its source to deliver.
     fn make_windows(&mut self, event_loop: &ActiveEventLoop) {
-        let asked: Vec<(u32, String, (f64, f64))> = STATE.with(|state| {
+        let asked: Vec<(u32, String, (f64, f64), WindowOptions)> = STATE.with(|state| {
             state
                 .borrow()
                 .windows
                 .iter()
                 .filter(|(_, slot)| slot.window.is_none() && slot.answer.is_none())
-                .map(|(id, slot)| (*id, slot.title.clone(), slot.requested))
+                .map(|(id, slot)| {
+                    (
+                        *id,
+                        slot.title.clone(),
+                        slot.requested,
+                        slot.options.clone(),
+                    )
+                })
                 .collect()
         });
-        for (id, title, (width, height)) in asked {
-            let made = make_window(event_loop, &title, width, height, id, &self.proxy);
+        for (id, title, size, window_options) in asked {
+            let made = make_window(event_loop, &title, size, &window_options, id, &self.proxy);
             STATE.with(|state| {
                 let mut state = state.borrow_mut();
                 let Some(slot) = state.windows.get_mut(&id) else {
@@ -280,7 +288,7 @@ impl Shell<'_> {
                 };
                 match made {
                     Ok((renderer, access)) => {
-                        report::window_ready(id, &renderer);
+                        report::window_ready(id, &renderer, &window_options);
                         let window = Arc::clone(renderer.window());
                         self.access.insert(id, access);
                         let size = renderer.size();
@@ -402,21 +410,32 @@ impl Shell<'_> {
 /// xvfb proof saw a frame drawing what the frame before it showed in 5 runs
 /// of 8 (an extra redraw from the window system, its cause not traced);
 /// made after the window is shown, in none of 8.
+///
+/// The options (F198, `options.rs`) are the window system's attributes, but
+/// for `centered`: the window is centred while still hidden, on the monitor
+/// it was made on, by its outer size as the window system knows it then.
+/// (On X11 a window manager adds its frame only when the window is shown, so
+/// there the frame is not counted; under xvfb there is no frame to count.)
 fn make_window(
     event_loop: &ActiveEventLoop,
     title: &str,
-    width: f64,
-    height: f64,
+    (width, height): (f64, f64),
+    window_options: &WindowOptions,
     id: u32,
     proxy: &EventLoopProxy<HostWake>,
 ) -> Result<(WindowRenderer, WindowAccess), String> {
-    let attributes = Window::default_attributes()
-        .with_visible(false)
-        .with_title(title)
-        .with_inner_size(LogicalSize::new(width, height));
+    let attributes = window_options.attributes(
+        Window::default_attributes()
+            .with_visible(false)
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(width, height)),
+    );
     let window = event_loop
         .create_window(attributes)
         .map_err(|error| format!("cannot open a window: {error}"))?;
+    if window_options.placement == Placement::Centered {
+        options::center(&window, event_loop.primary_monitor());
+    }
     let access = WindowAccess::new(event_loop, &window, id, proxy);
     window.set_visible(true);
     let renderer = WindowRenderer::new(event_loop, Arc::new(window))

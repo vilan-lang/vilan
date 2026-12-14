@@ -19,6 +19,7 @@ fn insert_window(id: u32) {
                 title: String::new(),
                 requested: (320.0, 200.0),
                 background: Color::WHITE,
+                options: options::WindowOptions::default(),
                 window: None,
                 answer: None,
                 resolve: None,
@@ -216,6 +217,99 @@ fn a_window_reports_the_size_it_asked_for_until_it_exists() {
 fn opening_without_the_window_system_answers_why() {
     let task = open(&str_new("t"), 100.0, 100.0, 1.0, 1.0, 1.0, 1.0);
     assert!(task.is_settled(), "the refusal is immediate");
+}
+
+/// F198: the options set before an open are taken by THAT open, at its call
+/// — before any window is made between turns — so two builders opening in
+/// one turn each get their own, and a refused open takes its options too.
+#[test]
+fn an_open_takes_the_options_set_before_it_at_its_call() {
+    use options::{Placement, which};
+    STATE.with(|state| state.borrow_mut().system = WindowSystem::Ready);
+    open_option(which::DECORATIONS, 0.0, 0.0);
+    open_option(which::POSITION, 30.0, 40.0);
+    let _first = open(&str_new("first"), 320.0, 200.0, 1.0, 1.0, 1.0, 1.0);
+    open_option(which::CENTERED, 0.0, 0.0);
+    open_option(which::MIN_SIZE, 100.0, 80.0);
+    let _second = open(&str_new("second"), 320.0, 200.0, 1.0, 1.0, 1.0, 1.0);
+    // Refused (a side under 1 dp), and its option goes with it.
+    open_option(which::RESIZABLE, 0.0, 0.0);
+    let refused = open(&str_new("refused"), 0.0, 200.0, 1.0, 1.0, 1.0, 1.0);
+    assert!(refused.is_settled(), "the refusal is immediate");
+    let _third = open(&str_new("third"), 320.0, 200.0, 1.0, 1.0, 1.0, 1.0);
+    let options: Vec<(String, options::WindowOptions)> = STATE.with(|state| {
+        state
+            .borrow()
+            .windows
+            .values()
+            .map(|slot| (slot.title.clone(), slot.options.clone()))
+            .collect()
+    });
+    let titled = |title: &str| {
+        options
+            .iter()
+            .find(|(name, _)| name == title)
+            .map(|(_, options)| options.clone())
+            .unwrap_or_else(|| panic!("no window {title:?} in {options:?}"))
+    };
+    let first = titled("first");
+    assert!(!first.decorations);
+    assert_eq!(first.placement, Placement::At(30.0, 40.0));
+    assert_eq!(first.min_size, None);
+    let second = titled("second");
+    assert!(second.decorations, "the first open's options were its own");
+    assert_eq!(second.placement, Placement::Centered);
+    assert_eq!(second.min_size, Some((100.0, 80.0)));
+    assert_eq!(
+        titled("third"),
+        options::WindowOptions::default(),
+        "the refused open took its option with it"
+    );
+}
+
+/// F198: an impossible option is an `Err` at once, like a size under 1 dp.
+#[test]
+fn an_impossible_option_refuses_the_open_at_once() {
+    STATE.with(|state| state.borrow_mut().system = WindowSystem::Ready);
+    open_option(options::which::MIN_SIZE, 400.0, 100.0);
+    open_option(options::which::MAX_SIZE, 300.0, 900.0);
+    let task = open(&str_new("t"), 320.0, 200.0, 1.0, 1.0, 1.0, 1.0);
+    assert!(task.is_settled(), "the refusal is immediate");
+    assert!(
+        STATE.with(|state| state.borrow().windows.is_empty()),
+        "no window was asked for"
+    );
+}
+
+/// F198: a closed window takes any change and does nothing; an index that is
+/// no change at all still fails the program.
+#[test]
+fn a_change_to_a_closed_window_does_nothing() {
+    assert_eq!(&*window_set(404, options::which::MIN_SIZE, 0.0, 0.0), "");
+    assert_eq!(&*window_set(404, options::which::START_DRAG, 0.0, 0.0), "");
+    set_title(404, &str_new("gone"));
+    assert_eq!(
+        window_number(404, 4),
+        0.0,
+        "a closed window's position is unknown"
+    );
+    assert!(std::panic::catch_unwind(|| window_set(404, 99, 0.0, 0.0)).is_err());
+    insert_window(9);
+    assert_eq!(
+        &*window_set(9, options::which::MAX_SIZE, 0.5, 10.0),
+        "cannot give a window a maximum size of 0.5 x 10 dp: both sides must be at least 1"
+    );
+    assert_eq!(&*window_set(9, options::which::MAX_SIZE, 640.0, 480.0), "");
+    assert_eq!(
+        with_window(9, |slot| slot.options.max_size).flatten(),
+        Some((640.0, 480.0)),
+        "kept for a window not made yet"
+    );
+    set_title(9, &str_new("renamed"));
+    assert_eq!(
+        with_window(9, |slot| slot.title.clone()).as_deref(),
+        Some("renamed")
+    );
 }
 
 // ------------------------------------------------------------- std::ui ---
