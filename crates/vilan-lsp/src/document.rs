@@ -11,7 +11,9 @@ use vilan_core::analyzer::{
     DERIVED_SOURCE, Expr, ExprIfBranch, KeyLiteralStep, Parameter, SourceId,
 };
 use vilan_core::cancel::CancelToken;
-use vilan_core::formatter::{ModuleRescue, STYLE_BREAKPOINT_WIDTHS, STYLE_CONDITION_METHODS};
+use vilan_core::formatter::{
+    ModuleRescue, STYLE_BREAKPOINT_WIDTHS, STYLE_CONDITION_METHODS, narrowed_edit,
+};
 use vilan_core::fx::{FxHashMap as HashMap, FxHashSet};
 use vilan_core::id::Id;
 use vilan_core::leak_tally::{LeakSite, Leaked};
@@ -5793,8 +5795,17 @@ impl Document {
 
     /// B570 S3: the focus file's `auto` diagnostics with their rewrites —
     /// the stale ERRORS and the unfilled WARNINGS — in analyzed coordinates,
-    /// and whether the file carries any OTHER error.
-    fn auto_rewrites(&self) -> (Vec<(Span, String, bool)>, bool) {
+    /// each with the imports its written type needs (B789), and whether the
+    /// file carries any OTHER error.
+    fn auto_rewrites(&self) -> (Vec<(Span, String, Vec<String>)>, bool) {
+        let rewrite_of = |span: Span, message: &str| {
+            let rewrite = vilan_core::analyzer::auto_annotation_rewrite(message)?;
+            let imports = vilan_core::analyzer::auto_annotation_imports(message)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            Some((span, rewrite.to_string(), imports))
+        };
         let mut rewrites = Vec::new();
         let mut other_errors = false;
         for (index, diagnostic) in self.diagnostics.iter().enumerate() {
@@ -5807,8 +5818,8 @@ impl Document {
             {
                 continue;
             }
-            match vilan_core::analyzer::auto_annotation_rewrite(&diagnostic.msg) {
-                Some(rewrite) => rewrites.push((diagnostic.span, rewrite.to_string(), true)),
+            match rewrite_of(diagnostic.span, &diagnostic.msg) {
+                Some(rewrite) => rewrites.push(rewrite),
                 None => other_errors = true,
             }
         }
@@ -5822,17 +5833,42 @@ impl Document {
             {
                 continue;
             }
-            if let Some(rewrite) = vilan_core::analyzer::auto_annotation_rewrite(&warning.msg) {
-                rewrites.push((warning.span, rewrite.to_string(), false));
-            }
+            rewrites.extend(rewrite_of(warning.span, &warning.msg));
         }
         (rewrites, other_errors)
     }
 
+    /// B789: `rewrites` as the edits that write them into the analyzed text —
+    /// every annotation, and every import they need where the import
+    /// organizer would put it (`edits_with_imports`). `None` when the imports
+    /// cannot be written; the rewrites that need one are then not offered.
+    fn auto_rewrite_edits(
+        &self,
+        rewrites: &[&(Span, String, Vec<String>)],
+    ) -> Option<Vec<(Span, String)>> {
+        let imports: Vec<&str> = rewrites
+            .iter()
+            .flat_map(|(_, _, imports)| imports.iter().map(String::as_str))
+            .collect();
+        let mut edits: Vec<(Span, String)> = rewrites
+            .iter()
+            .map(|(span, rewrite, _)| (*span, rewrite.clone()))
+            .collect();
+        edits.sort_by_key(|(span, _)| (span.start, span.end));
+        edits.dedup_by_key(|(span, _)| (span.start, span.end));
+        vilan_core::formatter::edits_with_imports(
+            self.analyzed_text(),
+            edits,
+            &imports,
+            vilan_core::formatter::FormatOptions::default(),
+        )
+    }
+
     /// B570 S3 (§4.3): the on-save action's edits — every stale or unfilled
-    /// `auto` in the file rewritten, from the analysis the editor already
-    /// holds. None while the file has any other error (a type filled from a
-    /// broken program is noise), and none while the buffer is ahead of it.
+    /// `auto` in the file rewritten, with the imports the written types need
+    /// (B789), from the analysis the editor already holds. None while the
+    /// file has any other error (a type filled from a broken program is
+    /// noise), and none while the buffer is ahead of it.
     pub fn auto_fix_all(&self) -> Vec<(Span, String)> {
         if self.is_stale() {
             return Vec::new();
@@ -5841,23 +5877,60 @@ impl Document {
         if other_errors {
             return Vec::new();
         }
-        let mut edits: Vec<(Span, String)> = rewrites
-            .into_iter()
-            .map(|(span, rewrite, _)| (span, rewrite))
-            .collect();
-        edits.sort_by_key(|(span, _)| (span.start, span.end));
-        edits.dedup_by_key(|(span, _)| (span.start, span.end));
-        edits
+        let all: Vec<_> = rewrites.iter().collect();
+        self.auto_rewrite_edits(&all)
+            .or_else(|| {
+                let bare: Vec<_> = rewrites
+                    .iter()
+                    .filter(|(_, _, imports)| imports.is_empty())
+                    .collect();
+                self.auto_rewrite_edits(&bare)
+            })
+            .unwrap_or_default()
+    }
+
+    /// B789: the quick fix a stale or unfilled `auto` at `range` carries when
+    /// its type needs an import — ONE action, the annotation and the import
+    /// together, in the LIVE buffer's coordinates (each edit carried as
+    /// [`Document::live_quickfixes`] carries one, and the fix dropped when an
+    /// edit since touched what it rewrites). The rewrites that need no import
+    /// are [`Self::auto_quickfixes`]' ordinary single-edit fixes.
+    pub fn live_auto_import_fixes(&self, range: Span) -> Vec<(String, Vec<(Span, String)>)> {
+        let trail = self.edit_trail();
+        let range = trail.back_span(range);
+        let (rewrites, _) = self.auto_rewrites();
+        let mut fixes = Vec::new();
+        for rewrite in &rewrites {
+            let (span, annotation, imports) = rewrite;
+            if imports.is_empty() || !spans_overlap(*span, range) {
+                continue;
+            }
+            let Some(edits) = self.auto_rewrite_edits(&[rewrite]) else {
+                continue;
+            };
+            let live: Option<Vec<(Span, String)>> = edits
+                .into_iter()
+                .map(|(span, text)| Some((trail.follow_untouched(span)?, text)))
+                .collect();
+            if let Some(live) = live {
+                fixes.push((
+                    format!("Write `{annotation}` and import `{}`", imports.join("`, `")),
+                    live,
+                ));
+            }
+        }
+        fixes
     }
 
     /// B570 S3: the quick fixes `auto` adds at `range` — the rewrite a stale
-    /// or unfilled one carries, and "Add `auto` type" on an unannotated
-    /// return or binding (its name).
+    /// or unfilled one carries (one whose type needs an import is
+    /// [`Self::live_auto_import_fixes`]'), and "Add `auto` type" on an
+    /// unannotated return or binding (its name).
     fn auto_quickfixes(&self, program: &Program, range: Span) -> Vec<QuickFix> {
         let mut fixes = Vec::new();
         let (rewrites, _) = self.auto_rewrites();
-        for (span, rewrite, _) in rewrites {
-            if spans_overlap(span, range) {
+        for (span, rewrite, imports) in rewrites {
+            if imports.is_empty() && spans_overlap(span, range) {
                 fixes.push(QuickFix {
                     title: format!("Write `{rewrite}`"),
                     span,
@@ -11456,45 +11529,6 @@ fn field_spans_of(program: &Program, focus: SourceId) -> Vec<(usize, usize, Id, 
     rows
 }
 
-/// Replaces the byte range `span` in `source` with `replacement`. The
-/// primitive [`Document::add_all_missing_imports_edit`] folds a SEQUENCE of
-/// `insert_import` edits through, each computed against the previous
-/// splice's result — so two new imports from the same not-yet-imported
-/// module land in one merged brace set, exactly as two separate manual
-/// add-imports would.
-/// The one edit that turns `before` into `after`, narrowed to the text that
-/// differs: their common prefix and suffix are trimmed (on character
-/// boundaries, and never overlapping), so an edit computed by rewriting the
-/// whole buffer still lands as a small one, and the client keeps the caret and
-/// the folds outside it.
-fn narrowed_edit(before: &str, after: &str) -> (Span, String) {
-    let mut prefix = before
-        .bytes()
-        .zip(after.bytes())
-        .take_while(|(left, right)| left == right)
-        .count();
-    while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let room = before.len().min(after.len()) - prefix;
-    let mut suffix = before
-        .bytes()
-        .rev()
-        .zip(after.bytes().rev())
-        .take(room)
-        .take_while(|(left, right)| left == right)
-        .count();
-    while !before.is_char_boundary(before.len() - suffix)
-        || !after.is_char_boundary(after.len() - suffix)
-    {
-        suffix -= 1;
-    }
-    (
-        Span::from(prefix..before.len() - suffix),
-        after[prefix..after.len() - suffix].to_string(),
-    )
-}
-
 #[cfg(test)]
 mod narrowed_edit_tests {
     use super::{narrowed_edit, splice};
@@ -11532,6 +11566,12 @@ mod narrowed_edit_tests {
     }
 }
 
+/// Replaces the byte range `span` in `source` with `replacement`. The
+/// primitive [`Document::add_all_missing_imports_edit`] folds a SEQUENCE of
+/// `insert_import` edits through, each computed against the previous
+/// splice's result — so two new imports from the same not-yet-imported
+/// module land in one merged brace set, exactly as two separate manual
+/// add-imports would.
 fn splice(source: &str, span: Span, replacement: &str) -> String {
     let range = span.into_range();
     let mut result =
@@ -33736,6 +33776,10 @@ mod field_syntax_tests;
 #[cfg(test)]
 #[path = "partial_door_tests.rs"]
 mod partial_door_tests;
+
+#[cfg(test)]
+#[path = "auto_import_tests.rs"]
+mod auto_import_tests;
 
 /// B711 S3c: a key literal's steps as source writes them, its root struct
 /// first (`Profile.presence::Online`) — what a partial door's read hovers as

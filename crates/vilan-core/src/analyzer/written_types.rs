@@ -10,14 +10,19 @@
 //!    trait, bare — `Pipe<Option<str>>` — which an ascription and an `auto`
 //!    annotation both read as B161's constraint: checked wide, the concrete
 //!    type kept. Everything else is written in full.
-//! 2. **Qualify, never import** (B570 Q7). A nominal type is written by the
-//!    shortest spelling that RESOLVES where it is written: its name, when the
-//!    scope resolves that name to it; else through a module the scope has
-//!    imported (`reactive::Derive`, `reactive::store::Store`). The paper's
-//!    third tier — the full path, `std::reactive::Derive` — does not resolve
-//!    in vilan (a qualified path reaches through an IMPORTED module name,
-//!    §4.2), so a type the file cannot reach either way is not written: the
+//! 2. **Qualify first; import only for `auto`** (B570 Q7, B789). A nominal
+//!    type is written by the shortest spelling that RESOLVES where it is
+//!    written: its name, when the scope resolves that name to it; else
+//!    through a module the scope has imported (`reactive::Derive`,
+//!    `reactive::store::Store`). The paper's third tier — the full path,
+//!    `std::reactive::Derive` — does not resolve in vilan (a qualified path
+//!    reaches through an IMPORTED module name, §4.2), so a type the file
+//!    cannot reach either way is not written by E278's ascription: the
 //!    writer declines with the reason, and the import that would let it.
+//!    An `auto` rewrite (B789) asks [`Analyzer::written_spelling_importing`]
+//!    instead, which writes such a name bare and answers the import that
+//!    makes it resolve — when the name is free in the scope and the import
+//!    names the same declaration.
 //!
 //! A type no source spelling denotes — `never`, `unknown`, a function item, a
 //! closure carrying a `context` clause, a mapped tuple — declines too.
@@ -29,10 +34,21 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Unwritable(pub String);
 
+/// One import a written spelling relies on (B789): the bare `name` it wrote,
+/// the declaration that name must resolve to, and the `path` the import
+/// statement names (`std::ui::Column`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NeededImport<'src> {
+    pub name: &'src str,
+    pub entity: Id,
+    pub path: String,
+}
+
 impl<'src> Analyzer<'src> {
     /// `type_` spelled as `scope_id`'s file can write it (see the module
     /// doc). `abbreviate` writes an admitted hinted node as its bare trait;
     /// `admitted` caches the admission per instantiation across one batch.
+    /// Never relies on an import.
     pub(super) fn written_spelling(
         &mut self,
         type_: &Type,
@@ -40,7 +56,25 @@ impl<'src> Analyzer<'src> {
         abbreviate: bool,
         admitted: &mut HashMap<TypeId, bool>,
     ) -> Result<String, Unwritable> {
-        self.written_spelling_at(type_, scope_id, abbreviate, admitted, 0)
+        self.written_spelling_at(type_, scope_id, abbreviate, admitted, None, 0)
+    }
+
+    /// [`Self::written_spelling`], where a declaration the file reaches
+    /// neither by name nor through a module it imports is written by its
+    /// bare name and its import answered beside the spelling (B789) — every
+    /// import the spelling needs, each once, or the first reason one of them
+    /// cannot be written.
+    pub(super) fn written_spelling_importing(
+        &mut self,
+        type_: &Type,
+        scope_id: Id,
+        abbreviate: bool,
+        admitted: &mut HashMap<TypeId, bool>,
+    ) -> Result<(String, Vec<NeededImport<'src>>), Unwritable> {
+        let mut imports = Vec::new();
+        let spelling =
+            self.written_spelling_at(type_, scope_id, abbreviate, admitted, Some(&mut imports), 0)?;
+        Ok((spelling, imports))
     }
 
     fn written_spelling_at(
@@ -49,6 +83,7 @@ impl<'src> Analyzer<'src> {
         scope_id: Id,
         abbreviate: bool,
         admitted: &mut HashMap<TypeId, bool>,
+        mut imports: Option<&mut Vec<NeededImport<'src>>>,
         depth: usize,
     ) -> Result<String, Unwritable> {
         const MAX_DEPTH: usize = 24;
@@ -64,24 +99,28 @@ impl<'src> Analyzer<'src> {
                     && let Some((trait_id, required)) =
                         self.admitted_hint(type_, id, &arguments, admitted)
                 {
-                    let head = self.written_name(trait_id, scope_id)?;
+                    let head = self.written_name(trait_id, scope_id, imports.as_deref_mut())?;
                     return self.with_written_arguments(
-                        head, &required, scope_id, abbreviate, admitted, depth,
+                        head, &required, scope_id, abbreviate, admitted, imports, depth,
                     );
                 }
-                let head = self.written_name(id, scope_id)?;
-                self.with_written_arguments(head, &arguments, scope_id, abbreviate, admitted, depth)
+                let head = self.written_name(id, scope_id, imports.as_deref_mut())?;
+                self.with_written_arguments(
+                    head, &arguments, scope_id, abbreviate, admitted, imports, depth,
+                )
             }
             Type::Trait(id, arguments) => {
                 let (id, arguments) = (*id, arguments.clone());
-                let head = self.written_name(id, scope_id)?;
-                self.with_written_arguments(head, &arguments, scope_id, abbreviate, admitted, depth)
+                let head = self.written_name(id, scope_id, imports.as_deref_mut())?;
+                self.with_written_arguments(
+                    head, &arguments, scope_id, abbreviate, admitted, imports, depth,
+                )
             }
             Type::Dyn(id, arguments) => {
                 let (id, arguments) = (*id, arguments.clone());
-                let head = self.written_name(id, scope_id)?;
+                let head = self.written_name(id, scope_id, imports.as_deref_mut())?;
                 let written = self.with_written_arguments(
-                    head, &arguments, scope_id, abbreviate, admitted, depth,
+                    head, &arguments, scope_id, abbreviate, admitted, imports, depth,
                 )?;
                 Ok(format!("dyn {written}"))
             }
@@ -107,8 +146,14 @@ impl<'src> Analyzer<'src> {
                 let mut parts = Vec::with_capacity(items.len());
                 for (index, item) in items.into_iter().enumerate() {
                     let item = item.get_type(self);
-                    let written =
-                        self.written_spelling_at(&item, scope_id, abbreviate, admitted, depth + 1)?;
+                    let written = self.written_spelling_at(
+                        &item,
+                        scope_id,
+                        abbreviate,
+                        admitted,
+                        imports.as_deref_mut(),
+                        depth + 1,
+                    )?;
                     parts.push(match labels.get(index) {
                         Some(label) => format!("{label}: {written}"),
                         None => written,
@@ -118,10 +163,22 @@ impl<'src> Analyzer<'src> {
             }
             Type::Array(element, length) => {
                 let (element, length) = (element.get_type(self), length.get_type(self));
-                let element =
-                    self.written_spelling_at(&element, scope_id, abbreviate, admitted, depth + 1)?;
-                let length =
-                    self.written_spelling_at(&length, scope_id, abbreviate, admitted, depth + 1)?;
+                let element = self.written_spelling_at(
+                    &element,
+                    scope_id,
+                    abbreviate,
+                    admitted,
+                    imports.as_deref_mut(),
+                    depth + 1,
+                )?;
+                let length = self.written_spelling_at(
+                    &length,
+                    scope_id,
+                    abbreviate,
+                    admitted,
+                    imports.as_deref_mut(),
+                    depth + 1,
+                )?;
                 Ok(format!("[{element}; {length}]"))
             }
             Type::Length(length) => Ok(length.to_string()),
@@ -144,13 +201,20 @@ impl<'src> Analyzer<'src> {
                         scope_id,
                         abbreviate,
                         admitted,
+                        imports.as_deref_mut(),
                         depth + 1,
                     )?;
                     parts.push(format!("{prefix}{written}"));
                 }
                 let returned = return_id.get_type(self);
-                let returned =
-                    self.written_spelling_at(&returned, scope_id, abbreviate, admitted, depth + 1)?;
+                let returned = self.written_spelling_at(
+                    &returned,
+                    scope_id,
+                    abbreviate,
+                    admitted,
+                    imports,
+                    depth + 1,
+                )?;
                 Ok(format!("|{}| {returned}", parts.join(", ")))
             }
             other => Err(Unwritable(format!(
@@ -167,6 +231,7 @@ impl<'src> Analyzer<'src> {
         scope_id: Id,
         abbreviate: bool,
         admitted: &mut HashMap<TypeId, bool>,
+        mut imports: Option<&mut Vec<NeededImport<'src>>>,
         depth: usize,
     ) -> Result<String, Unwritable> {
         if arguments.is_empty() {
@@ -180,6 +245,7 @@ impl<'src> Analyzer<'src> {
                 scope_id,
                 abbreviate,
                 admitted,
+                imports.as_deref_mut(),
                 depth + 1,
             )?);
         }
@@ -188,8 +254,14 @@ impl<'src> Analyzer<'src> {
 
     /// The shortest spelling of the declaration `entity` that resolves at
     /// `scope_id`: its name, else `module::name` through a module the scope
-    /// imported (one level of child modules deep). Never an import.
-    fn written_name(&self, entity: Id, scope_id: Id) -> Result<String, Unwritable> {
+    /// imported (one level of child modules deep). Else, when `imports` asks
+    /// for them (B789), its bare name and the import that binds it.
+    fn written_name(
+        &self,
+        entity: Id,
+        scope_id: Id,
+        imports: Option<&mut Vec<NeededImport<'src>>>,
+    ) -> Result<String, Unwritable> {
         let name = self
             .structs
             .get(&entity)
@@ -243,17 +315,98 @@ impl<'src> Analyzer<'src> {
             }
             current = scope.parent_id;
         }
-        Err(Unwritable(match self.import_path_of(entity) {
-            Some(path) => format!(
+        let Some(path) = self.import_path_of(entity) else {
+            return Err(Unwritable(format!("this file cannot reach `{name}`")));
+        };
+        let Some(imports) = imports else {
+            return Err(Unwritable(format!(
                 "this file can reach `{name}` neither by name nor through a module it imports \
                  (`import {path};` would let it)"
-            ),
-            None => format!("this file cannot reach `{name}`"),
-        }))
+            )));
+        };
+        // B789: the import is written only where it cannot change what any
+        // name already means — a name bound anywhere the annotation sees
+        // would collide with it at the file's top level, or shadow it here.
+        if self.name_bound_in_scope(name, scope_id) {
+            return Err(Unwritable(format!(
+                "`{name}` already names something else here, so this file cannot import \
+                 `{path}` under that name"
+            )));
+        }
+        // ...and only an import that names this very declaration: the path
+        // walked from its root, the module exporting the name.
+        if !self.import_path_names(&path, entity) {
+            return Err(Unwritable(format!("this file cannot reach `{name}`")));
+        }
+        // ...and never two declarations under one name in one spelling.
+        if let Some(other) = imports
+            .iter()
+            .find(|import| import.name == name && import.entity != entity)
+        {
+            return Err(Unwritable(format!(
+                "the type names both `{}` and `{path}`, and one name cannot import both",
+                other.path
+            )));
+        }
+        if !imports.iter().any(|import| import.entity == entity) {
+            imports.push(NeededImport { name, entity, path });
+        }
+        Ok(name.to_string())
+    }
+
+    /// Whether any scope from `scope_id` outward binds `name`, to anything —
+    /// a type, a value, a module, a function (B789's collision rule).
+    fn name_bound_in_scope(&self, name: &str, scope_id: Id) -> bool {
+        let mut current = Some(scope_id);
+        while let Some(at) = current {
+            let Some(scope) = self.scopes.get(&at) else {
+                return false;
+            };
+            if scope.name_to_id_map.contains_key(name) {
+                return true;
+            }
+            current = scope.parent_id;
+        }
+        false
+    }
+
+    /// Whether `import <path>;` binds `entity` (B789): `path`'s modules walked
+    /// from its root as an import walks them (`member_or_submodule`), and its
+    /// last segment a name the final module binds to `entity` and exports.
+    fn import_path_names(&self, path: &str, entity: Id) -> bool {
+        let segments: Vec<&str> = path.split("::").collect();
+        let Some((name, modules)) = segments.split_last() else {
+            return false;
+        };
+        let Some((root, below)) = modules.split_first() else {
+            return false;
+        };
+        let Some(mut module_id) = self.module_id_by_name.get(root).copied() else {
+            return false;
+        };
+        for segment in below {
+            let Some(body) = self.modules.get(&module_id).map(|module| module.body.1) else {
+                return false;
+            };
+            match self.member_or_submodule(segment, body, Some(module_id)) {
+                Some(child) if self.modules.contains_key(&child) => module_id = child,
+                _ => return false,
+            }
+        }
+        let Some(body) = self.modules.get(&module_id).map(|module| module.body.1) else {
+            return false;
+        };
+        self.member_in_namespace(name, body) == Some(entity) && self.is_exported_in(entity, body)
     }
 
     /// `alias::name` (or `alias::child::name`) when the module `module_id`
-    /// exports `entity` under `name`, directly or one child module down.
+    /// exports `entity` under `name`, directly or through a module one of its
+    /// own members names. A qualified type path reads a module's MEMBERS
+    /// (`member_in_namespace`), never the submodules its directory holds —
+    /// `reactive::store::Store` does not resolve through `import std::reactive;`
+    /// — so neither does this (B789: the child step used to walk the
+    /// directory, wrote `kit::buttons::Column`, and `--fix` rewrote that
+    /// unresolvable spelling every round until it gave up).
     fn reached_through_module(
         &self,
         entity: Id,
@@ -272,14 +425,14 @@ impl<'src> Analyzer<'src> {
         if depth >= 1 {
             return None;
         }
-        let children = self
-            .module_children_scopes
-            .get(&module_id)
-            .and_then(|children| self.scopes.get(children))?;
-        let mut names: Vec<(&str, Id)> = children
+        let mut names: Vec<(&str, Id)> = scope
             .name_to_id_map
             .iter()
-            .filter(|(_, id)| self.modules.contains_key(*id))
+            .filter(|(_, id)| {
+                **id != module_id
+                    && self.modules.contains_key(*id)
+                    && self.is_exported_in(**id, scope_id)
+            })
             .map(|(child, id)| (*child, *id))
             .collect();
         names.sort_by_key(|(child, id)| (*child, id.0));

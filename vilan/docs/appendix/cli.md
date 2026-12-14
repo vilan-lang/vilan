@@ -316,8 +316,14 @@ combined with `--watch`. It fixes four kinds of diagnostic:
 - **A stale or unfilled `auto`** ([`auto` annotations](../spec/types.md#auto-types-the-toolchain-keeps)):
   the written type is rewritten to what the item now infers, and a bare
   `auto` is filled, spelled the shortest way the file can name the type —
-  by name, or through a module it imports. It never adds an import: a
-  type the file cannot name is left, with the import that would let it.
+  by name, or through a module it imports. A name it can reach neither
+  way is written bare and imported in the same edit, merged into the
+  file's imports where `vilan fmt` would put them (a file `fmt` leaves
+  unchanged stays that way); the warning says so beforehand —
+  ``writes `auto Column` and imports `std::ui::Column` ``. A type whose
+  name the file already uses for something else, or one `[internal]` to
+  std, is left with the reason, and so is the whole type when any one
+  of its names is.
   A rewrite that changes what callers read re-checks them in the next
   round, so a caller's own `auto`, or a conversion a caller now needs,
   follows it.

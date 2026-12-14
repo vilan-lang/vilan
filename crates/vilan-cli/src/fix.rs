@@ -159,8 +159,9 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
             &workspace,
         );
         let mut by_file: BTreeMap<PathBuf, Vec<NumericFix>> = BTreeMap::new();
-        // B570: each stale or unfilled `auto`'s rewrite, over its span.
-        let mut autos: BTreeMap<PathBuf, Vec<(Span, String)>> = BTreeMap::new();
+        // B570: each stale or unfilled `auto`'s rewrite, over its span, and
+        // the imports it needs (B789).
+        let mut autos: BTreeMap<PathBuf, Vec<AutoRewrite>> = BTreeMap::new();
         // B711 S2b: each `app.user()` read back as `app.user`.
         let mut field_reads: BTreeMap<PathBuf, Vec<(Span, String)>> = BTreeMap::new();
         let mut moved: BTreeMap<PathBuf, BTreeMap<Span, StdPathFix>> = BTreeMap::new();
@@ -230,11 +231,8 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
                 field_reads.entry(path).or_default().push(edit);
                 continue;
             }
-            if let Some(rewrite) = vilan_core::analyzer::auto_annotation_rewrite(&diagnostic.msg) {
-                autos
-                    .entry(path)
-                    .or_default()
-                    .push((diagnostic.span, rewrite.to_string()));
+            if let Some(rewrite) = AutoRewrite::of(diagnostic.span, &diagnostic.msg) {
+                autos.entry(path).or_default().push(rewrite);
                 continue;
             }
             // The PREFERRED edit only: a counter's declaration where there is
@@ -249,8 +247,7 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
         // B570: an unfilled `auto` is a WARNING, and the fill is its fix.
         if let Some(program) = program.as_ref() {
             for (index, warning) in program.warnings.iter().enumerate() {
-                let Some(rewrite) = vilan_core::analyzer::auto_annotation_rewrite(&warning.msg)
-                else {
+                let Some(rewrite) = AutoRewrite::of(warning.span, &warning.msg) else {
                     continue;
                 };
                 let Some(path) = program.source_path(program.warning_source(index)) else {
@@ -266,10 +263,7 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
                     };
                     texts.insert(path.clone(), text);
                 }
-                autos
-                    .entry(path)
-                    .or_default()
-                    .push((warning.span, rewrite.to_string()));
+                autos.entry(path).or_default().push(rewrite);
             }
         }
         // The moved paths first, and alone: the round after them reads the
@@ -316,7 +310,7 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
             if converted.contains(&path) {
                 continue;
             }
-            let (rewritten, applied) = apply_spans(&texts[&path], fixes);
+            let (rewritten, applied) = apply_auto_rewrites(&path, &texts[&path], fixes);
             if applied == 0 {
                 continue;
             }
@@ -356,6 +350,65 @@ pub(crate) fn fix_unit(unit: &Unit, platform: Platform, fixed: &mut Fixed) -> Re
          a fix is re-creating its own diagnostic; the files hold every round's edits",
         unit.entry.display()
     ))
+}
+
+/// One `auto` diagnostic's fix (B570): the annotation written over its span,
+/// and the imports the written type needs (B789) — the two together or not
+/// at all.
+struct AutoRewrite {
+    span: Span,
+    annotation: String,
+    imports: Vec<String>,
+}
+
+impl AutoRewrite {
+    /// The fix `message` carries at `span`, when it is an `auto` diagnostic's.
+    fn of(span: Span, message: &str) -> Option<AutoRewrite> {
+        let annotation = vilan_core::analyzer::auto_annotation_rewrite(message)?;
+        Some(AutoRewrite {
+            span,
+            annotation: annotation.to_string(),
+            imports: vilan_core::analyzer::auto_annotation_imports(message)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        })
+    }
+}
+
+/// `rewrites` applied to `path`'s `text`: every annotation over its span and
+/// every import they need, by `vilan_core::formatter::edits_with_imports` —
+/// the editor's own placement, the import block kept canonical in a file
+/// `vilan fmt` already leaves alone. When the imports cannot be written (the
+/// text does not parse), only the rewrites that need none are applied.
+/// Answers the text and how many annotations were written.
+fn apply_auto_rewrites(path: &Path, text: &str, mut rewrites: Vec<AutoRewrite>) -> (String, usize) {
+    rewrites.sort_by_key(|rewrite| (rewrite.span.start, rewrite.span.end));
+    rewrites.dedup_by_key(|rewrite| (rewrite.span.start, rewrite.span.end));
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let options = format_options(vilan_core::manifest::fmt_opinions_covering(directory));
+    let written = |rewrites: &[&AutoRewrite]| -> Option<(String, usize)> {
+        let imports: Vec<&str> = rewrites
+            .iter()
+            .flat_map(|rewrite| rewrite.imports.iter().map(String::as_str))
+            .collect();
+        let annotations = rewrites
+            .iter()
+            .map(|rewrite| (rewrite.span, rewrite.annotation.clone()))
+            .collect();
+        let edits =
+            vilan_core::formatter::edits_with_imports(text, annotations, &imports, options)?;
+        let (rewritten, _) = apply_spans(text, edits);
+        Some((rewritten, rewrites.len()))
+    };
+    let all: Vec<&AutoRewrite> = rewrites.iter().collect();
+    written(&all).unwrap_or_else(|| {
+        let bare: Vec<&AutoRewrite> = rewrites
+            .iter()
+            .filter(|rewrite| rewrite.imports.is_empty())
+            .collect();
+        written(&bare).unwrap_or_else(|| (text.to_string(), 0))
+    })
 }
 
 /// `(span, replacement)` edits applied to `text` from the last to the first,

@@ -3476,6 +3476,115 @@ pub fn insert_import(source: &str, module_path: &[&str], leaf: &str) -> Option<I
     ParsedSource::parse(source)?.insert_import(module_path, leaf)
 }
 
+/// `source` with every one of `paths` imported (`std::ui::Column`), each by
+/// [`insert_import`] against the text the previous one left — so two leaves
+/// of one module land in one brace set, as two add-imports in a row would —
+/// and a path already imported (or named twice in `paths`) left as it is. `None` when the text does not
+/// parse cleanly at any step (no import edit is safe then), or a path has no
+/// module (`Column` alone): the caller then writes none of its fix (B789).
+pub fn insert_imports(source: &str, paths: &[&str]) -> Option<String> {
+    let mut working = source.to_string();
+    for path in paths {
+        let (module_path, leaf) = path.rsplit_once("::")?;
+        let module_path: Vec<&str> = module_path.split("::").collect();
+        let edit = ParsedSource::parse(&working)?.insert_import(&module_path, leaf);
+        if let Some(edit) = edit {
+            working.replace_range(edit.span.into_range(), &edit.replacement);
+        }
+    }
+    Some(working)
+}
+
+/// `edits` (each `(span, replacement)` in `source`'s coordinates, none
+/// overlapping another) together with every one of `imports` — one fix that
+/// writes code AND the imports it relies on (B789's `auto` rewrite) — as edits
+/// in `source`'s coordinates, none overlapping. The imports land where
+/// [`insert_imports`] puts them, and in a file `vilan fmt` already leaves
+/// unchanged under `options` the import block is reprinted as it would print
+/// it, so the fix keeps the file canonical (a brace set that grows past the
+/// line, or one already laid one member per line). The import change is ONE
+/// edit narrowed to the bytes it changes; when that region would overlap an
+/// edit (an import written below the code it serves), the whole fix is one
+/// narrowed edit instead.
+///
+/// `None` when an import cannot be written — the text does not parse — and
+/// the caller then offers none of the fix: the code without its imports
+/// would not resolve.
+pub fn edits_with_imports(
+    source: &str,
+    edits: Vec<(Span, String)>,
+    imports: &[&str],
+    options: FormatOptions,
+) -> Option<Vec<(Span, String)>> {
+    if imports.is_empty() {
+        return Some(edits);
+    }
+    let canonical = reprint_with(source, options).as_deref() == Ok(source);
+    let kept = |text: String| match canonical {
+        true => reprint_with(&text, options).unwrap_or(text),
+        false => text,
+    };
+    let imported = kept(insert_imports(source, imports)?);
+    if imported == source {
+        // Every import is already there.
+        return Some(edits);
+    }
+    let (span, replacement) = narrowed_edit(source, &imported);
+    // Touching counts: two edits meeting at one offset would apply in an
+    // order the client chooses.
+    let overlaps = edits
+        .iter()
+        .any(|(edit, _)| edit.start <= span.end && span.start <= edit.end);
+    if !overlaps {
+        let mut all = edits;
+        all.push((span, replacement));
+        all.sort_by_key(|(span, _)| (span.start, span.end));
+        return Some(all);
+    }
+    let mut written = source.to_string();
+    let mut ordered = edits;
+    ordered.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
+    for (span, replacement) in ordered {
+        written.get(span.into_range())?;
+        written.replace_range(span.into_range(), &replacement);
+    }
+    let whole = kept(insert_imports(&written, imports)?);
+    Some(vec![narrowed_edit(source, &whole)])
+}
+
+/// The one edit that turns `before` into `after`, narrowed to the text that
+/// differs: their common prefix and suffix are trimmed (on character
+/// boundaries, and never overlapping), so an edit computed by rewriting the
+/// whole buffer still lands as a small one, and the client keeps the caret and
+/// the folds outside it.
+pub fn narrowed_edit(before: &str, after: &str) -> (Span, String) {
+    let mut prefix = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(left, right)| left == right)
+        .count();
+    while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let room = before.len().min(after.len()) - prefix;
+    let mut suffix = before
+        .bytes()
+        .rev()
+        .zip(after.bytes().rev())
+        .take(room)
+        .take_while(|(left, right)| left == right)
+        .count();
+    while !before.is_char_boundary(before.len() - suffix)
+        || !after.is_char_boundary(after.len() - suffix)
+    {
+        suffix -= 1;
+    }
+    (
+        Span::from(prefix..before.len() - suffix),
+        after[prefix..after.len() - suffix].to_string(),
+    )
+}
+
 /// The shared body behind [`insert_import`] and [`ParsedSource::insert_import`]:
 /// the probe over an already-parsed item list.
 fn insert_import_into(
@@ -3498,7 +3607,18 @@ fn insert_import_into(
     }
     let new_line = format!("import {}::{leaf};", module_path.join("::"));
     let Some((start, end)) = first_import_run(items) else {
-        // No import anywhere in the file: a new first line.
+        // No import anywhere in the file: a new first line — below a file's
+        // `mod self;`, which must stay its first statement (B415; B789).
+        if let Some(head) = items
+            .first()
+            .filter(|item| matches!(item.0, Node::ModulePlatform(_)))
+        {
+            let at = statement_end(source, head.1.into_range().end);
+            return Some(ImportInsertEdit {
+                span: Span { start: at, end: at },
+                replacement: format!("\n\n{new_line}"),
+            });
+        }
         return Some(ImportInsertEdit {
             span: Span { start: 0, end: 0 },
             replacement: format!("{new_line}\n"),
@@ -16819,6 +16939,95 @@ mod insert {
         assert_eq!(
             apply("use std::json::{ Decode };\n", &["std", "json"], "Json").unwrap(),
             "import std::json::Json;\nuse std::json::{ Decode };\n",
+        );
+    }
+
+    /// `edits` applied to `source`, from the last to the first.
+    fn applied(source: &str, mut edits: Vec<(crate::span::Span, String)>) -> String {
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut result = source.to_string();
+        for (span, replacement) in edits {
+            result.replace_range(span.into_range(), &replacement);
+        }
+        result
+    }
+
+    // B789, `mod self;` is a file's first statement (B415): a file whose only
+    // header is it takes its first import BELOW it, a paragraph apart, where
+    // `vilan fmt` keeps an import run. At offset 0 the file stopped parsing.
+    #[test]
+    fn a_first_import_lands_below_mod_self() {
+        assert_eq!(
+            apply("mod self;\n\nfun main() {}\n", &["std", "json"], "Json").as_deref(),
+            Some("mod self;\n\nimport std::json::Json;\n\nfun main() {}\n"),
+        );
+        assert_eq!(
+            apply(
+                "[platform(\"browser\")] mod self;\n\nfun main() {}\n",
+                &["std", "json"],
+                "Json"
+            )
+            .as_deref(),
+            Some("[platform(\"browser\")] mod self;\n\nimport std::json::Json;\n\nfun main() {}\n"),
+        );
+    }
+
+    // B789: the code edits and the import edit stay separate while they are
+    // apart — two edits, the import one narrowed to the import block — and
+    // a path named twice, or already imported, is imported once.
+    #[test]
+    fn edits_with_imports_keeps_the_import_edit_apart_from_the_code() {
+        let source = "import std::json::Decode;\n\nfun f(): auto {\n\t1\n}\n";
+        let at = source.find("auto").unwrap();
+        let edits = super::edits_with_imports(
+            source,
+            vec![(crate::span::Span::from(at..at + 4), "auto Json".to_string())],
+            &["std::json::Json", "std::json::Json", "std::json::Decode"],
+            super::FormatOptions::default(),
+        )
+        .expect("the file parses");
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert_eq!(
+            applied(source, edits),
+            "import std::json::{ Decode, Json };\n\nfun f(): auto Json {\n\t1\n}\n"
+        );
+    }
+
+    // B789: when the import changes reach across a code edit — an import
+    // extended BELOW the code it serves, and a fresh line above — the whole
+    // fix is one narrowed edit, so no two edits overlap.
+    #[test]
+    fn edits_with_imports_folds_into_one_edit_when_they_would_overlap() {
+        let source =
+            "import std::io::print;\n\nfun f(): auto {\n\t1\n}\n\nimport std::json::Decode;\n";
+        let at = source.find("auto").unwrap();
+        let edits = super::edits_with_imports(
+            source,
+            vec![(crate::span::Span::from(at..at + 4), "auto X".to_string())],
+            &["std::iterator::ListIterator", "std::json::Json"],
+            super::FormatOptions::default(),
+        )
+        .expect("the file parses");
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(
+            applied(source, edits),
+            "import std::io::print;\nimport std::iterator::ListIterator;\n\nfun f(): auto X {\n\t1\n}\n\n\
+             import std::json::{ Decode, Json };\n"
+        );
+    }
+
+    // B789: a text that does not parse takes no import, so the fix is
+    // declined whole rather than written without it.
+    #[test]
+    fn edits_with_imports_declines_a_text_that_does_not_parse() {
+        assert!(
+            super::edits_with_imports(
+                "fun f( {\n",
+                vec![],
+                &["std::json::Json"],
+                super::FormatOptions::default(),
+            )
+            .is_none()
         );
     }
 }

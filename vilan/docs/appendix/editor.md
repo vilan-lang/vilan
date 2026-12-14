@@ -381,6 +381,7 @@ Twenty-five, each attached to the diagnostic that earns it:
 | ``Take the parameter as `&str` `` | ``this closure takes `str` by value where its type takes a view `&str` …`` — a closure LITERAL whose parameter is written in the other mode from the closure type it meets (a value closure and a view closure are different types, and no adapter is inserted). The edit rewrites that parameter's type in the type's mode — `&`, `&mut` or by value — and nothing else; a body that read the value may then want a `*` |
 | ``Adapt it: `\|c\| g(*c)` `` | the same refusal on a NAMED one-parameter closure (`apply(g)`), or on a named one-parameter FUNCTION (``the function `count` takes …``), which a call cannot rewrite: the adapter the refusal names, written around it — `\|c\| g(*c)` copies a view's value out for a value closure, `\|c\| g(&c)` lends a view closure the value. Only around a plain name or path, since around any other expression the adapter would evaluate it on every call; a writable view meeting a value closure has none |
 | ``Write `auto str` `` | a stale `auto` (``stale `auto`: `load` now returns `str`, not the written `auto i32` …``) or a bare one's warning (``unfilled `auto`: …``): the annotation the message ends with, written over it — the edit `vilan check --fix` makes |
+| ``Write `auto Column` and import `std::ui::Column` `` | the same, when the type names something the file does not import (``… writes `auto Column` and imports `std::ui::Column` ``): ONE action that writes the annotation and adds the import, merged into the file's imports where `vilan fmt` would put them — never the annotation alone |
 | ``Add `auto` type (`auto i32`)`` | not a diagnostic: the name of any unannotated function return or `let` binding whose type the file can name — `: auto T` after its parameter list or its name, never on a void return |
 
 and three source actions:
@@ -389,7 +390,7 @@ and three source actions:
 |---|---|
 | **Organize Imports** | sorts each top-level import run into canonical order (the same key `vilan fmt` uses), prunes unused leaves (shrinking a brace set rather than deleting it), and strips imports the prelude already covers. A statement whose every leaf is unused is *rewritten* rather than deleted when the module's file is where an `impl` the code calls a method from lives — `impl`s travel with any import that reaches the module, so deleting the statement would break the build. The rewrite is the narrowest statement that keeps it: an impl SELECTOR (`import pkg::a::b;` becomes `import pkg::a::(impl Style);`) when everything the file uses from that module is one subject's blocks, and the bare module import (`import pkg::a;`) when it is not. A selector is a leaf like any other: one whose implementation the file never calls a method from fades and prunes, one it does use stays. Visibility spellings are preserved verbatim, never rewritten: a reach marker (`#helper`) stays on its leaf, a trailing `only` stays on its statement, and a selector keeps the type it was written with. The module-level `export *;` is not an import and does not move — a NEW leading import is inserted above it, so the marker keeps the slot `vilan fmt` gives it, just below the file's import run. Offered only when it would change something |
 | **Add All Missing Imports** | applies every unambiguous import quickfix in the file at once, skipping the ambiguous ones |
-| **Keep `auto` types current** | rewrites every stale `auto` in the file and fills every bare one (`source.fixAll.vilan.auto`, what `vilan.autoTypes.onSave` runs) — nothing while the file has any other error |
+| **Keep `auto` types current** | rewrites every stale `auto` in the file and fills every bare one, adding the imports their types need (`source.fixAll.vilan.auto`, what `vilan.autoTypes.onSave` runs) — nothing while the file has any other error |
 
 An import the **prelude** covers is stripped for the same reason an unused
 one is: `import std::io::print;` in a package whose prelude binds `print`
@@ -413,9 +414,10 @@ both on is harmless.
 `vilan.autoTypes.onSave` (off by default) runs the server's **Keep `auto`
 types current** source action (`source.fixAll.vilan.auto`) on save: every
 stale `auto T` in the file is rewritten to what its item now infers and
-every bare `auto` is filled — the edits `vilan check --fix` makes, from the
-analysis the editor already holds. It writes nothing while the file has
-any other error, since a type filled from a broken program is noise. While
+every bare `auto` is filled, with any import the type needs — the edits
+`vilan check --fix` makes, from the analysis the editor already holds. It
+writes nothing while the file has any other error, since a type filled
+from a broken program is noise. While
 you type, a stale `auto` shows the type it would become after it
 (`: auto i32` ⟶ `str`), and its diagnostic carries the rewrite as a quick
 fix. On any unannotated return or `let` binding, **Add `auto` type** writes
