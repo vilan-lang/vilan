@@ -246,9 +246,10 @@ const EXPRESSION_TYPE_DEPTH_LIMIT: usize = 8;
 /// same URL as the marketplace listing's and the tap's homepage.)
 pub const BOOK_BASE: &str = "https://vilan-lang.org/docs/";
 
-/// Every keyword the lexer classifies (`token.rs`), and every CONTEXTUAL
-/// keyword (B414 — `with`, `borrows`, `own`, `dyn`, `lazy`, `jump`, which hover
-/// where the parser read them as keywords), each with a one-line meaning and a
+/// Every keyword the lexer classifies (`token.rs`), and the CONTEXTUAL
+/// keywords that hover (B414 — `with`, `borrows`, `own`, `dyn`, `lazy`, `jump`,
+/// `then`, and `auto` since E373 — each where the parser read it as the
+/// keyword and nowhere it is a name), each with a one-line meaning and a
 /// deep link into the book: `(keyword, sentence, page#anchor)`.
 /// Semantics-bearing keywords point at the specification; the rest point where
 /// the book teaches them best. The set is kept in lockstep with the lexer by
@@ -357,6 +358,11 @@ pub const KEYWORD_DOCS: &[(&str, &str, &str)] = &[
         "dyn",
         "`dyn Trait` is a trait OBJECT: a value whose concrete type is erased, carrying its trait's members in a table. Written explicitly, and only over a trait every one of whose REQUIRED members takes a receiver, names no `Self`, and is non-generic.",
         "tour/data-and-traits.html#trait-objects--dyn-trait",
+    ),
+    (
+        "auto",
+        "Marks a type the toolchain writes and keeps current: the body is inferred as if nothing were written, and everything outside reads the type after `auto`. `vilan check --fix` and the editor's quick fix fill a bare `auto` (a warning until then) and rewrite a stale one (an error).",
+        "spec/types.html#auto-types-the-toolchain-keeps",
     ),
     (
         "if",

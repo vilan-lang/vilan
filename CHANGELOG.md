@@ -31,6 +31,11 @@ written down.
 ---
 
 <!-- family: tooling -->
+**Hovering `auto` explains it: the toolchain writes the type after it and keeps it current, `vilan check --fix` and the editor's quick fix fill a bare one and rewrite a stale one, with a link to the book's section (E373).** `auto` is contextual, so it had no keyword hover, and a hover on it fell through to the enclosing declaration's (`fun f(): i32`), which never says what the word does. It now hovers wherever the parser reads it as the marker (a return type, filled or bare, a `let` or `mut`, an ascription `as auto T`, and a parameter, where the analyzer refuses it by name), and a binding or a function named `auto` keeps its own hover. Like the other position-only keywords, it is also offered among the keywords at a bare position. The editor appendix says both.
+
+---
+
+<!-- family: tooling -->
 **The lockfile moves `serde_json` 1.0.150 → 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659, published after v0.57.0).** CI's `audit` leg went red on `next` with no commit of ours: a `RawValue` read from a map skipped validation, parsing a `Value` from deep input could overflow the stack, and a `bool` map key could produce an error message that is not UTF-8. In the toolchain `serde_json` is linked by `vilan-lsp` alone (with `lsp-types` and `tower-lsp`), which reads JSON from the editor that started it; `vilan-rt` and the programs Vilan builds do not link it. The notices are regenerated, which also corrects the versions they gave for the workspace's own crates.
 
 ---

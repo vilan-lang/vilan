@@ -18279,6 +18279,115 @@ pub(crate) mod tests {
         }
     }
 
+    // --- E373: hovering `auto` explains it ------------------------------
+    //
+    // `auto` is contextual (B570, by `dyn`'s rule): the toolchain-kept marker
+    // at a type's head, a NAME everywhere else. It had no `KEYWORD_DOCS` row,
+    // so a hover on the marker fell through to the enclosing declaration's
+    // (`fun f(): i32`), which never says what the word means.
+
+    /// One file holding the marker in every position the parser reads it —
+    /// a filled and a bare return, a `let` and a `mut`, an ascription, and a
+    /// parameter (where the analyzer refuses it by name, and the word still
+    /// means the same thing) — and `auto` as the NAME of a binding and of a
+    /// function.
+    const E373_AUTO_SOURCE: &str = concat!(
+        "fun filled(): auto i32 { 1 }\n",
+        "fun unfilled(): auto { 1 }\n",
+        "fun refused(x: auto i32): i32 { x }\n",
+        "fun auto(): i32 { 2 }\n",
+        "fun main() {\n",
+        "\tlet a: auto i32 = filled();\n",
+        "\tmut b: auto = unfilled();\n",
+        "\tlet c = [a, b] as auto List<i32>;\n",
+        "\tlet _e = auto();\n",
+        "\tlet auto = c.len();\n",
+        "\tlet _d = auto + 1usize;\n",
+        "}\n",
+    );
+
+    /// The hover at the first byte of the `nth` occurrence of `needle` in
+    /// [`E373_AUTO_SOURCE`], one byte in so the caret is on the word.
+    fn e373_hover_at(document: &Document, needle: &str, nth: usize) -> Option<String> {
+        let offset = E373_AUTO_SOURCE
+            .match_indices(needle)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("{needle:?} #{nth}"))
+            .0;
+        document.hover(offset + 1)
+    }
+
+    fn e373_document() -> Document {
+        Document::analyze(E373_AUTO_SOURCE, &std_root(), Path::new("test.vl"))
+    }
+
+    /// The marker's hover: the keyword's own heading, what the toolchain does
+    /// with it, and the deep link into the book's section.
+    fn assert_is_the_auto_hover(hover: Option<String>, shape: &str) {
+        let hover = hover.unwrap_or_else(|| panic!("{shape}: no hover"));
+        assert!(
+            hover.starts_with("**`auto`**: "),
+            "{shape}: the keyword's hover, not the declaration's: {hover}"
+        );
+        assert!(
+            hover.contains("keeps current") && hover.contains("vilan check --fix"),
+            "{shape}: says what the toolchain does with it: {hover}"
+        );
+        assert!(
+            hover.contains(&format!(
+                "({BOOK_BASE}spec/types.html#auto-types-the-toolchain-keeps)"
+            )),
+            "{shape}: links the book's `auto` section: {hover}"
+        );
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_a_filled_return_type() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32 {", 0), "filled return");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_an_unfilled_return_type() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto { 1 }", 0), "unfilled return");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_a_let_and_a_mut() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32 = filled", 0), "`let`");
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto = unfilled", 0), "bare `mut`");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_an_ascription_and_a_parameter() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto List", 0), "`as auto T`");
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32)", 0), "a parameter");
+    }
+
+    // E373: where `auto` is a NAME — a binding and a function — its hover is
+    // that name's, at the declaration and at every use.
+    #[test]
+    fn e373_a_binding_or_function_named_auto_keeps_its_own_hover() {
+        let document = e373_document();
+        for (needle, nth, expected) in [
+            ("auto = c.len()", 0, "let auto"),
+            ("auto + 1usize", 0, "let auto"),
+            ("auto(): i32", 0, "fun auto"),
+            ("auto();", 0, "fun auto"),
+        ] {
+            let hover = e373_hover_at(&document, needle, nth);
+            assert!(
+                hover
+                    .as_deref()
+                    .is_some_and(|hover| hover.contains(expected) && !hover.contains("**`auto`**")),
+                "`auto` as a NAME at {needle:?} hovers as {expected:?}: {hover:?}"
+            );
+        }
+    }
+
     // A no-hover case that must STAY silent: whitespace between items and a
     // comment name no entity and are no keyword.
     #[test]

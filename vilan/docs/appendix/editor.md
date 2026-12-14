@@ -43,7 +43,9 @@ you to visit them.
 **Hover** — inferred types on locals and parameters, loan conventions
 included; a field's `name: type` and a method's full signature behind a
 `.`; your own doc comments; and documentation on the language's own
-keywords, deep-linked into this book.
+keywords, deep-linked into this book — a word that is a keyword only in one
+position (`with`, `own`, `auto`, …) only where it is read as one, so a
+binding named `auto` hovers as that binding.
 
 A `///` above a struct FIELD reaches every position that field appears in:
 its declaration, a read of it, the field name inside a `Point { x = … }`
