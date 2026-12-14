@@ -267,8 +267,18 @@ const WINDOW_PROGRAM_MAIN: &str = "vilan_program_main";
 const HEAP_ARRAY_BYTES: usize = 1024;
 
 /// The prelude every emitted program carries.
+///
+/// `warnings` first (N216): the emitted Rust is not the developer's code, and
+/// since a native build passes cargo's output through as it runs, a rustc
+/// WARNING about it (an `unreachable_code` after a `ret;`, an
+/// `unused_assignments` of a `mut` written twice) would reach their terminal
+/// about a file they never wrote. `allow(warnings)` lowers only lints at the
+/// warn level: the deny-by-default ones stay errors, which is what keeps
+/// `arithmetic_overflow`'s refusal of a program's own constant overflow (N120)
+/// reaching `RustcRefusal`. The named lints after it predate it and say which
+/// shapes the emitter is known to produce.
 const PRELUDE: &str = "\
-#![allow(unused_imports, unused_parens, unused_variables, unused_mut, unused_braces)]
+#![allow(warnings, unused_imports, unused_parens, unused_variables, unused_mut, unused_braces)]
 #![allow(dead_code)]
 #![allow(unreachable_patterns, non_camel_case_types, non_snake_case, clippy::all)]
 use vilan_rt::Js as _;

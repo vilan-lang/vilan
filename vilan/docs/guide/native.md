@@ -9,6 +9,22 @@ vilan build --backend rust hello.vl   # writes dist/native/hello/ and builds it
 vilan run   --backend rust hello.vl   # builds, then runs the binary
 ```
 
+While cargo compiles, its own progress is shown on stderr, between a line
+saying what is being built and a last line saying what runs; the program's
+output starts after it, and its stdout is the program's alone:
+
+```text
+info: building natively (`--backend rust`)
+Building hello.vl natively, with cargo in ./dist/native/hello
+   Compiling hello v0.0.0 (…/dist/native/hello)
+Running ./dist/native/hello/target/debug/hello (built in 1.2s)
+```
+
+The first build of a project compiles the runtime too — for a window or a
+GPU-drawn UI, the whole graphics stack, which takes minutes — and says so;
+later builds reuse it, and a build with nothing to do says only
+`Running … (up to date)`.
+
 A package that is always native — a window, a GPU-drawn UI — says so once, in
 its manifest, and then needs no flag:
 

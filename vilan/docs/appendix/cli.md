@@ -141,7 +141,11 @@ dbg = "strip"    # dbg(x) is x and dbg_stack() nothing; "keep" prints in release
   `print` and `panic`; anything outside that — a generic function, a
   module-level binding, `async`, any host binding — is refused by name
   rather than mis-compiled. [Native binaries](../guide/native.md) has the
-  whole list. `vilan run --backend rust` runs the binary it built; it
+  whole list. While cargo runs, its progress is shown on stderr and the
+  build ends with `Built natively in <time>` there (or `Up to date
+  natively` when there was nothing to compile), then the usual `Compiled
+  <source> -> <binary>` on stdout; `vilan run` below shows the whole
+  transcript. `vilan run --backend rust` runs the binary it built; it
   takes no `--watch`. Without the flag, the package's own
   `[package] backend = "js" | "rust"` decides (a package that is always
   native writes `backend = "rust"` once); the flag, when given, overrides
@@ -403,6 +407,31 @@ instead of reloading (see [the dev loop](../guide/dev-loop.md)).
 Stdout is the program's: what the build itself reports on the way (the
 `Bundled` line for each resource it carries) goes to stderr, so a
 program prints the same bytes under either backend.
+
+On the native backend the build says what it is doing, on stderr, while
+cargo compiles: who chose the backend, what it builds and where, cargo's
+own progress, and last, before the program starts, what it runs:
+
+```text
+info: building natively (`--backend rust`)
+Building ./src/main.vl natively, with cargo in ./dist/native/main
+info: the first native build here compiles the runtime and its dependencies; later builds reuse them
+   Compiling vilan-rt v0.57.0 (…)
+   Compiling main v0.0.0 (…/dist/native/main)
+Running ./dist/native/main/target/debug/main (built in 14.2s)
+```
+
+On a terminal cargo draws its progress bar in place; into a pipe or a
+file every line is plain (no colour, no redraw), and `NO_COLOR` turns
+cargo's colour off too. The first-build line appears only when the cargo
+target directory holds no build yet. A run with nothing to rebuild says
+only the backend line and `Running ./dist/native/main/target/debug/main
+(up to date)`. The backend line appears only when the backend is not
+the default, naming the flag or the manifest that chose it —
+``info: building natively (`backend = "rust"` in ./vilan.toml)``. A failed
+cargo build shows cargo's own output once, then what it means: a
+program's constant arithmetic that overflows, or a backend defect to
+report.
 
 - `--watch`: place it before the file, ahead of any program args.
 - `--no-hmr`: plain restart-the-server watching, no dev channel.

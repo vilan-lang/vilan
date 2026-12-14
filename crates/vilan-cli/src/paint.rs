@@ -1,5 +1,5 @@
 //! Coloring for the CLI's output — the `Compiled …`, `[watch] …`, `hmr: …`,
-//! `error:`/`warning:` prefixes, the test-runner summary, and the mark
+//! `error:`/`warning:`/`info:` prefixes, the test-runner summary, and the mark
 //! `vilan upgrade` prints on success, which this module dresses directly; and
 //! the ariadne diagnostics, which render themselves but now take their
 //! color/no-color verdict from here (see below).
@@ -51,6 +51,7 @@ impl Style {
     pub const BOLD_RED: Style = Style("1;31");
     pub const BOLD_GREEN: Style = Style("1;32");
     pub const BOLD_YELLOW: Style = Style("1;33");
+    pub const BOLD_CYAN: Style = Style("1;36");
     /// The brand's primary light `#F9DFE7` as a 24-bit foreground — the one
     /// style that names an exact color rather than a palette slot, for the
     /// mark itself.
@@ -155,6 +156,55 @@ pub fn stderr_enabled() -> bool {
     *ENABLED.get_or_init(|| decide(Stream::Stderr, std::io::stderr().is_terminal()))
 }
 
+/// The width, in columns, of the terminal standard error is — `None` when it is
+/// not one or the platform will not say. Read for N216's cargo progress bar,
+/// which cargo draws only at a width it is given once its output is a pipe.
+pub fn stderr_columns() -> Option<usize> {
+    if !std::io::stderr().is_terminal() {
+        return None;
+    }
+    terminal_columns().filter(|columns| *columns > 0)
+}
+
+#[cfg(unix)]
+fn terminal_columns() -> Option<usize> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `TIOCGWINSZ` writes one `winsize` through a pointer to a live
+    // local, and a descriptor that is not a terminal makes it fail, not write.
+    let answered = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+    (answered == 0).then_some(usize::from(size.ws_col))
+}
+
+#[cfg(windows)]
+fn terminal_columns() -> Option<usize> {
+    use windows_sys::Win32::System::Console::{
+        CONSOLE_SCREEN_BUFFER_INFO, GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE,
+    };
+    // SAFETY: plain WinAPI FFI — the handle is null-checked before use, and
+    // `GetConsoleScreenBufferInfo` writes through a pointer to a live local.
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        if handle.is_null() {
+            return None;
+        }
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        if GetConsoleScreenBufferInfo(handle, &raw mut info) == 0 {
+            return None;
+        }
+        usize::try_from(info.srWindow.Right - info.srWindow.Left + 1).ok()
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminal_columns() -> Option<usize> {
+    None
+}
+
 /// Paint `text` for a stdout line (`println!`), gated on stdout being a terminal.
 pub fn out(style: Style, text: &str) -> Cow<'_, str> {
     wrap(stdout_enabled(), style, text)
@@ -175,6 +225,15 @@ pub fn error_prefix() -> Cow<'static, str> {
 /// with `error:` — a colored prefix reads as one unit.
 pub fn warning_prefix() -> Cow<'static, str> {
     err(Style::BOLD_YELLOW, "warning:")
+}
+
+/// The shared `info:` prefix (cyan + bold on a terminal), beside `error:` and
+/// `warning:` and under the same gate (N216). An info line is the CLI saying
+/// what it is doing when that is not obvious from the command line: which
+/// backend it builds with and who chose it, that a first build compiles the
+/// runtime. It is never a problem with the program, so never yellow or red.
+pub fn info_prefix() -> Cow<'static, str> {
+    err(Style::BOLD_CYAN, "info:")
 }
 
 #[cfg(test)]
@@ -252,5 +311,18 @@ mod tests {
             wrap(true, Style::BOLD_YELLOW, "warning:"),
             "\x1b[1;33mwarning:\x1b[0m"
         );
+        assert_eq!(
+            wrap(true, Style::BOLD_CYAN, "info:"),
+            "\x1b[1;36minfo:\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn the_info_prefix_obeys_the_one_gate() {
+        // `NO_COLOR` over a terminal, and a pipe: the plain literal, borrowed.
+        let plain = wrap(gate(true, true), Style::BOLD_CYAN, "info:");
+        assert_eq!(plain, "info:");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(wrap(gate(false, false), Style::BOLD_CYAN, "info:"), "info:");
     }
 }
