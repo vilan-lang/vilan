@@ -28,7 +28,7 @@
 //! **A bare `auto`** (Q4) promised nothing, so it is a WARNING with the fill
 //! as its fix, and its readers read the inferred type.
 
-use super::written_types::Unwritable;
+use super::written_types::{NeededImport, Unwritable};
 use super::*;
 
 impl<'src> Analyzer<'src> {
@@ -194,6 +194,7 @@ impl<'src> Analyzer<'src> {
     pub(super) fn check_auto_annotations(&mut self) {
         let annotations = std::mem::take(&mut self.auto_annotations);
         let mut admitted: HashMap<TypeId, bool> = HashMap::default();
+        let mut planned = PlannedImports::default();
         for annotation in &annotations {
             let (owner_id, inferred) = match annotation.owner {
                 AutoOwner::Return(function_id) => {
@@ -235,14 +236,28 @@ impl<'src> Analyzer<'src> {
                 }
                 (AutoOwner::Ascription(_), None) => format!("the value is `{shown}`"),
             };
+            // A written type that agrees is current: nothing to write, and no
+            // import to plan.
+            if let Some(written_id) = annotation.written {
+                let written = written_id.get_type(self);
+                if self.auto_agrees(&written, &inferred, 0) {
+                    continue;
+                }
+            }
             let spelled = match inferred {
                 Type::Never => Err(Unwritable(
                     "`never` is not a type a file can write".to_string(),
                 )),
-                _ => self.written_spelling(&inferred, annotation.scope_id, true, &mut admitted),
+                _ => self
+                    .written_spelling_importing(&inferred, annotation.scope_id, true, &mut admitted)
+                    .and_then(|(spelling, imports)| {
+                        let file = self.source_of_id(owner_id).unwrap_or(SourceId(0));
+                        planned.admit(file, &imports)?;
+                        Ok((spelling, imports))
+                    }),
             };
             let fix = match &spelled {
-                Ok(spelling) => format!("{AUTO_REWRITE_MARK}auto {spelling}`"),
+                Ok((spelling, imports)) => auto_fix_clause(spelling, imports),
                 Err(Unwritable(reason)) => format!(" — write the type by hand: {reason}"),
             };
             match annotation.written {
@@ -258,9 +273,6 @@ impl<'src> Analyzer<'src> {
                 }
                 Some(written_id) => {
                     let written = written_id.get_type(self);
-                    if self.auto_agrees(&written, &inferred, 0) {
-                        continue;
-                    }
                     let written_shown =
                         self.pretty_print_type(&written, &SubstitutionContext::default());
                     let readers = match annotation.owner {
@@ -470,5 +482,55 @@ impl<'src> Analyzer<'src> {
         }
         (opt_in == AutoOptIn::All || self.is_exported_in(id, scope_id))
             .then(|| format!("`{}`'s type", variable.name))
+    }
+}
+
+/// The end of an `auto` diagnostic when the type can be written: the rewrite,
+/// and the imports it needs (B789) — `` — `vilan check --fix` writes `auto
+/// Column` and imports `std::ui::Column` ``. Read back by
+/// [`auto_annotation_rewrite`] and [`auto_annotation_imports`].
+fn auto_fix_clause(spelling: &str, imports: &[NeededImport<'_>]) -> String {
+    let mut clause = format!("{AUTO_REWRITE_MARK}auto {spelling}`");
+    if let Some((last, rest)) = imports.split_last() {
+        let quoted = |import: &NeededImport<'_>| format!("`{}`", import.path);
+        clause.push_str(AUTO_IMPORTS_MARK);
+        if !rest.is_empty() {
+            clause.push_str(&rest.iter().map(quoted).collect::<Vec<_>>().join(", "));
+            clause.push_str(" and ");
+        }
+        clause.push_str(&quoted(last));
+    }
+    clause
+}
+
+/// The imports one `--fix` run adds to each file, by the name each binds
+/// (B789): every rewrite in a file lands in the same round, so two `auto`s
+/// must not import two declarations under one name.
+#[derive(Default)]
+struct PlannedImports<'src> {
+    by_file: HashMap<(SourceId, &'src str), (Id, String)>,
+}
+
+impl<'src> PlannedImports<'src> {
+    /// Records `imports` for `file`, or refuses — recording none of them —
+    /// when one would bind a name another import of this run binds to a
+    /// different declaration.
+    fn admit(&mut self, file: SourceId, imports: &[NeededImport<'src>]) -> Result<(), Unwritable> {
+        for import in imports {
+            if let Some((entity, path)) = self.by_file.get(&(file, import.name))
+                && *entity != import.entity
+            {
+                return Err(Unwritable(format!(
+                    "another `auto` in this file imports `{path}`, so this file cannot also \
+                     import `{}` under the name `{}`",
+                    import.path, import.name
+                )));
+            }
+        }
+        for import in imports {
+            self.by_file
+                .insert((file, import.name), (import.entity, import.path.clone()));
+        }
+        Ok(())
     }
 }

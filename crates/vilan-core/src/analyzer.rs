@@ -770,11 +770,38 @@ const AUTO_WHERE_THE_RETURN_IS_FIXED: &str = "`auto` writes a return the toolcha
 /// [`auto_annotation_rewrite`].
 const AUTO_REWRITE_MARK: &str = " — `vilan check --fix` writes `";
 
+/// B789: after the rewrite, the imports the written type needs — ``and
+/// imports `std::ui::Column` `` — read back with [`auto_annotation_imports`].
+const AUTO_IMPORTS_MARK: &str = " and imports ";
+
 /// B570: the annotation an `auto` diagnostic's fix writes over its span
 /// (`auto str`), or `None` for any other message.
 pub fn auto_annotation_rewrite(message: &str) -> Option<&str> {
     let at = message.rfind(AUTO_REWRITE_MARK)?;
-    message[at + AUTO_REWRITE_MARK.len()..].strip_suffix('`')
+    let rest = &message[at + AUTO_REWRITE_MARK.len()..];
+    let end = rest.find('`')?;
+    let after = &rest[end + 1..];
+    (after.is_empty() || after.starts_with(AUTO_IMPORTS_MARK)).then(|| &rest[..end])
+}
+
+/// B789: the imports an `auto` diagnostic's fix adds beside its rewrite, each
+/// a whole path (`std::ui::Column`) — empty when the rewrite needs none, or
+/// for any other message. The fix is the rewrite AND these imports, never one
+/// without the other.
+pub fn auto_annotation_imports(message: &str) -> Vec<&str> {
+    let Some(at) = message.rfind(AUTO_REWRITE_MARK) else {
+        return Vec::new();
+    };
+    let rest = &message[at + AUTO_REWRITE_MARK.len()..];
+    let Some(list) = rest
+        .find('`')
+        .and_then(|end| rest[end + 1..].strip_prefix(AUTO_IMPORTS_MARK))
+    else {
+        return Vec::new();
+    };
+    // "`a`", "`a` and `b`", "`a`, `b` and `c`": the quoted paths sit at the
+    // odd pieces of a split on the backtick.
+    list.split('`').skip(1).step_by(2).collect()
 }
 
 /// B535's quick-fix data: the import statement the refusal `message` names

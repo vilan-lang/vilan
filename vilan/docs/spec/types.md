@@ -1322,8 +1322,15 @@ function's callers, a binding's uses, hover; and `vilan check` (and
 `build`, `run`, `test`) compares the two and refuses a difference as
 **stale**, naming how many callers were checked against the written type
 in the meantime. `vilan check --fix` rewrites it, and a bare `auto`,
-which promised nothing yet, is a warning the same command fills. In a
-program that checks, deleting every `auto` changes nothing it does.
+which promised nothing yet, is a warning the same command fills. Either
+way the type is written the shortest way the file can name it — by
+name, then through a module it imports — and a name it can reach
+neither way is written bare with its import added, merged into the
+file's imports where `vilan fmt` would put them (`auto Column` and
+`import std::ui::Column;`). A name the file already uses for something
+else, or a type `[internal]` to std, is left for a hand, the warning
+saying why. In a program that checks, deleting every `auto` changes
+nothing it does.
 
 ```vilan,fragment
 fun load(): auto List<str> { … }         // callers read List<str>

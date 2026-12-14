@@ -214,11 +214,14 @@ fn b570_a_stale_stage_type_is_rewritten_to_the_bare_trait() {
     );
 }
 
-/// Q7 (RULED): a type is written the shortest way the FILE can name it and
-/// never by adding an import; a type it cannot name is declined with the
-/// import that would let it.
+/// Q7 (RULED), as B789 amends it for `auto`: a type is written the shortest
+/// way the FILE can name it — by name, then through a module it imports — and
+/// a name it reaches neither way is written bare, its import named beside the
+/// rewrite so `--fix` adds both. Before B789 this pin held "write the type by
+/// hand", quoting the import; it now pins the fill AND the import (the door-(b)
+/// trait `Pipe` the abbreviation writes, at its own module's path).
 #[test]
-fn b570_a_type_the_file_cannot_name_is_declined_with_the_import() {
+fn b789_a_type_the_file_cannot_name_is_filled_with_its_import() {
     let warnings = warnings(
         r#"
         import std::reactive::SignalCell;
@@ -233,13 +236,286 @@ fn b570_a_type_the_file_cannot_name_is_declined_with_the_import() {
         "#,
     );
     assert!(
+        warnings.contains(
+            &"unfilled `auto`: `doubled` returns `Derive<SignalCell<i32>, i32, i32>` — `vilan \
+              check --fix` writes `auto Pipe<i32>` and imports `std::reactive::Pipe`"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789, the owner's case: a file holding `std::ui`'s functions but not the
+/// type they build.
+#[test]
+fn b789_an_unfilled_auto_names_the_import_its_type_needs() {
+    let warnings = warnings(
+        r#"
+        import std::ui::{ column, text };
+
+        fun page(): auto {
+            column().child(text())
+        }
+
+        fun main() {
+            let _ = page();
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `page` returns `Column` — `vilan check --fix` writes `auto \
+              Column` and imports `std::ui::Column`"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789 rule 2: a name the file already binds — its own declaration — is
+/// never imported over: the fill stays for a hand, and says why.
+#[test]
+fn b789_a_name_the_file_declares_is_not_imported_over() {
+    let warnings = warnings(
+        r#"
+        struct ListIterator {}
+
+        fun numbers(): auto {
+            [1, 2].iter()
+        }
+
+        fun main() {
+            let _ = (numbers(), ListIterator {});
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `numbers` returns `ListIterator<i32>` — write the type by hand: \
+              `ListIterator` already names something else here, so this file cannot import \
+              `std::iterator::ListIterator` under that name"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789 rule 2, from an inner scope: a local of the same name would shadow
+/// the import where the annotation stands, so the file-level import is not
+/// written either.
+#[test]
+fn b789_a_name_a_local_shadows_is_not_imported() {
+    let warnings = warnings(
+        r#"
+        fun main() {
+            let ListIterator = 1;
+            let numbers: auto = [1, 2].iter();
+            let _ = (numbers, ListIterator);
+        }
+        "#,
+    );
+    assert!(
         warnings.iter().any(|warning| warning.starts_with(
-            "unfilled `auto`: `doubled` returns `Derive<SignalCell<i32>, i32, i32>` — write the \
-             type by hand: this file can reach `Pipe` neither by name nor through a module it \
-             imports"
+            "unfilled `auto`: `numbers` is `ListIterator<i32>` — write the type by hand: \
+             `ListIterator` already names something else here"
         )),
         "{warnings:#?}"
     );
+}
+
+/// B789 rule 3: a type naming several declarations the file cannot reach
+/// names every import, each once, in the order the type mentions them.
+#[test]
+fn b789_every_import_a_type_needs_is_named() {
+    let warnings = warnings(
+        r#"
+        import std::reactive::SignalCell;
+
+        fun both(cell: SignalCell<i32>): auto {
+            ([1].iter(), cell.derive(|value| value * 2), [2].iter())
+        }
+
+        fun main() {
+            let _ = both(SignalCell::new(3));
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `both` returns `(ListIterator<i32>, Derive<SignalCell<i32>, i32, \
+              i32>, ListIterator<i32>)` — `vilan check --fix` writes `auto (ListIterator<i32>, \
+              Pipe<i32>, ListIterator<i32>)` and imports `std::iterator::ListIterator` and \
+              `std::reactive::Pipe`"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789 rule 3: one name that cannot be imported blocks the whole fill — no
+/// rewrite, no import — and the message names that one.
+#[test]
+fn b789_one_unimportable_name_blocks_the_whole_fill() {
+    let warnings = warnings(
+        r#"
+        import std::reactive::SignalCell;
+
+        struct Pipe {}
+
+        fun both(cell: SignalCell<i32>): auto {
+            ([1].iter(), cell.derive(|value| value * 2))
+        }
+
+        fun main() {
+            let _ = (both(SignalCell::new(3)), Pipe {});
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `both` returns `(ListIterator<i32>, Derive<SignalCell<i32>, i32, \
+              i32>)` — write the type by hand: `Pipe` already names something else here, so \
+              this file cannot import `std::reactive::Pipe` under that name"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789 rule 4: a type `[internal]` to std is refused as before — no import
+/// can reach it.
+#[test]
+fn b789_an_internal_type_is_still_refused() {
+    let warnings = warnings(
+        r#"
+        import std::reactive::trace_hooks;
+
+        fun main() {
+            let hooks: auto = trace_hooks;
+            let _ = hooks;
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `hooks` is `Shared<TraceHooks>` — write the type by hand: \
+              `TraceHooks` is `[internal]` to std, so this file cannot name it"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789 rule 5: a stale `auto` whose new type needs an import names it as an
+/// unfilled one does.
+#[test]
+fn b789_a_stale_auto_names_the_import_its_new_type_needs() {
+    assert_fails_with(
+        r#"
+        fun numbers(): auto i32 {
+            [1, 2].iter()
+        }
+
+        fun main() {
+            let _ = numbers();
+        }
+        "#,
+        "stale `auto`: `numbers` now returns `ListIterator<i32>`, not the written `auto i32`, \
+         and its 1 caller was checked against it — `vilan check --fix` writes `auto \
+         ListIterator<i32>` and imports `std::iterator::ListIterator`",
+    );
+}
+
+/// B789: every position `auto` stands at takes the import — a module `let`, a
+/// local `let`, a stale local, and an ascription.
+#[test]
+fn b789_every_auto_position_names_its_import() {
+    let source = r#"
+        let module_level: auto = [1].iter();
+
+        fun main() {
+            let local: auto = [2].iter();
+            let ascribed = [3].iter() as auto;
+            let _ = (module_level, local, ascribed);
+        }
+    "#;
+    let warnings = warnings(source);
+    for expected in [
+        "unfilled `auto`: `module_level` is `ListIterator<i32>`",
+        "unfilled `auto`: `local` is `ListIterator<i32>`",
+        "unfilled `auto`: `.iter()` returns `ListIterator<i32>`",
+    ] {
+        let message = format!(
+            "{expected} — `vilan check --fix` writes `auto ListIterator<i32>` and imports \
+             `std::iterator::ListIterator`"
+        );
+        assert!(warnings.contains(&message), "{message}\n{warnings:#?}");
+    }
+    assert_fails_with(
+        r#"
+        fun main() {
+            let local: auto str = [2].iter();
+            let _ = local;
+        }
+        "#,
+        "stale `auto`: `local` is now `ListIterator<i32>`, not the written `auto str`, and its \
+         uses were checked against it — `vilan check --fix` writes `auto ListIterator<i32>` and \
+         imports `std::iterator::ListIterator`",
+    );
+}
+
+/// B789: a qualified spelling reads what a qualified TYPE PATH reads — a
+/// module's own members — never the submodules its directory holds. With
+/// `std::ui::kit` imported, B570's writer reached `Column` through the child
+/// directory `buttons` (whose file imports it) and wrote `kit::buttons::Column`,
+/// which does not resolve; `--fix` then rewrote it every round until it gave
+/// up. The type is imported instead.
+#[test]
+fn b789_a_qualified_spelling_never_reaches_through_a_child_directory() {
+    let warnings = warnings(
+        r#"
+        import std::ui::column;
+        import std::ui::kit;
+
+        fun page(): auto {
+            column()
+        }
+
+        fun main() {
+            let _ = (page(), kit::button("a", || {}));
+        }
+        "#,
+    );
+    assert!(
+        warnings.contains(
+            &"unfilled `auto`: `page` returns `Column` — `vilan check --fix` writes `auto \
+              Column` and imports `std::ui::Column`"
+                .to_string()
+        ),
+        "{warnings:#?}"
+    );
+}
+
+/// B789: the fix data reads back off the message — the annotation alone, and
+/// the imports beside it — and a message without imports reads none.
+#[test]
+fn b789_the_rewrite_and_its_imports_read_back_off_the_message() {
+    use vilan_core::analyzer::{auto_annotation_imports, auto_annotation_rewrite};
+    let one = "unfilled `auto`: `page` returns `Column` — `vilan check --fix` writes `auto \
+         Column` and imports `std::ui::Column`";
+    assert_eq!(auto_annotation_rewrite(one), Some("auto Column"));
+    assert_eq!(auto_annotation_imports(one), vec!["std::ui::Column"]);
+    let three = "unfilled `auto`: `t` is `(A, B, C)` — `vilan check --fix` writes `auto (A, B, \
+         C)` and imports `a::A`, `b::B` and `c::C`";
+    assert_eq!(auto_annotation_rewrite(three), Some("auto (A, B, C)"));
+    assert_eq!(auto_annotation_imports(three), vec!["a::A", "b::B", "c::C"]);
+    let none = "unfilled `auto`: `n` is `i32` — `vilan check --fix` writes `auto i32`";
+    assert_eq!(auto_annotation_rewrite(none), Some("auto i32"));
+    assert!(auto_annotation_imports(none).is_empty());
+    let by_hand = "unfilled `auto`: `n` is `X` — write the type by hand: this file cannot \
+         reach `X`";
+    assert_eq!(auto_annotation_rewrite(by_hand), None);
+    assert!(auto_annotation_imports(by_hand).is_empty());
 }
 
 /// §2: `auto` stands only where a type is inferred.

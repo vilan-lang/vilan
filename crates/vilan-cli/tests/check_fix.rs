@@ -273,6 +273,296 @@ fn b570_the_exported_opt_in_writes_auto_on_exported_items_only() {
     assert!(model.contains("let hidden = 3;"), "{model}");
 }
 
+/// B789: `--fix` on `dir` twice — the first run's output and the text it
+/// left, whether the result then checks clean and `vilan fmt --check` passes,
+/// and whether the second run changed nothing.
+struct AutoImportRun {
+    stdout: String,
+    text: String,
+    checks_clean: bool,
+    formatted: bool,
+    second_is_a_no_op: bool,
+}
+
+fn fix_auto_imports(dir: &Path) -> AutoImportRun {
+    let output = vilan(dir, &["check", "--fix", "."]);
+    let stdout = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{stdout}");
+    let text = entry(dir);
+    let check = vilan(dir, &["check", "."]);
+    let checks_clean = check.status.success()
+        && !String::from_utf8_lossy(&check.stdout).contains("Warning")
+        && !String::from_utf8_lossy(&check.stderr).contains("Warning");
+    let formatted = vilan(dir, &["fmt", "--check", "."]).status.success();
+    let second = vilan(dir, &["check", "--fix", "."]);
+    let second_is_a_no_op = second.status.success() && entry(dir) == text;
+    let _ = std::fs::remove_dir_all(dir);
+    AutoImportRun {
+        stdout,
+        text,
+        checks_clean,
+        formatted,
+        second_is_a_no_op,
+    }
+}
+
+/// B789, the owner's case end to end: a file holding `std::ui`'s functions
+/// but not the types they build. One run writes every `auto` AND merges the
+/// types into the existing `std::ui` brace set where the import organizer
+/// would put them; the file then checks clean, `vilan fmt --check` passes,
+/// and a second run changes nothing.
+#[test]
+fn b789_an_auto_fill_imports_its_type_into_the_existing_group() {
+    let dir = temp_package(
+        "auto_import_owner",
+        concat!(
+            "import std::ui::{ column, row, text };\n",
+            "\n",
+            "fun app(): auto {\n",
+            "\tcolumn().child(toolbar()).child(page())\n",
+            "}\n",
+            "\n",
+            "fun toolbar(): auto {\n",
+            "\trow().child(\"tools\")\n",
+            "}\n",
+            "\n",
+            "fun page(): auto {\n",
+            "\tcolumn().child(text().child(\"Main content\"))\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tlet _ = app();\n",
+            "}\n",
+        ),
+    );
+    let run = fix_auto_imports(&dir);
+    assert!(
+        run.stdout.contains("fixed 3 `auto` annotations in 1 file"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.text.starts_with(
+            "import std::ui::{ Column, Row, column, row, text };\n\nfun app(): auto Column {\n"
+        ),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text.contains("fun toolbar(): auto Row {"),
+        "{}",
+        run.text
+    );
+    assert!(
+        run.text.contains("fun page(): auto Column {"),
+        "{}",
+        run.text
+    );
+    assert!(run.checks_clean, "{}", run.text);
+    assert!(run.formatted, "{}", run.text);
+    assert!(run.second_is_a_no_op, "a second run changes nothing");
+}
+
+/// B789: a module the file imports nothing from gets its own line, sorted
+/// among the file's imports.
+#[test]
+fn b789_a_new_module_gets_its_own_import_line_in_order() {
+    let dir = temp_package(
+        "auto_import_line",
+        concat!(
+            "import std::io::print;\n",
+            "\n",
+            "fun numbers(): auto {\n",
+            "\t[1, 2].iter()\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tprint(numbers().count());\n",
+            "}\n",
+        ),
+    );
+    let run = fix_auto_imports(&dir);
+    assert_eq!(
+        run.text,
+        concat!(
+            "import std::io::print;\n",
+            "import std::iterator::ListIterator;\n",
+            "\n",
+            "fun numbers(): auto ListIterator<i32> {\n",
+            "\t[1, 2].iter()\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tprint(numbers().count());\n",
+            "}\n",
+        )
+    );
+    assert!(run.checks_clean && run.formatted && run.second_is_a_no_op);
+}
+
+/// B789: a file with no import at all gains its first, as its first line.
+#[test]
+fn b789_a_file_without_imports_gains_its_first() {
+    let dir = temp_package(
+        "auto_import_none",
+        "fun main() {\n\tlet numbers: auto = [1, 2].iter();\n\tlet _ = numbers;\n}\n",
+    );
+    let run = fix_auto_imports(&dir);
+    assert_eq!(
+        run.text,
+        "import std::iterator::ListIterator;\nfun main() {\n\tlet numbers: auto ListIterator<i32> = \
+         [1, 2].iter();\n\tlet _ = numbers;\n}\n"
+    );
+    assert!(run.checks_clean && run.formatted && run.second_is_a_no_op);
+}
+
+/// B789: a file's `mod self;` stays its first statement (B415) — the first
+/// import goes below it. `insert_import` wrote it at offset 0, above the
+/// statement, and the file no longer parsed.
+#[test]
+fn b789_a_first_import_goes_below_mod_self() {
+    let dir = temp_package(
+        "auto_import_mod_self",
+        "mod self;\n\nfun main() {\n\tlet numbers: auto = [1, 2].iter();\n\tlet _ = numbers;\n}\n",
+    );
+    let run = fix_auto_imports(&dir);
+    assert!(
+        run.text
+            .starts_with("mod self;\n\nimport std::iterator::ListIterator;\n"),
+        "{}",
+        run.text
+    );
+    assert!(run.checks_clean && run.formatted && run.second_is_a_no_op);
+}
+
+/// B789: a brace set the new names push past the line is laid out as `vilan
+/// fmt` lays it — the file was canonical, so it stays canonical.
+#[test]
+fn b789_a_group_that_outgrows_the_line_is_laid_out_as_fmt_would() {
+    let dir = temp_package(
+        "auto_import_wrap",
+        concat!(
+            "import std::ui::{ column, each, each_by, each_values, hovered, mount_root, row, style, text };\n",
+            "\n",
+            "fun page(): auto {\n",
+            "\tcolumn().child(row()).child(text())\n",
+            "}\n",
+            "\n",
+            "fun main() {\n",
+            "\tlet _ = page();\n",
+            "}\n",
+        ),
+    );
+    assert!(vilan(&dir, &["fmt", "--check", "."]).status.success());
+    let run = fix_auto_imports(&dir);
+    assert!(
+        run.text
+            .starts_with("import std::ui::{\n\tColumn,\n\tcolumn,\n\teach,\n"),
+        "{}",
+        run.text
+    );
+    assert!(run.checks_clean && run.formatted && run.second_is_a_no_op);
+}
+
+/// B789 rules 3 and 7: a type needing two imports gets both — one a fresh
+/// line, one merged into the file's own `pkg` import — at the paths that name
+/// the declarations; and two `auto`s naming two different `Square`s import
+/// only the first: the second is refused in the same run, and after it, by
+/// the name the first import now holds.
+#[test]
+fn b789_every_import_lands_and_one_name_never_imports_two_declarations() {
+    let dir = temp_tree(
+        "auto_import_pkg",
+        &[
+            ("vilan.toml", "[package]\nname = \"app\"\n"),
+            (
+                "src/main.vl",
+                concat!(
+                    "import pkg::left::make_left;\n",
+                    "import pkg::right::make_right;\n",
+                    "\n",
+                    "fun both(): auto {\n",
+                    "\t([1].iter(), make_left())\n",
+                    "}\n",
+                    "\n",
+                    "fun other(): auto {\n",
+                    "\tmake_right()\n",
+                    "}\n",
+                    "\n",
+                    "fun main() {\n",
+                    "\tlet _ = (both(), other());\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "src/left.vl",
+                "export struct Square {\n\tside: i32,\n}\n\nexport fun make_left(): Square {\n\tSquare { side = 1 }\n}\n",
+            ),
+            (
+                "src/right.vl",
+                "export struct Square {\n\tside: i32,\n}\n\nexport fun make_right(): Square {\n\tSquare { side = 2 }\n}\n",
+            ),
+        ],
+    );
+    let (_, out, err) = run(&dir, &["check", "."]);
+    let before = format!("{out}{err}");
+    assert!(
+        before.contains(
+            "another `auto` in this file imports `pkg::left::Square`, so this file cannot also \
+             import `pkg::right::Square` under the name `Square`"
+        ),
+        "{before}"
+    );
+    let (fixed, stdout, stderr) = run(&dir, &["check", "--fix", "."]);
+    let text = read(&dir, "src/main.vl");
+    let (_, out, err) = run(&dir, &["check", "."]);
+    let after = format!("{out}{err}");
+    let formatted = vilan(&dir, &["fmt", "--check", "."]).status.success();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(fixed, "{stdout}{stderr}");
+    assert!(
+        text.starts_with(concat!(
+            "import std::iterator::ListIterator;\n",
+            "import pkg::left::{ Square, make_left };\n",
+            "import pkg::right::make_right;\n",
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("fun both(): auto (ListIterator<i32>, Square) {"),
+        "{text}"
+    );
+    assert!(text.contains("fun other(): auto {"), "{text}");
+    assert!(
+        after.contains(
+            "`Square` already names something else here, so this file cannot import \
+             `pkg::right::Square` under that name"
+        ),
+        "{after}"
+    );
+    assert!(formatted, "{text}");
+}
+
+/// B789 rule 5: a stale `auto` whose new type needs an import is rewritten
+/// and imported in one run.
+#[test]
+fn b789_a_stale_auto_is_rewritten_with_its_import() {
+    let dir = temp_package(
+        "auto_import_stale",
+        "fun numbers(): auto i32 {\n\t[1, 2].iter()\n}\n\nfun main() {\n\tlet _ = numbers();\n}\n",
+    );
+    let run = fix_auto_imports(&dir);
+    assert_eq!(
+        run.text,
+        "import std::iterator::ListIterator;\nfun numbers(): auto ListIterator<i32> {\n\t[1, 2].iter()\n}\n\nfun main() {\n\tlet _ = numbers();\n}\n"
+    );
+    assert!(run.checks_clean && run.formatted && run.second_is_a_no_op);
+}
+
 #[test]
 fn a_literal_counter_is_declared_usize_and_its_other_uses_convert_in_later_rounds() {
     let dir = temp_package(
