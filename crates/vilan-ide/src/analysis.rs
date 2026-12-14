@@ -315,6 +315,37 @@ pub(crate) fn nominal_type_id(program: &Program, type_id: TypeId) -> Option<Id> 
     }
 }
 
+/// Whether `function` is a trait member whose result `result` is that trait's
+/// own bare `Self` — so a call on a concrete receiver returns the RECEIVER's
+/// type (E372).
+///
+/// Inside a trait, `Self` is the argument-free `Type::Trait(trait, [])`, and a
+/// member's `self` parameter is typed as it; the analyzer's call typing
+/// specializes exactly this (a `self` typed as a trait's abstract self, a
+/// return mentioning that trait) to the receiver. Completion reads
+/// declarations without a call to type, so it asks the same question of the
+/// signature: the receiver parameter and the result name one trait's abstract
+/// self type. Compared by STRUCTURE, never by id: a written `Self` interns a
+/// slot of its own, so the receiver's and the result's ids differ. A `Self`
+/// nested in a type argument (`Option<Self>`) is not this case — its head
+/// names the members already.
+pub(crate) fn returns_trait_self(
+    program: &Program,
+    function: &vilan_core::analyzer::Function<'_>,
+    result: TypeId,
+) -> bool {
+    let abstract_self = |type_id: TypeId| match program.type_id_to_type_map.get(&type_id) {
+        Some(Type::Trait(trait_id, arguments)) if arguments.is_empty() => Some(*trait_id),
+        _ => None,
+    };
+    let receiver_trait = function
+        .parameters
+        .first()
+        .and_then(|receiver| program.parameters.get(receiver))
+        .and_then(|receiver| abstract_self(receiver.type_id));
+    receiver_trait.is_some() && receiver_trait == abstract_self(result)
+}
+
 /// The declared type of a `let`/`mut` binding or a parameter.
 pub(crate) fn binding_type_id(program: &Program, binding: Id) -> Option<TypeId> {
     program
