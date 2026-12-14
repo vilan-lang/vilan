@@ -43,6 +43,11 @@ written down.
 <!-- family: tooling -->
 **An unknown key inside any `vilan.toml` table is warned about, naming the table and, when one is close, the key you meant: "`[package]` has no key `defualt-entry` (ignored); did you mean `default-entry`?" (N215).** Only an unknown top-level section warned before; a mistyped key in `[package]`, `[library]`, `[library.layer.<name>]`, `[project]`, `[entry.<name>]`, `[build]`, `[[build.hook]]`, `[fmt]`, `[macro]` or a dependency's table did nothing, silently. It stays a warning, never an error, so an older toolchain keeps reading a newer manifest; `[lints]` and `[check]` still refuse an unknown key, as they did. The names the user chooses (dependency names, entry names, layer names) are not keys and are never checked. The known keys are read off the manifest's own structs, not a second list, and a pin holds the editor's JSON schema and the language server's completion to that same set (which also replaces N172's `[build]`-only pin). The CLI prints the warnings as `warning: <path>/vilan.toml: <message>` (the path first now, so a closing question reads cleanly), and the language server, which dropped a manifest's warnings, now publishes each on the `vilan.toml` as a warning beside any failure it already showed. `[build] hmr`, ignored as a user knob since A13, is now one of these warnings.
 
+---
+
+<!-- family: tooling -->
+**The opening tag of a typed element is highlighted as a tag: `<column style(..)>` painted `column` as a function and `style` as a method, over a `</column>` that was a tag (E374).** A tag whose name resolves to an `[element]` function (every `std::ui` kind) lowers to a call of it, and each head item to a method of what it returns, so the language server held a reference on exactly the tag's name and each item's name; those tied with the markup's own tokens and won. A token on a span the markup paints is now dropped, as the web lowering's scaffolding token always was, so a typed element reads like a web one: the name is a tag in both halves and a head item's name is an attribute, whether the head is on one line or several. The expression inside an item's parentheses and an expression child keep their own colours, and the same chain written as calls (`column().style(..)`) is still a function and its methods.
+
 ## v0.57.0 — 2026-12-04
 
 <!-- family: breaking -->
