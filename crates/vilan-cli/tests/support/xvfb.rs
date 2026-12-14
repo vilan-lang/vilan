@@ -115,6 +115,12 @@ impl Running {
         running
     }
 
+    /// The program renamed its window: the injector finds it by `title` from
+    /// now on.
+    pub fn retitle(&mut self, title: &str) {
+        self.title = title.to_string();
+    }
+
     /// The process group of the run: `xvfb-run`'s pid, which leads it.
     pub fn group(&self) -> u32 {
         self.child.id()

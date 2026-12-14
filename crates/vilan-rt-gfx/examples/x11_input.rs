@@ -23,6 +23,19 @@
 //! server has handled every one of them when it exits. The display is
 //! `DISPLAY` (and `XAUTHORITY`), as for any X client.
 //!
+//!     x11_input --title "vilan options" props
+//!     x11_input --title "vilan options" watch 4
+//!
+//! `props` prints what the X server holds for the window (F198): its
+//! geometry in the root window's coordinates, its `WM_NORMAL_HINTS` size
+//! limits, the decorations field of its `_MOTIF_WM_HINTS` and its title, one
+//! line each. `watch N` prints `watching`, then the next N client messages
+//! about the window that reach the root window — the requests a window
+//! manager would act on (`_NET_WM_MOVERESIZE` for a drag, `_NET_WM_STATE`,
+//! `WM_CHANGE_STATE`) — one line each, and exits; under xvfb no window
+//! manager runs, so nothing acts on them and this is how a test sees them
+//! sent. It gives up after a minute with an error.
+//!
 //!     x11_input clipboard read
 //!     x11_input clipboard own "some text"
 //!
@@ -87,6 +100,11 @@ mod x11 {
                 "press" => commands.push(Command::Press),
                 "release" => commands.push(Command::Release),
                 "close" => commands.push(Command::Close),
+                "props" => commands.push(Command::Props),
+                "watch" => {
+                    let count: u32 = words.next().ok_or("watch needs a count")?.parse()?;
+                    commands.push(Command::Watch(count));
+                }
                 "wheel" => {
                     let button = match words.next().map(String::as_str) {
                         Some("up") => WHEEL_UP,
@@ -190,6 +208,8 @@ mod x11 {
                         )?;
                     }
                 }
+                Command::Props => super::props::print(&connection, root, window)?,
+                Command::Watch(count) => super::props::watch(&connection, root, window, count)?,
                 Command::Close => {
                     let protocols = atom(&connection, b"WM_PROTOCOLS")?;
                     let delete_window = atom(&connection, b"WM_DELETE_WINDOW")?;
@@ -213,6 +233,10 @@ mod x11 {
         /// The modifiers held around it, and the key's keysym.
         Key(Held, u32),
         Close,
+        /// Print the window's geometry, size hints, decorations and title.
+        Props,
+        /// Print the next N client messages about the window sent to the root.
+        Watch(u32),
     }
 
     /// The modifiers a `key` holds around its key.
@@ -260,7 +284,7 @@ mod x11 {
     }
 
     /// The viewable child of the root window whose title is `title`.
-    fn find_window(
+    pub fn find_window(
         connection: &impl Connection,
         root: Window,
         title: &str,
@@ -284,6 +308,128 @@ mod x11 {
             }
         }
         Err(format!("no viewable window titled {title:?}").into())
+    }
+}
+
+/// `props` and `watch N` (F198): a window's options as the X server holds
+/// them, and the requests the window sends a window manager.
+#[cfg(target_os = "linux")]
+mod props {
+    use std::time::Duration;
+
+    use x11rb::connection::Connection;
+    use x11rb::properties::WmSizeHints;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, Window,
+    };
+
+    use super::x11::{Failure, atom};
+
+    /// How long `watch` may wait for its messages before it is a failure.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    pub fn print(
+        connection: &impl Connection,
+        root: Window,
+        window: Window,
+    ) -> Result<(), Failure> {
+        let geometry = connection.get_geometry(window)?.reply()?;
+        let at = connection
+            .translate_coordinates(window, root, 0, 0)?
+            .reply()?;
+        println!(
+            "geometry {} {} {} {}",
+            at.dst_x, at.dst_y, geometry.width, geometry.height
+        );
+        let hints = WmSizeHints::get(connection, window, AtomEnum::WM_NORMAL_HINTS)?
+            .reply()?
+            .unwrap_or_default();
+        let size = |size: Option<(i32, i32)>| {
+            size.map_or_else(
+                || "none".to_string(),
+                |(width, height)| format!("{width}x{height}"),
+            )
+        };
+        println!(
+            "normal-hints min={} max={}",
+            size(hints.min_size),
+            size(hints.max_size)
+        );
+        // `_MOTIF_WM_HINTS`: flags, functions, decorations, input mode,
+        // status; the decorations field counts when flag bit 1 is set.
+        let motif = atom(connection, b"_MOTIF_WM_HINTS")?;
+        let hints = connection
+            .get_property(false, window, motif, motif, 0, 5)?
+            .reply()?;
+        let fields: Vec<u32> = hints.value32().map(Iterator::collect).unwrap_or_default();
+        match fields.as_slice() {
+            [flags, _, decorations, ..] if flags & 2 != 0 => {
+                println!("motif decorations={decorations}")
+            }
+            _ => println!("motif decorations=none"),
+        }
+        let net_name = atom(connection, b"_NET_WM_NAME")?;
+        let utf8 = atom(connection, b"UTF8_STRING")?;
+        let title = connection
+            .get_property(false, window, net_name, utf8, 0, 1024)?
+            .reply()?;
+        println!("title {}", String::from_utf8_lossy(&title.value));
+        Ok(())
+    }
+
+    pub fn watch(
+        connection: &impl Connection,
+        root: Window,
+        window: Window,
+        count: u32,
+    ) -> Result<(), Failure> {
+        std::thread::spawn(|| {
+            std::thread::sleep(LIMIT);
+            eprintln!("x11_input: the watched messages did not all come in {LIMIT:?}");
+            std::process::exit(2);
+        });
+        // Many clients may select SubstructureNotify on the root (only one may
+        // redirect): a message sent with that mask reaches this one too.
+        connection.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )?;
+        connection.get_input_focus()?.reply()?;
+        println!("watching");
+        let state = atom(connection, b"_NET_WM_STATE")?;
+        let mut seen = 0;
+        while seen < count {
+            if let Event::ClientMessage(message) = connection.wait_for_event()?
+                && message.window == window
+            {
+                let name = connection.get_atom_name(message.type_)?.reply()?.name;
+                let name = String::from_utf8_lossy(&name).to_string();
+                let data = message.data.as_data32();
+                let words: Vec<String> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        // `_NET_WM_STATE`'s second and third words are atoms.
+                        if message.type_ == state && (index == 1 || index == 2) && *value != 0 {
+                            connection
+                                .get_atom_name(*value)
+                                .ok()
+                                .and_then(|cookie| cookie.reply().ok())
+                                .map_or_else(
+                                    || value.to_string(),
+                                    |reply| String::from_utf8_lossy(&reply.name).to_string(),
+                                )
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                    .collect();
+                println!("message {name} {}", words.join(" "));
+                seen += 1;
+            }
+        }
+        Ok(())
     }
 }
 

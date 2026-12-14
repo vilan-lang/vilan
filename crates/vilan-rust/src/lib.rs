@@ -21119,6 +21119,12 @@ fn gfx_host_function(symbol: &str) -> Option<(&'static str, &'static [usize])> {
         ("__gfx_on_frame", "on_frame", &[]),
         ("__gfx_on_event", "on_event", &[]),
         ("__gfx_window_number", "window_number", &[]),
+        // F198: a window's options. Set before the open (held by the host and
+        // taken by the next `__gfx_open` call), changed on an open window, and
+        // its title, a string, through a call of its own.
+        ("__gfx_open_option", "open_option", &[]),
+        ("__gfx_window_set", "window_set", &[]),
+        ("__gfx_set_title", "set_title", &[1]),
         ("__gfx_event_next", "event_next", &[]),
         ("__gfx_event_number", "event_number", &[]),
         ("__gfx_event_integer", "event_integer", &[]),
