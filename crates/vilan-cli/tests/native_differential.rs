@@ -5292,10 +5292,15 @@ fn an_injected_nurserys_spawn_is_owned_on_both_backends() {
             "nurseries=0 value=12\nfetched 3\ndone\n",
             "backend {backend:?}"
         );
+        // The program's stderr: a native run's own lines come before it (N216).
+        let said = if backend.is_some() {
+            program_stderr(&output)
+        } else {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        };
         assert!(
-            output.stderr.is_empty(),
-            "a cancelled owned task reports nothing (backend {backend:?}): {}",
-            String::from_utf8_lossy(&output.stderr)
+            said.is_empty(),
+            "a cancelled owned task reports nothing (backend {backend:?}): {said}"
         );
     }
 }
@@ -7929,6 +7934,26 @@ fn a_constant_overflow_is_reported_as_the_programs_not_the_backends() {
         !message.contains("BACKEND defect"),
         "an overflow the program wrote is not a backend defect: {message}"
     );
+    // N216: cargo's output is passed through as it runs now, and a failure is
+    // not printed a second time from what was kept for the reading above:
+    // rustc's refusal and cargo's trailer each appear ONCE, before the CLI's
+    // own sentence.
+    assert_eq!(
+        message
+            .matches("error: this arithmetic operation will overflow")
+            .count(),
+        1,
+        "rustc's refusal is shown once: {message}"
+    );
+    assert_eq!(
+        message.matches("error: could not compile").count(),
+        1,
+        "cargo's trailer is shown once: {message}"
+    );
+    assert!(
+        message.find("error: could not compile") < message.find("the PROGRAM overflows"),
+        "cargo's account first, then the reading of it: {message}"
+    );
     let javascript = vilan(&staged)
         .args(["run", "native_probe_overflow.vl"])
         .output()
@@ -9307,7 +9332,7 @@ fn a_failing_program_exits_one_on_both_backends_without_rusts_banner() {
             "{file}: the probe must get as far as its own output, or this pin is \
              asserting nothing about the failure"
         );
-        let stderr = String::from_utf8_lossy(&native.stderr);
+        let stderr = program_stderr(&native);
         // Rust's banner names its THREAD (`thread 'main' panicked at
         // src/main.rs:..`); a vilan panic's own report (debugging.md S0) is
         // `panicked at <the .vl site>: <message>`, which node prints too.
@@ -14313,10 +14338,37 @@ fn a_trait_objects_print_and_its_tables_are_identical_on_both_backends() {
 // ---------------------------------------------------------------------------
 
 /// What one backend did with one run: stdout, stderr, exit code.
+///
+/// `stderr` is the PROGRAM's: a native run's own lines before it (N216) are
+/// split off by [`split_native_stderr`].
 struct Run {
     stdout: String,
     stderr: String,
     code: Option<i32>,
+}
+
+/// N216: `vilan run --backend rust` says what it is doing on standard error
+/// before the program starts — the backend line, the build's progress — and
+/// its last line is `Running <binary> (…)`. Everything after that line is the
+/// program's. Answers `(the CLI's, the program's)`; a build that never reached
+/// a binary has no `Running` line, and then all of it is answered as the
+/// program's, so a failure's message stays where the pins read it.
+fn split_native_stderr(stderr: &str) -> (&str, &str) {
+    let mut offset = 0;
+    for line in stderr.split_inclusive('\n') {
+        offset += line.len();
+        if line.starts_with("Running ") {
+            return stderr.split_at(offset);
+        }
+    }
+    ("", stderr)
+}
+
+/// The program's own standard error out of a `vilan run --backend rust`
+/// ([`split_native_stderr`]).
+fn program_stderr(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    split_native_stderr(&stderr).1.to_string()
 }
 
 fn run_on(staged: &Path, backend: Option<&str>, program: &str) -> Run {
@@ -14334,7 +14386,11 @@ fn run_on_in(staged: &Path, backend: Option<&str>, program: &str, target: &Path)
     let output = command.arg(program).output().expect("run vilan");
     Run {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr: if backend == Some("rust") {
+            program_stderr(&output)
+        } else {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        },
         code: output.status.code(),
     }
 }
@@ -20134,4 +20190,225 @@ fn keys_composed_keys_leave_nothing_live_natively() {
         twin_compositions, None,
         "a keyless program composes nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// N216 slice 1: a native build says what it is doing.
+// ---------------------------------------------------------------------------
+
+/// A program with output on both streams: `out` on standard output, `dbg`'s
+/// line on standard error.
+const N216_PROBE: &str = "import std::io::print;\n\nfun main() {\n\tlet answer = 42;\n\tprint(\"out\");\n\tdbg(answer);\n}\n";
+
+/// A cargo target directory of this test's own, EMPTIED first: the first-build
+/// line is about a target with no debug build in it.
+fn n216_cold_target(tag: &str) -> PathBuf {
+    let target =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("native-differential-n216-{tag}"));
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::create_dir_all(&target).expect("create the cold target directory");
+    target
+}
+
+fn lines_of(text: &str) -> Vec<&str> {
+    text.lines().collect()
+}
+
+/// N216: `vilan run --backend rust` says, on standard error and in order, who
+/// chose the backend, that it is building and where, that a first build
+/// compiles the runtime, cargo's own progress, and what it runs — and then the
+/// program's output is the program's alone: standard output byte for byte,
+/// standard error after the `Running` line identical to the JS run's. Into a
+/// pipe there is no escape sequence and no carriage return in any of it. A
+/// second run with nothing changed says only the backend line and `Running`.
+#[test]
+fn n216_a_native_run_says_what_it_does_and_leaves_the_streams_to_the_program() {
+    let staged = stage();
+    let file = "native_probe_n216_run.vl";
+    std::fs::write(staged.join(file), N216_PROBE).expect("write the probe program");
+    let target = n216_cold_target("run");
+    let javascript = run_on_in(&staged, None, file, &target);
+    assert_eq!(javascript.code, Some(0), "js: {}", javascript.stderr);
+
+    let cold = vilan_in(&staged, &target)
+        .args(["run", "--backend", "rust", file])
+        .output()
+        .expect("run natively, cold");
+    let stderr = String::from_utf8_lossy(&cold.stderr).into_owned();
+    assert_eq!(cold.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&cold.stdout),
+        "out\n",
+        "stdout is the program's alone"
+    );
+    assert!(
+        !stderr.contains('\u{1b}') && !stderr.contains('\r'),
+        "a pipe gets no escape sequence and no carriage return: {stderr:?}"
+    );
+    let (cli, program) = split_native_stderr(&stderr);
+    assert_eq!(
+        program, javascript.stderr,
+        "after `Running`, the program's own stderr"
+    );
+    let said = lines_of(cli);
+    assert_eq!(
+        said[0], "info: building natively (`--backend rust`)",
+        "{cli}"
+    );
+    assert!(
+        said[1].starts_with(&format!("Building {file} natively, with cargo in ")),
+        "{cli}"
+    );
+    assert!(
+        said[2].starts_with("info: the first native build here compiles the runtime"),
+        "{cli}"
+    );
+    let compiling_runtime = said
+        .iter()
+        .position(|line| line.trim_start().starts_with("Compiling vilan-rt "))
+        .unwrap_or_else(|| panic!("cargo's own progress is passed through: {cli}"));
+    assert!(compiling_runtime > 2, "{cli}");
+    let last = said.last().expect("a last line");
+    assert!(
+        last.starts_with("Running ") && last.ends_with(")") && last.contains(" (built in "),
+        "the last thing the CLI says is what it runs: {cli}"
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.trim_start().starts_with("Finished ")),
+        "cargo's closing line is the CLI's to say: {cli}"
+    );
+    assert!(
+        !cli.contains("warning"),
+        "no rustc warning reaches the terminal: {cli}"
+    );
+
+    let warm = vilan_in(&staged, &target)
+        .args(["run", "--backend", "rust", file])
+        .output()
+        .expect("run natively, warm");
+    let stderr = String::from_utf8_lossy(&warm.stderr).into_owned();
+    assert_eq!(warm.status.code(), Some(0), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&warm.stdout), "out\n");
+    let (cli, program) = split_native_stderr(&stderr);
+    assert_eq!(program, javascript.stderr);
+    let said = lines_of(cli);
+    assert_eq!(
+        said.len(),
+        2,
+        "nothing to build is one line besides the backend's: {cli}"
+    );
+    assert_eq!(said[0], "info: building natively (`--backend rust`)");
+    assert!(
+        said[1].starts_with("Running ") && said[1].ends_with(" (up to date)"),
+        "{cli}"
+    );
+
+    let built = vilan_in(&staged, &target)
+        .args(["build", "--backend", "rust", file])
+        .output()
+        .expect("build natively, warm");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert_eq!(built.status.code(), Some(0), "{stderr}");
+    let said = lines_of(&stderr);
+    assert_eq!(said.len(), 2, "{stderr}");
+    assert_eq!(said[0], "info: building natively (`--backend rust`)");
+    assert!(
+        said[1].starts_with("Up to date natively (checked in "),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&built.stdout);
+    assert!(
+        stdout.starts_with(&format!("Compiled {file} -> ")) && stdout.lines().count() == 1,
+        "`build` says where the binary is on stdout, as it always did: {stdout}"
+    );
+}
+
+/// N216: the backend line names who chose it — the manifest key, by the
+/// manifest's path — and a command on the default backend says nothing of
+/// its own: the JS path prints what it always printed.
+#[test]
+fn n216_the_backend_line_names_the_manifest_and_the_default_says_nothing() {
+    let staged = stage();
+    let package = staged.join("n216pkg");
+    std::fs::create_dir_all(package.join("src")).expect("create the package");
+    std::fs::write(
+        package.join("vilan.toml"),
+        "[package]\nname = \"n216pkg\"\nbackend = \"rust\"\n",
+    )
+    .expect("write the manifest");
+    std::fs::write(package.join("src").join("main.vl"), N216_PROBE).expect("write the program");
+    let native = vilan(&staged)
+        .args(["run", "n216pkg"])
+        .output()
+        .expect("run the package natively");
+    let stderr = String::from_utf8_lossy(&native.stderr).into_owned();
+    assert_eq!(native.status.code(), Some(0), "{stderr}");
+    let manifest = Path::new("n216pkg").join("vilan.toml");
+    assert_eq!(
+        stderr.lines().next(),
+        Some(
+            format!(
+                "info: building natively (`backend = \"rust\"` in {})",
+                manifest.display()
+            )
+            .as_str()
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("info: building natively").count(),
+        1,
+        "once: {stderr}"
+    );
+
+    // The flag overrides the manifest back to the default: no line.
+    let javascript = vilan(&staged)
+        .args(["run", "--backend", "js", "n216pkg"])
+        .output()
+        .expect("run the package on the JS backend");
+    let said = String::from_utf8_lossy(&javascript.stderr).into_owned();
+    assert_eq!(javascript.status.code(), Some(0), "{said}");
+    assert_eq!(String::from_utf8_lossy(&javascript.stdout), "out\n");
+    assert!(
+        !said.contains("info:") && !said.contains("Running"),
+        "{said}"
+    );
+    // And the default, with no manifest key and no flag.
+    let file = "native_probe_n216_default.vl";
+    std::fs::write(staged.join(file), N216_PROBE).expect("write the probe program");
+    let default = run_on(&staged, None, file);
+    assert_eq!(default.code, Some(0), "{}", default.stderr);
+    assert!(
+        !default.stderr.contains("info:") && !default.stderr.contains("Running"),
+        "{}",
+        default.stderr
+    );
+}
+
+/// N216: the emitted Rust is not the developer's code, so a rustc warning
+/// about it does not reach them now that cargo's output is passed through:
+/// an `unreachable_code` after a `ret;` and an `unused_assignments` of a `mut`
+/// written twice both warn without the prelude's `allow(warnings)`.
+#[test]
+fn n216_rustc_warnings_about_the_emitted_rust_do_not_appear() {
+    let staged = stage();
+    let file = "native_probe_n216_warns.vl";
+    std::fs::write(
+        staged.join(file),
+        "import std::io::print;\n\nfun main() {\n\tmut count = 1;\n\tcount = 2;\n\tlet label = \"x\";\n\tprint(\"done\");\n\tret;\n\tprint(label);\n}\n",
+    )
+    .expect("write the probe program");
+    let built = vilan(&staged)
+        .args(["build", "--backend", "rust", file])
+        .output()
+        .expect("build natively");
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    assert_eq!(built.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("Compiling native_probe_n216_warns "),
+        "the program's own crate was compiled in this build, so its warnings would show: {stderr}"
+    );
+    assert!(!stderr.contains("warning"), "{stderr}");
 }

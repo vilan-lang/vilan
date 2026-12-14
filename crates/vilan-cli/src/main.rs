@@ -920,7 +920,7 @@ fn build_once(
                 ..
             } => match effective_platform(platform.as_deref(), package_platform) {
                 Ok(Platform::None) => no_host_platform(),
-                Ok(platform) => build_single(&unit, stdout, platform, backend, debug),
+                Ok(platform) => build_single(&unit, stdout, platform, chosen, debug),
                 Err(message) => report_error(&message),
             },
             // A workspace builds each member for its own declared platform, so the
@@ -1162,7 +1162,7 @@ fn run_once(
             Project::Single { unit, platform, .. } => {
                 let platform = platform.unwrap_or_default();
                 if backend == Backend::Rust || matches!(platform, Platform::Node { .. }) {
-                    run_single(&unit, args, backend, inspect)
+                    run_single(&unit, args, chosen, inspect)
                 } else {
                     eprintln!(
                         "{} `vilan run` executes with Node, but the package platform is `{}`",
@@ -2675,6 +2675,25 @@ impl ChosenBackend {
                 format!("`backend = \"rust\"` (in {})", path.display())
             }
             BackendSource::Default | BackendSource::Flag => "`--backend rust`".to_string(),
+        }
+    }
+
+    /// Who chose this backend, for N216's `info: building natively (…)` line:
+    /// "`--backend rust`", or "`backend = "rust"` in <manifest>". `None` when
+    /// the backend is the default, which a command does not announce.
+    ///
+    /// Only the native path asks today, and the native backend is never the
+    /// default, so the `None` arm is the rule written down rather than a line
+    /// any command reaches.
+    fn announced_request(&self) -> Option<String> {
+        let name = self.backend.name();
+        match &self.source {
+            BackendSource::Default => None,
+            _ if self.backend == Backend::default() => None,
+            BackendSource::Manifest(path) => {
+                Some(format!("`backend = \"{name}\"` in {}", path.display()))
+            }
+            BackendSource::Flag => Some(format!("`--backend {name}`")),
         }
     }
 }
@@ -5132,11 +5151,12 @@ fn build_single(
     unit: &Unit,
     stdout: bool,
     platform: Platform,
-    backend: Backend,
+    chosen: &ChosenBackend,
     emit_debug: bool,
 ) -> RoundOutcome {
-    if backend == Backend::Rust {
-        return native::build(unit, platform, emit_debug, stdout);
+    if chosen.backend == Backend::Rust {
+        let request = chosen.announced_request();
+        return native::build(unit, platform, emit_debug, stdout, request.as_deref());
     }
     let mut chunks = Vec::new();
     // A lone package writes `<entry>.<ext>` beside its source, so the entry file's
@@ -5403,12 +5423,13 @@ fn check_declared_modules_no_leg_admits(
 fn run_single(
     unit: &Unit,
     args: &[String],
-    backend: Backend,
+    chosen: &ChosenBackend,
     inspect: Option<&Inspect>,
 ) -> ExitCode {
     let platform = Platform::default();
-    if backend == Backend::Rust {
-        return native::run(unit, platform, args);
+    if chosen.backend == Backend::Rust {
+        let request = chosen.announced_request();
+        return native::run(unit, platform, args, request.as_deref());
     }
     let compiled = match compile_unit(
         unit,
