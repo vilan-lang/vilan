@@ -924,6 +924,297 @@ fn b423_two_literal_arms_keep_the_default() {
     ));
 }
 
+// --- B788: literal siblings take their default together ---------------------
+//
+// Arms (and list elements) that are ALL unsuffixed literals are one
+// expression of literals split into places: `f64` as soon as one has a
+// fraction, as `0.5 + 1` is, whatever the order. Defaulted one by one, the
+// integer's `i32` met the float's `f64` and the arms were refused.
+
+/// The head every B788 program shares: an `f64` parameter and the flags.
+fn b788_program(body: &str) -> String {
+    format!(
+        "import std::io::print;\n\
+         fun take(x: f64) {{ print(i\"{{x}}\"); }}\n\
+         fun main() {{\n\
+         \tlet c = true;\n\
+         \tlet d = false;\n\
+         {body}\
+         }}\n"
+    )
+}
+
+#[test]
+fn b788_then_else_float_then_integer_literal_as_an_argument() {
+    assert_compiles_and_runs(
+        &b788_program("\ttake(c then 0.5 else 1);\n\ttake(d then 0.5 else 1);\n"),
+        "0.5\n1\n",
+    );
+}
+
+#[test]
+fn b788_then_else_integer_then_float_literal_as_an_argument() {
+    assert_compiles_and_runs(
+        &b788_program("\ttake(c then 1 else 0.5);\n\ttake(d then 1 else 0.5);\n"),
+        "1\n0.5\n",
+    );
+}
+
+#[test]
+fn b788_if_block_arms_as_an_argument_in_either_order() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\ttake(if c { 0.5 } else { 1 });\n\ttake(if d { 0.5 } else { 1 });\n\
+             \ttake(if d { 2 } else { 0.25 });\n",
+        ),
+        "0.5\n1\n0.25\n",
+    );
+}
+
+#[test]
+fn b788_match_legs_float_then_integer_as_an_argument() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\ttake(match c {\n\t\ttrue => 0.5,\n\t\tfalse => 1,\n\t});\n\
+             \ttake(match d {\n\t\ttrue => 0.5,\n\t\tfalse => 1,\n\t});\n",
+        ),
+        "0.5\n1\n",
+    );
+}
+
+#[test]
+fn b788_match_legs_integer_then_float_as_an_argument() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\ttake(match c {\n\t\ttrue => 1,\n\t\tfalse => 0.5,\n\t});\n\
+             \ttake(match d {\n\t\ttrue => 1,\n\t\tfalse => 0.5,\n\t});\n",
+        ),
+        "1\n0.5\n",
+    );
+}
+
+/// No expectation at all: the binding is an `f64` — it flows into an `f64`
+/// parameter, and an `i32` one refuses it.
+#[test]
+fn b788_an_unannotated_let_of_mixed_literal_arms_is_an_f64() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\tlet x = c then 0.5 else 1;\n\tlet y = d then 1 else 0.5;\n\
+             \tlet z = d then 0.5 else 1;\n\ttake(x);\n\ttake(y);\n\ttake(z);\n",
+        ),
+        "0.5\n0.5\n1\n",
+    );
+    assert_fails_with(
+        &b788_program("\tlet x = c then 0.5 else 1;\n\tlet n: i32 = x;\n"),
+        "Expected i32, but got f64 instead",
+    );
+}
+
+#[test]
+fn b788_an_unannotated_let_of_mixed_match_legs_is_an_f64() {
+    assert_compiles_and_runs(
+        &b788_program("\tlet x = match d {\n\t\ttrue => 0.5,\n\t\tfalse => 1,\n\t};\n\ttake(x);\n"),
+        "1\n",
+    );
+}
+
+#[test]
+fn b788_three_arms_mixing_the_literal_kinds() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\ttake(c then 1 else d then 0.5 else 2);\n\
+             \ttake(d then 1 else d then 0.5 else 2);\n\
+             \tlet x = if d { 1 } else if c { 0.75 } else { 2 };\n\ttake(x);\n\
+             \tlet n = 3;\n\
+             \ttake(match n {\n\t\t1 => 1,\n\t\t2 => 0.5,\n\t\t_ => 3,\n\t});\n",
+        ),
+        "1\n2\n0.75\n3\n",
+    );
+}
+
+#[test]
+fn b788_nested_mixed_literal_arms() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\ttake(c then (d then 0.5 else 1) else 2);\n\
+             \tlet x = d then 2 else (c then 0.5 else 1);\n\ttake(x);\n\
+             \tlet y = c then (d then 1 else 0.5) else 2;\n\ttake(y);\n\
+             \ttake(d then 2 else (c then 1 else 0.5));\n",
+        ),
+        "1\n0.5\n0.5\n1\n",
+    );
+}
+
+/// Literal arms built of arithmetic and negation are literal shapes too.
+#[test]
+fn b788_arithmetic_and_negated_literal_arms() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\tlet x = d then -0.5 else 1 * 2;\n\ttake(x);\n\ttake(c then -0.5 else 1 * 2);\n",
+        ),
+        "2\n-0.5\n",
+    );
+}
+
+/// The owner's shape: the arms in a closure handed to a method, landing at
+/// an `f64` parameter of another method inside it.
+#[test]
+fn b788_mixed_literal_arms_in_a_closure_body_handed_to_a_method() {
+    assert_compiles_and_runs(
+        concat!(
+            "import std::io::print;\n",
+            "struct Style { opacity: f64 }\n",
+            "impl Style {\n",
+            "\tfun opacity(self, value: f64): Style { Style { opacity = value } }\n",
+            "}\n",
+            "struct Hover { on: bool }\n",
+            "impl Hover {\n",
+            "\tfun derive(self, build: |bool| Style): Style { build(self.on) }\n",
+            "}\n",
+            "fun style(): Style { Style { opacity = 0.0 } }\n",
+            "fun main() {\n",
+            "\tlet hover = Hover { on = true };\n",
+            "\tlet on = hover.derive(|hovered| style().opacity(hovered then 0.5 else 1));\n",
+            "\tlet off = Hover { on = false }.derive(|hovered| style().opacity(hovered then 0.5 else 1));\n",
+            "\tlet plain = |hovered: bool| hovered then 1 else 0.5;\n",
+            "\tprint(i\"{on.opacity} {off.opacity} {plain(false)}\");\n",
+            "}\n",
+        ),
+        "0.5 1 0.5\n",
+    );
+}
+
+/// An undeclared return type is the arms' own: `f64`.
+#[test]
+fn b788_mixed_literal_arms_as_a_returned_value() {
+    assert_compiles_and_runs(
+        concat!(
+            "import std::io::print;\n",
+            "fun take(x: f64) { print(i\"{x}\"); }\n",
+            "fun pick(c: bool) { c then 0.5 else 1 }\n",
+            "fun pick_leg(c: bool) {\n",
+            "\tmatch c {\n",
+            "\t\ttrue => 1,\n",
+            "\t\tfalse => 0.5,\n",
+            "\t}\n",
+            "}\n",
+            "fun main() {\n",
+            "\ttake(pick(true));\n",
+            "\ttake(pick(false));\n",
+            "\ttake(pick_leg(true));\n",
+            "}\n",
+        ),
+        "0.5\n1\n1\n",
+    );
+}
+
+/// An `f32` parameter still types both literal arms as `f32`.
+#[test]
+fn b788_mixed_literal_arms_at_an_f32_parameter_stay_f32() {
+    assert_compiles_and_runs(
+        concat!(
+            "import std::io::print;\n",
+            "fun take32(x: f32) { print(i\"{x}\"); }\n",
+            "fun main() {\n",
+            "\tlet c = true;\n",
+            "\ttake32(c then 0.5 else 1);\n",
+            "\ttake32(c then 1 else 0.5);\n",
+            "}\n",
+        ),
+        "0.5\n1\n",
+    );
+}
+
+/// The list literal's elements, the same rule: `[1, 0.5]` is a `List<f64>`
+/// as `[0.5, 1]` already was.
+#[test]
+fn b788_a_list_of_literals_takes_its_default_together_in_either_order() {
+    assert_compiles_and_runs(
+        &b788_program(
+            "\tlet xs = [1, 0.5];\n\tlet ys = [0.5, 1];\n\tlet zs = [2, -0.5, 3 * 4];\n\
+             \ttake(xs[0]);\n\ttake(ys[1]);\n\ttake(zs[2]);\n",
+        ),
+        "1\n1\n12\n",
+    );
+}
+
+/// Integer literal arms alone keep `i32` — the joint default is `f64` only
+/// with a fraction among them.
+#[test]
+fn b788_integer_literal_arms_alone_stay_i32() {
+    assert_fails_with(
+        &b788_program("\tlet x = c then 2 else 1;\n\ttake(x);\n"),
+        "Expected f64, but got i32 instead",
+    );
+}
+
+#[test]
+fn b788_a_str_arm_beside_a_float_literal_stays_refused() {
+    assert_fails_with(
+        &b788_program("\tlet x = c then 0.5 else \"x\";\n"),
+        "`if` arms have mismatched types: expected f64, but got str instead.",
+    );
+    assert_fails_with(
+        &b788_program("\tlet x = c then \"x\" else 0.5;\n"),
+        "`if` arms have mismatched types: expected str, but got f64 instead.",
+    );
+}
+
+/// A TYPED integer is no literal: no implicit numeric conversion makes it
+/// meet a float literal, in an arm or a list.
+#[test]
+fn b788_an_integer_binding_beside_a_float_literal_stays_refused() {
+    assert_fails_with(
+        &b788_program("\tlet n: i32 = 1;\n\tlet x = c then 0.5 else n;\n"),
+        "`if` arms have mismatched types: expected f64, but got i32 instead.",
+    );
+    assert_fails_with(
+        &b788_program("\tlet n: i32 = 1;\n\tlet x = c then n else 0.5;\n"),
+        "`if` arms have mismatched types: expected i32, but got f64 instead.",
+    );
+    assert_fails_with(
+        &b788_program("\tlet n: i32 = 1;\n\tlet xs = [n, 0.5];\n"),
+        "Expected i32 (this literal's element type), but got f64 instead.",
+    );
+}
+
+/// A SUFFIXED integer literal has its type: it does not become an `f64`.
+#[test]
+fn b788_a_suffixed_integer_literal_beside_a_float_literal_stays_refused() {
+    assert_fails_with(
+        &b788_program("\tlet x = c then 0.5 else 1i32;\n"),
+        "`if` arms have mismatched types: expected f64, but got i32 instead.",
+    );
+    assert_fails_with(
+        &b788_program("\tlet x = c then 1i32 else 0.5;\n"),
+        "`if` arms have mismatched types: expected i32, but got f64 instead.",
+    );
+    assert_fails_with(
+        &b788_program("\ttake(match c {\n\t\ttrue => 1i32,\n\t\tfalse => 0.5,\n\t});\n"),
+        "match legs have mismatched types",
+    );
+}
+
+/// A suffixed FLOAT literal is a typed sibling: the integer literal takes its
+/// width (`f32`), as B423's peer step gives it.
+#[test]
+fn b788_a_suffixed_float_literal_is_the_integer_literal_arms_peer() {
+    assert_compiles_and_runs(
+        concat!(
+            "import std::io::print;\n",
+            "fun take32(x: f32) { print(i\"{x}\"); }\n",
+            "fun main() {\n",
+            "\tlet c = false;\n",
+            "\tlet x = c then 1.5f32 else 1;\n",
+            "\tlet y = c then 2 else 0.5f32;\n",
+            "\ttake32(x);\n",
+            "\ttake32(y);\n",
+            "}\n",
+        ),
+        "1\n0.5\n",
+    );
+}
+
 // --- B429: `-` on an unsigned VALUE ------------------------------------------
 
 #[test]

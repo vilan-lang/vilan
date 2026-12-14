@@ -17903,6 +17903,40 @@ fn f156_fs_options_calls_are_identical_on_both_backends() {
     );
 }
 
+/// B788: arms (and list elements) that are all unsuffixed literals, one with a
+/// fraction, are `f64` together — as an argument, as an unannotated `let`, in
+/// a `match` and a list — and natively the integer literal is emitted as a
+/// float: `/ 4` over the chosen `1` divides to `0.25`, not to an integer `0`.
+/// An `f32` parameter still makes them `f32`.
+#[test]
+fn b788_mixed_literal_arms_are_floats_on_both_backends() {
+    let printed = identical_probe(
+        "native_probe_b788_literal_arms.vl",
+        concat!(
+            "import std::io::print;\n",
+            "fun take(x: f64) { print(i\"{x / 4}\"); }\n",
+            "fun take32(x: f32) { print(i\"{x / 4}\"); }\n",
+            "fun main() {\n",
+            "\tlet c = true;\n",
+            "\tlet d = false;\n",
+            "\ttake(d then 0.5 else 1);\n",
+            "\ttake(c then 1 else 0.5);\n",
+            "\tlet x = d then 0.5 else 1;\n",
+            "\tprint(i\"{x / 4}\");\n",
+            "\tlet y = match c {\n",
+            "\t\ttrue => 3,\n",
+            "\t\tfalse => 0.5,\n",
+            "\t};\n",
+            "\tprint(i\"{y / 4}\");\n",
+            "\tlet xs = [1, 0.5];\n",
+            "\tprint(i\"{xs[0] / 4}\");\n",
+            "\ttake32(c then 1 else 0.5);\n",
+            "}\n",
+        ),
+    );
+    assert_eq!(printed, "0.25\n0.25\n0.25\n0.75\n0.25\n0.25\n");
+}
+
 /// F156: `std::binary`'s `f64`s go through a `DataView` over a scratch
 /// buffer, natively `vilan_rt::bytes::DataView` — the same little-endian bytes
 /// and the same values back on both backends (`native/binary_f64.vl`).

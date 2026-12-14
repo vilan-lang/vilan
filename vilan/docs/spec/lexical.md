@@ -135,7 +135,8 @@ unsuffixed literal takes its type from its CONTEXT — the annotation, the
 parameter, the field, the return type it lands at, the other operand of a
 binary operator (on either side: `1 + n` and `n + 1` are both `n`'s
 type), the element type of an annotated list literal (or a typed sibling
-element), the value a `match` pattern is tested against, and the type a
+element), a typed sibling arm of an `if` or `match` (`if n > 2 { n } else
+{ 0 }`), the value a `match` pattern is tested against, and the type a
 generic call's expected result binds its parameter to (`let n: u53 =
 identity(5)`) — and `i32` for an integer literal, `f64` for a fractional
 one, is the DEFAULT where the context states nothing. A binding with no
@@ -146,7 +147,14 @@ argument, an operand beside a typed value (`i < xs.len()`), an
 assignment — and the default only when no use states one. That holds for an expression of unsuffixed
 literals as well as for a lone one, including the operator it is
 computed with: `let ratio: f64 = 7 / 2;` is float division and `3.5`,
-where the same expression with no annotation truncates to `3`. A
+where the same expression with no annotation truncates to `3`. Literals
+that meet as SIBLINGS with nothing else to type them — the arms of an
+`if`, a `then`-`else` or a `match`, the elements of a list literal — are
+one such expression split into places and take the default together:
+`c then 0.5 else 1`, `c then 1 else 0.5` and `[1, 0.5]` are all `f64`, as
+`0.5 + 1` is, and integer literals alone stay `i32`. A sibling with a type
+of its own is not a literal, so a typed `i32` binding (or a `1i32`) beside
+`0.5` is still a mismatch. A
 FRACTIONAL literal never takes an integer type from its context: to the
 right of an integer operand (`y / 2.0` with `y: i32`) it is a compile error
 whose fix is the other operand's conversion (`y.as_f64() / 2.0`). Every
