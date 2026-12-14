@@ -6182,14 +6182,28 @@ impl Document {
                     collect_css_spans(item, &mut css);
                 }
             }
-            let scaffolding: std::collections::HashSet<(usize, usize)> = markup
+            // E374: the markup OWNS the spans it paints. A web tag lowers to
+            // the `view` accessor, whose reference keeps the wide `<tag` span
+            // above and so never met the tag's own; a TYPED element
+            // (native-ui.md section 12) lowers to a call of its `[element]`
+            // function and each head item to a method of what that returns,
+            // and those references sit on exactly the tag's name and the
+            // item's name. Two tokens on one span, and the sweep below keeps
+            // the first pushed: `<column style(..)>` painted `column` as a
+            // function and `style` as a method while `</column>`, which has
+            // no reference, painted as a tag. So an analyzed token on a span
+            // the markup paints is dropped here, as the scaffolding is, and
+            // an element reads the same whichever kind it is.
+            let claimed: std::collections::HashSet<(usize, usize)> = markup
                 .scaffolding
                 .iter()
                 .chain(css.scaffolding.iter())
+                .chain(markup.tags.iter())
+                .chain(markup.attributes.iter())
                 .map(|span| (span.start, span.end))
                 .collect();
-            if !scaffolding.is_empty() {
-                tokens.retain(|(span, _, _)| !scaffolding.contains(&(span.start, span.end)));
+            if !claimed.is_empty() {
+                tokens.retain(|(span, _, _)| !claimed.contains(&(span.start, span.end)));
             }
             for span in markup.tags {
                 tokens.push((span, TokenKind::Tag, 0));
@@ -17448,6 +17462,146 @@ pub(crate) mod tests {
         assert!(
             flat.contains(&(">".to_string(), TokenKind::Tag)),
             "the head's closing `>` is painted: {flat:?}",
+        );
+    }
+
+    // ── E374: a TYPED element paints as markup, like a web element ──
+    //
+    // A tag whose name resolves to an `[element]` function lowers to a call of
+    // it, and each head item to a method of what it returns (native-ui.md
+    // section 12), so the analyzed stream holds a reference on exactly the
+    // tag's name and each item's name. Those tied with the markup's own tokens
+    // and won: the owner's `<column style(..)>` showed `column` as a function
+    // and `style` as a method over a `</column>` that was a tag.
+
+    /// A small builder with its own `[element]` function, so these pins do not
+    /// move with `std::ui`.
+    const TYPED_ROW: &str = "struct Row {\n\tlog: str,\n}\n\nimpl Row {\n\tfun gap(self, value: i32): Row {\n\t\tRow { log = self.log + i\" gap={value}\" }\n\t}\n\n\tfun wrap(self): Row {\n\t\tRow { log = self.log + \" wrap\" }\n\t}\n\n\tfun child(self, value: str): Row {\n\t\tRow { log = self.log + \" child=\" + value }\n\t}\n}\n\n[element]\nfun row(): Row {\n\tRow { log = \"row\" }\n}\n\nfun double(value: i32): i32 {\n\tvalue * 2\n}\n\n";
+
+    /// What is painted inside `fun main`, as (the text covered, its kind): the
+    /// builder above it has tokens of its own that are not the subject.
+    fn painted_in_main(main: &str) -> Vec<(String, TokenKind)> {
+        let text = format!("{TYPED_ROW}{main}");
+        let from = text.find("fun main").expect("the fixture has a `main`");
+        let document = Document::analyze(&text, &std_root(), Path::new("test.vl"));
+        document
+            .semantic_tokens()
+            .into_iter()
+            .filter(|(span, _, _)| span.start >= from)
+            .map(|(span, kind, _)| (text[span.into_range()].to_string(), kind))
+            .collect()
+    }
+
+    /// Every kind `snippet` is painted with, in source order.
+    fn kinds_of(painted: &[(String, TokenKind)], snippet: &str) -> Vec<TokenKind> {
+        painted
+            .iter()
+            .filter(|(text, _)| text == snippet)
+            .map(|(_, kind)| *kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_typed_elements_tag_paints_as_a_tag_in_both_halves() {
+        let painted = painted_in_main("fun main() {\n\tprint(<row gap(8)>\"a\"</row>.log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "row"),
+            [TokenKind::Tag, TokenKind::Tag],
+            "the open and the close tag's name: {painted:?}"
+        );
+        for bracket in ["<", ">", "</"] {
+            assert!(
+                kinds_of(&painted, bracket).contains(&TokenKind::Tag),
+                "`{bracket}` paints as its tag: {painted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_elements_head_items_paint_as_attributes() {
+        // One with a value and one bare, as a web head's `class(..)` and
+        // `hidden` paint.
+        let painted =
+            painted_in_main("fun main() {\n\tprint(<row gap(8) wrap>\"a\"</row>.log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "gap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+    }
+
+    #[test]
+    fn a_self_closing_typed_element_paints_as_a_tag() {
+        let painted = painted_in_main("fun main() {\n\tprint(<row wrap />.log);\n}\n");
+        assert_eq!(kinds_of(&painted, "row"), [TokenKind::Tag], "{painted:?}");
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+        assert_eq!(kinds_of(&painted, "/>"), [TokenKind::Tag], "{painted:?}");
+    }
+
+    #[test]
+    fn a_typed_head_items_value_keeps_its_own_tokens() {
+        // Only the item's NAME is markup. The expression in its parentheses
+        // and an expression child are ordinary code and paint as such.
+        let painted = painted_in_main(
+            "fun main() {\n\tlet b = \"bee\";\n\tprint(<row gap(double(4))>{b}</row>.log);\n}\n",
+        );
+        assert_eq!(
+            kinds_of(&painted, "double"),
+            [TokenKind::Function],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "b"),
+            [TokenKind::Variable, TokenKind::Variable],
+            "the binding and its use as a child: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn the_call_spelling_of_a_typed_element_still_paints_as_calls() {
+        // The same chain written by hand is a function and its methods: the
+        // markup claims the spans of markup, never the names.
+        let painted = painted_in_main("fun main() {\n\tprint(row().gap(8).wrap().log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "row"),
+            [TokenKind::Function],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "gap"),
+            [TokenKind::Method],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Method],
+            "{painted:?}"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_typed_head_paints_what_a_one_line_head_paints() {
+        // E115's rule, for the typed kind: the head's shape cannot change the
+        // tokens.
+        let one_line =
+            painted_in_main("fun main() {\n\tprint(<row gap(8) wrap>\"a\"</row>.log);\n}\n");
+        let multi_line = painted_in_main(
+            "fun main() {\n\tprint(<row\n\t\tgap(8)\n\t\twrap\n\t>\"a\"</row>.log);\n}\n",
+        );
+        assert_eq!(one_line, multi_line);
+        assert_eq!(
+            kinds_of(&multi_line, "row"),
+            [TokenKind::Tag, TokenKind::Tag],
+            "{multi_line:?}"
         );
     }
 
