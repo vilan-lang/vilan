@@ -291,13 +291,26 @@ leg_webview() {
 #   in a scroll) scrolled by the wheel and clicked; and P4's exit test,
 #   `vilan/examples/ui-todo` on `std::ui::kit`, held to its own recorded
 #   listing and then typed into and clicked in a window. REQUIRED here too.
+# - gfx-dev-host.md S1: the host proper builds WITHOUT the native runtime
+#   (`--no-default-features`, the shape a second host depends on), so the
+#   crate is linted and its unit pins run that way too, and its dependency
+#   tree is held to carry no `vilan-rt` crate. The second host's proof
+#   (`tests/second_host.rs`, run by the `cargo test` above) builds
+#   `examples/second_host.rs` that way and drives it under xvfb.
 leg_gfx() {
     status=0
     (
         cd crates/vilan-rt-gfx
         cargo fmt --check || exit 1
         cargo clippy --all-targets -- -D warnings || exit 1
+        cargo clippy --no-default-features --all-targets -- -D warnings || exit 1
         VILAN_REQUIRE_GFX=1 cargo test || exit 1
+        cargo test --no-default-features --lib || exit 1
+        tree=$(cargo tree --no-default-features -e normal,build --prefix none) || exit 1
+        if printf '%s\n' "$tree" | grep -E '^vilan-rt(-poll)? v'; then
+            echo "the host proper's tree names a runtime crate" >&2
+            exit 1
+        fi
         cargo audit --deny unsound || exit 1
         # `--offline`: the licence texts come from the crates' own files in
         # the lockfile's sources, never from clearlydefined.io, so a byte
@@ -331,6 +344,8 @@ leg_windows() {
     (cd crates/vilan-rt-webview && cargo clippy --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     (cd crates/vilan-rt-gfx && cargo clippy --all-targets \
+        --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
+    (cd crates/vilan-rt-gfx && cargo clippy --no-default-features --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     return "$status"
 }

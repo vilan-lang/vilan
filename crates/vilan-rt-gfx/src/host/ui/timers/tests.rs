@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 use vilan_rt::executor::{Finished, Turn, turn};
 use vilan_rt::str_new;
 
-use super::super::{Node, add_child, deliver, node, on, remove, window_focused};
-use super::{advance_clock, cancel_timer, covering_milliseconds, timer, timer_count};
-use crate::host::input::FOCUS_CHANGED;
-use crate::host::shell::{deadline_reached, wait_for};
+use crate::host::ui::{
+    Node, add_child, advance_clock, cancel_timer, deliver, node, on, remove, timer, timer_count,
+    window_focused,
+};
+use crate::host_proper::input::FOCUS_CHANGED;
+use crate::host_proper::shell::{deadline_reached, wait_for};
+use crate::host_proper::ui::timers::covering_milliseconds;
 
 const MINUTE: f64 = 60_000.0;
 

@@ -23,6 +23,12 @@ written down.
 -->
 
 
+## Unreleased
+
+<!-- family: tooling -->
+**The GPU crate's host is split in two: the host proper, which builds without the native runtime, and the native program's side over it (F197 S1).** Nothing a user of the native build sees changes: a program that reaches `std::gfx` or `std::ui` is emitted byte for byte as before, links `vilan-rt-gfx` with its default features, and draws, sizes, resizes in step and ends as it did. Inside `crates/vilan-rt-gfx`, `src/host_proper/` now holds the windows and their slots, the event queue, frames on demand, the resize handled in step, window options, the report, the clipboard, the accessibility adapter and the functions behind `__gfx_*` and `__ui_*`, over plain Rust types, and names no runtime crate; `src/host/` (the cargo feature `native`, on by default) is the thin native face at the paths the Rust backend writes: the runtime's strings and bytes at each function's edge, its executor running the program's turns, a window as one of the executor's I/O sources, an open as a promise, element timers on an executor timer. The contract between them, the one a second host implements (gfx-dev-host.md S2's node addon), is written once in `host_proper`'s module documentation: a turn, what the last window's close does, the alarm element timers wait on, and callbacks as closures; a failure crosses as a panic with a `String` payload. Newly public for that host: the loop's handler `Shell` with `start`, `waker`, `run` (the native driver), `control_flow` and `finish`; `window_work` and `on_open`; the input table and the host's clock (`host_proper::input`); `TEXT_SCALE`; and `vilan_rt_gfx::wgpu`. `cargo build --no-default-features` has no `vilan-rt` crate in its tree, and `examples/second_host.rs` proves the seam under xvfb, built that way: a window opened with plain closures, the loop driven by `winit`'s `pump_app_events`, an injected click routed to an element's handler, an element timer on the host's own alarm, a resize presented in step and the end on close (`tests/second_host.rs`, in the `gfx` leg, which now also lints the crate without its default features). `vilan-embedded` keeps a materialized optional crate's `[features]` block.
+
+
 ## v0.58.0 — 2026-12-14
 
 <!-- family: fix -->
