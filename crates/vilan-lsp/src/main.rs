@@ -6086,6 +6086,28 @@ impl LanguageServer for Backend {
                             ..Default::default()
                         }));
                     }
+                    // B789: an `auto` rewrite whose type needs an import —
+                    // the annotation and the import in ONE action.
+                    for (title, edits) in document.live_auto_import_fixes(range) {
+                        let text_edits: Vec<TextEdit> = edits
+                            .into_iter()
+                            .map(|(span, new_text)| TextEdit {
+                                range: document.line_index.range(&span),
+                                new_text,
+                            })
+                            .collect();
+                        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+                        changes.insert(uri.clone(), text_edits);
+                        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                            title,
+                            kind: Some(CodeActionKind::QUICKFIX),
+                            edit: Some(WorkspaceEdit {
+                                changes: Some(changes),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }));
+                    }
                 }
                 if wants_fix_all_imports
                     && let Some((span, new_text)) =
@@ -6593,6 +6615,63 @@ mod snapshot_consistency_tests {
             .expect("an edit for this file");
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].new_text, "import pkg::topic::help_topic;\n");
+    }
+
+    // B789, end to end: an unfilled `auto` whose type the file must import is
+    // ONE quickfix through `Backend::code_action` itself, carrying both
+    // edits — the annotation and the import.
+    #[tokio::test]
+    async fn an_auto_fill_needing_an_import_is_one_action_with_both_edits() {
+        let (service, _socket) = backend();
+        let backend = service.inner();
+        let (_dir, document) = crate::document::tests::analyze_workspace(&[(
+            "main.vl",
+            "fun main() {\n\tlet numbers: auto = [1, 2].iter();\n\tlet _ = numbers;\n}\n",
+        )]);
+        let (uri, range) = open_analyzed(backend, document);
+        let mut params = code_action_params(&uri);
+        params.range = range;
+        params.context.only = Some(vec![CodeActionKind::QUICKFIX]);
+        let response = backend
+            .code_action(params)
+            .await
+            .expect("not stale")
+            .expect("the fill is offered");
+        let fill = response
+            .iter()
+            .find_map(|action| match action {
+                CodeActionOrCommand::CodeAction(action)
+                    if action.title
+                        == "Write `auto ListIterator<i32>` and import `std::iterator::ListIterator`" =>
+                {
+                    Some(action)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no fill with its import: {response:#?}"));
+        assert_eq!(fill.kind, Some(CodeActionKind::QUICKFIX));
+        let edits = fill
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.changes.as_ref())
+            .and_then(|changes| changes.get(&uri))
+            .expect("an edit for this file");
+        let mut texts: Vec<&str> = edits.iter().map(|edit| edit.new_text.as_str()).collect();
+        texts.sort_unstable();
+        assert_eq!(
+            texts,
+            vec![
+                "auto ListIterator<i32>",
+                "import std::iterator::ListIterator;\n"
+            ]
+        );
+        assert!(
+            !response.iter().any(|action| matches!(
+                action,
+                CodeActionOrCommand::CodeAction(action) if action.title == "Write `auto ListIterator<i32>`"
+            )),
+            "never the annotation without its import: {response:#?}"
+        );
     }
 
     // E177, end to end: a quickfix whose edit belongs to ANOTHER FILE. Every

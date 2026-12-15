@@ -13,9 +13,11 @@
 //! larger. A developer asking `vilan run --backend rust` is asking to see their
 //! program run, not to see it optimised.
 
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use vilan_core::{Backend, Platform};
 
@@ -273,7 +275,7 @@ fn write_project(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let manifest = vilan_rust::cargo_manifest(&name, &runtime.to_string_lossy(), optional);
-    if let Err(error) = std::fs::write(directory.join("Cargo.toml"), manifest) {
+    if let Err(error) = write_if_changed(&directory.join("Cargo.toml"), &manifest) {
         eprintln!(
             "{} cannot write the cargo manifest: {error}",
             paint::error_prefix()
@@ -294,7 +296,7 @@ fn write_project(
         );
         return Err(ExitCode::FAILURE);
     }
-    if let Err(error) = std::fs::write(source_dir.join("main.rs"), &source) {
+    if let Err(error) = write_if_changed(&source_dir.join("main.rs"), &source) {
         eprintln!(
             "{} cannot write the emitted Rust: {error}",
             paint::error_prefix()
@@ -302,6 +304,20 @@ fn write_project(
         return Err(ExitCode::FAILURE);
     }
     Ok((directory, name))
+}
+
+/// Writes `contents` to `path` unless the file already holds exactly them (N216).
+///
+/// Cargo decides whether the program's own crate is fresh by the modification
+/// time of its sources, so rewriting identical bytes on every build made every
+/// build a `Compiling <entry>` — a second `vilan run` with nothing changed
+/// recompiled the program and said so. Leaving an unchanged file alone is what
+/// lets a build with nothing to do be one quiet line.
+fn write_if_changed(path: &Path, contents: &str) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|existing| existing == contents.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::write(path, contents)
 }
 
 /// F1 M2 (native-objective.md D2a) and native-ui.md P1 (R11): a program with
@@ -328,20 +344,53 @@ fn seed_lock(directory: &Path, lock: &str, marker: &str) -> std::io::Result<()> 
     std::fs::write(path, lock)
 }
 
-/// Runs `cargo build` over the written project, answering the binary's path.
+/// What a successful `cargo build` left behind.
+struct Built {
+    binary: PathBuf,
+    /// Whether cargo had anything to do: it compiled, fetched or waited on
+    /// something, rather than finding every unit fresh.
+    worked: bool,
+}
+
+/// Where cargo puts what it builds for `directory`: `CARGO_TARGET_DIR` when
+/// the caller set it — which is how the differential shares ONE `vilan-rt`
+/// build across a hundred programs instead of paying for it a hundred times —
+/// else the project's own `target/`.
+fn target_dir(directory: &Path) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| directory.join("target"))
+}
+
+/// Runs `cargo build` over the written project, passing cargo's own progress
+/// through to standard error as it runs (N216), and answers the binary's path.
 ///
-/// `CARGO_TARGET_DIR` is honoured when the caller set it — which is how the
-/// differential shares ONE `vilan-rt` build across a hundred programs instead of
-/// paying for it a hundred times.
-fn cargo_build(directory: &Path, name: &str) -> Result<PathBuf, ExitCode> {
+/// `opening` is the CLI's line (or lines) before the build; it is printed when
+/// cargo first says something that is work, so a build with nothing to do
+/// prints none of it — see [`CargoRelay`].
+fn cargo_build(directory: &Path, name: &str, opening: String) -> Result<Built, ExitCode> {
+    let terminal = CargoTerminal::decide(
+        std::io::stderr().is_terminal(),
+        paint::stderr_enabled(),
+        paint::stderr_columns(),
+    );
     let mut command = Command::new("cargo");
-    command.arg("build").current_dir(directory);
+    command
+        .arg("build")
+        .args(terminal.arguments())
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (key, value) in terminal.environment() {
+        command.env(key, value);
+    }
     // Cargo would otherwise try to read the surrounding workspace through the
     // directory chain; the generated manifest declares its own `[workspace]`,
     // and this keeps a stray `RUSTFLAGS`-style inheritance out of the picture.
     command.env_remove("CARGO");
-    let output = match command.output() {
-        Ok(output) => output,
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(error) => {
             eprintln!(
                 "{} the native backend needs `cargo` on PATH: {error}",
@@ -350,10 +399,34 @@ fn cargo_build(directory: &Path, name: &str) -> Result<PathBuf, ExitCode> {
             return Err(ExitCode::FAILURE);
         }
     };
-    if !output.status.success() {
-        let rustc_output = String::from_utf8_lossy(&output.stderr);
-        eprint!("{rustc_output}");
-        let refusal = RustcRefusal::read(&rustc_output);
+    let mut relay = CargoRelay::new(std::io::stderr(), terminal.redraws(), opening);
+    if let Some(mut pipe) = child.stderr.take() {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => relay.feed(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+    relay.finish();
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!(
+                "{} `cargo build` could not be waited on: {error}",
+                paint::error_prefix()
+            );
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    if !status.success() {
+        // Cargo's own account of the failure is already on the terminal: the
+        // relay passed it through as it came. What is left is the reading of
+        // it, from the same bytes.
+        let refusal = RustcRefusal::read(&String::from_utf8_lossy(&relay.captured));
         for overflow in &refusal.overflows {
             eprintln!(
                 "{} the PROGRAM overflows: rustc evaluated {} at compile time and refused it \
@@ -376,10 +449,193 @@ fn cargo_build(directory: &Path, name: &str) -> Result<PathBuf, ExitCode> {
         }
         return Err(ExitCode::FAILURE);
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| directory.join("target"));
-    Ok(target.join("debug").join(name))
+    Ok(Built {
+        binary: target_dir(directory).join("debug").join(name),
+        worked: relay.worked,
+    })
+}
+
+/// How cargo is asked to draw what it says, decided from the stream it is
+/// relayed onto (N216).
+///
+/// Cargo writes into a PIPE here — the relay reads it, to forward it and to
+/// keep it for [`RustcRefusal`] — and into a pipe cargo, left to itself,
+/// draws no progress bar and no colour. So the decision cargo would make about
+/// its own stream is made here about OURS and handed to it:
+///
+/// - Standard error is not a terminal: `--color never` and no progress bar,
+///   whatever `CARGO_TERM_COLOR` says, so a log or a test reads plain lines
+///   with no escape sequence and no carriage return in them.
+/// - It is a terminal: the progress bar, at the terminal's width (cargo
+///   refuses `when = always` without one), and colour exactly when the CLI's
+///   own gate colours standard error — `NO_COLOR` turns cargo's off too.
+#[derive(Debug, PartialEq, Eq)]
+struct CargoTerminal {
+    /// `--color`'s value.
+    color: &'static str,
+    /// The progress bar's width, when cargo draws one.
+    progress_width: Option<usize>,
+}
+
+/// The width cargo's bar is drawn at when the terminal will not say its own.
+const FALLBACK_COLUMNS: usize = 80;
+
+impl CargoTerminal {
+    fn decide(is_terminal: bool, colored: bool, columns: Option<usize>) -> CargoTerminal {
+        if !is_terminal {
+            return CargoTerminal {
+                color: "never",
+                progress_width: None,
+            };
+        }
+        CargoTerminal {
+            color: if colored { "always" } else { "never" },
+            progress_width: Some(columns.unwrap_or(FALLBACK_COLUMNS)),
+        }
+    }
+
+    fn arguments(&self) -> [&'static str; 2] {
+        ["--color", self.color]
+    }
+
+    fn environment(&self) -> Vec<(&'static str, String)> {
+        match self.progress_width {
+            Some(width) => vec![
+                ("CARGO_TERM_PROGRESS_WHEN", "always".to_string()),
+                ("CARGO_TERM_PROGRESS_WIDTH", width.to_string()),
+            ],
+            None => vec![("CARGO_TERM_PROGRESS_WHEN", "never".to_string())],
+        }
+    }
+
+    /// Whether cargo will redraw a line in place.
+    fn redraws(&self) -> bool {
+        self.progress_width.is_some()
+    }
+}
+
+/// Passes cargo's standard error through to ours as it arrives, keeping every
+/// byte of it for [`RustcRefusal`] (N216).
+///
+/// Two things are not passed through as they are:
+///
+/// - Cargo's closing `Finished `dev` profile … in 1.2s` line. The CLI closes
+///   the build with its own line, which has the whole build's time and says
+///   where the binary is; cargo's would be a second closing line, and on a
+///   build with nothing to do the ONLY line — so dropping it is what makes an
+///   up-to-date build one line.
+/// - The `opening`: the CLI's line before the build, held until cargo first
+///   says something that is not that closing line — so it is printed when
+///   there is work and never when there is none.
+///
+/// With a progress bar (`redraws`), a line cargo has not finished yet — the
+/// bar, redrawn with `\r` — goes through at once, or the bar would only ever
+/// appear complete. A line that turns out to be the closing one after part of
+/// it was shown is wiped from the terminal (`\r` and erase-line) instead.
+/// Without one, only whole lines go through.
+struct CargoRelay<W: Write> {
+    out: W,
+    redraws: bool,
+    opening: Option<String>,
+    /// Everything cargo said.
+    captured: Vec<u8>,
+    /// The line cargo is in the middle of.
+    line: Vec<u8>,
+    /// How much of `line` has been passed through already.
+    shown: usize,
+    worked: bool,
+}
+
+impl<W: Write> CargoRelay<W> {
+    fn new(out: W, redraws: bool, opening: String) -> CargoRelay<W> {
+        CargoRelay {
+            out,
+            redraws,
+            opening: Some(opening),
+            captured: Vec::new(),
+            line: Vec::new(),
+            shown: 0,
+            worked: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        self.captured.extend_from_slice(chunk);
+        self.line.extend_from_slice(chunk);
+        while let Some(end) = self.line.iter().position(|byte| *byte == b'\n') {
+            let complete: Vec<u8> = self.line.drain(..=end).collect();
+            let shown = std::mem::take(&mut self.shown);
+            self.complete(&complete, shown);
+        }
+        if self.redraws && self.worked && self.line.len() > self.shown {
+            let _ = self.out.write_all(&self.line[self.shown..]);
+            let _ = self.out.flush();
+            self.shown = self.line.len();
+        }
+    }
+
+    /// Cargo is done: a last line without its newline is still a line.
+    fn finish(&mut self) {
+        if self.line.is_empty() {
+            return;
+        }
+        let mut rest = std::mem::take(&mut self.line);
+        let shown = std::mem::take(&mut self.shown);
+        if shown == rest.len() {
+            // A bar cargo left drawn: wipe it, so the CLI's next line starts
+            // at the beginning of an empty one.
+            let _ = self.out.write_all(b"\r\x1b[K");
+            let _ = self.out.flush();
+            return;
+        }
+        rest.push(b'\n');
+        self.complete(&rest, shown);
+    }
+
+    fn complete(&mut self, line: &[u8], shown: usize) {
+        let text = String::from_utf8_lossy(line);
+        if is_cargo_finished(&plain_line(text.trim_end_matches(['\n', '\r']))) {
+            if shown > 0 {
+                let _ = self.out.write_all(b"\r\x1b[K");
+                let _ = self.out.flush();
+            }
+            return;
+        }
+        // Cargo WAITING is passed through (it is why nothing is happening) but
+        // is not work: another cargo holds a lock, and a build that then has
+        // nothing to do is still up to date.
+        if !is_cargo_waiting(&plain_line(text.trim_end_matches(['\n', '\r']))) {
+            if let Some(opening) = self.opening.take() {
+                let _ = self.out.write_all(opening.as_bytes());
+            }
+            self.worked = true;
+        }
+        let _ = self.out.write_all(&line[shown..]);
+        let _ = self.out.flush();
+    }
+}
+
+/// Cargo's closing status line, `Finished `dev` profile [...] target(s) in
+/// 0.05s`, read off its plain text.
+fn is_cargo_finished(plain: &str) -> bool {
+    let plain = plain.trim_start();
+    plain.starts_with("Finished ") && plain.contains(" target(s) in ")
+}
+
+/// Cargo waiting on another cargo, `Blocking waiting for file lock on package
+/// cache` (or `on build directory`, `on artifact directory`): two native
+/// builds at once, an editor task beside a terminal. Not work of this build.
+fn is_cargo_waiting(plain: &str) -> bool {
+    plain
+        .trim_start()
+        .starts_with("Blocking waiting for file lock")
+}
+
+/// One line of cargo's output as a person would read it: what is left after
+/// its last carriage return (a progress bar redrawn and then overwritten
+/// leaves its text before one), without ANSI escape sequences.
+fn plain_line(line: &str) -> String {
+    strip_ansi(line.rsplit('\r').next().unwrap_or(line))
 }
 
 /// What rustc's refusal of the emitted Rust was made of, read off its
@@ -436,7 +692,7 @@ const OVERFLOW_HEAD: &str = "error: this arithmetic operation will overflow";
 
 impl RustcRefusal {
     fn read(rustc_output: &str) -> RustcRefusal {
-        let lines: Vec<String> = rustc_output.lines().map(strip_ansi).collect();
+        let lines: Vec<String> = rustc_output.lines().map(plain_line).collect();
         let mut refusal = RustcRefusal::default();
         for (index, line) in lines.iter().enumerate() {
             if line == OVERFLOW_HEAD {
@@ -538,9 +794,68 @@ fn strip_ansi(line: &str) -> String {
     plain
 }
 
+/// N216's backend line has been said by this process — once per command, so a
+/// `build --watch` round does not repeat it.
+static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// `info: building natively (<who asked>)`, once. `request` is `None` when the
+/// native backend is the default (it is not today), which needs no line.
+fn announce(request: Option<&str>) {
+    if let Some(request) = request
+        && !ANNOUNCED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!("{} building natively ({request})", paint::info_prefix());
+    }
+}
+
+/// The CLI's line before cargo builds (N216), with the first-build note after
+/// it when the target directory holds no debug build yet — a cheap and true
+/// sign that cargo is about to compile the runtime, and the GPU stack when the
+/// program reached it, from nothing.
+fn opening(unit: &Unit, directory: &Path) -> String {
+    let mut opening = format!(
+        "{} {} natively, with cargo in {}\n",
+        paint::err(paint::Style::GREEN, "Building"),
+        unit.entry.display(),
+        directory.display()
+    );
+    if !target_dir(directory).join("debug").exists() {
+        opening.push_str(&format!(
+            "{} the first native build here compiles the runtime and its dependencies; \
+             later builds reuse them\n",
+            paint::info_prefix()
+        ));
+    }
+    opening
+}
+
+/// A build's elapsed time as its closing line says it: `0.4s`, `12.3s`,
+/// `2m 05s`.
+fn elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs_f64();
+    if seconds < 60.0 {
+        format!("{seconds:.1}s")
+    } else {
+        let whole = duration.as_secs();
+        format!("{}m {:02}s", whole / 60, whole % 60)
+    }
+}
+
+/// Writes the project and builds it: what `build` and `run` share.
+fn write_and_build(unit: &Unit, platform: Platform, emit_debug: bool) -> Result<Built, ExitCode> {
+    let (directory, name) = write_project(unit, platform, emit_debug)?;
+    cargo_build(&directory, &name, opening(unit, &directory))
+}
+
 /// `vilan build --backend rust` — write the project, build it, say where the
-/// binary is.
-pub fn build(unit: &Unit, platform: Platform, emit_debug: bool, stdout: bool) -> RoundOutcome {
+/// binary is. `request` is who asked for the native backend, for the info line.
+pub fn build(
+    unit: &Unit,
+    platform: Platform,
+    emit_debug: bool,
+    stdout: bool,
+    request: Option<&str>,
+) -> RoundOutcome {
     if stdout {
         // `--stdout` prints the emitted source and writes NOTHING, exactly as
         // it does for JavaScript: it prints a program, not a build. It has to
@@ -569,19 +884,32 @@ pub fn build(unit: &Unit, platform: Platform, emit_debug: bool, stdout: bool) ->
             Err(_) => RoundOutcome::Failed,
         };
     }
-    let (directory, name) = match write_project(unit, platform, emit_debug) {
-        Ok(written) => written,
+    let started = Instant::now();
+    announce(request);
+    let built = match write_and_build(unit, platform, emit_debug) {
+        Ok(built) => built,
         Err(_) => return RoundOutcome::Failed,
     };
-    let binary = match cargo_build(&directory, &name) {
-        Ok(binary) => binary,
-        Err(_) => return RoundOutcome::Failed,
-    };
+    // The closing line says how long; the `Compiled` line after it, on
+    // standard output as it always was, says where the binary is.
+    if built.worked {
+        eprintln!(
+            "{} natively in {}",
+            paint::err(paint::Style::GREEN, "Built"),
+            elapsed(started.elapsed())
+        );
+    } else {
+        eprintln!(
+            "{} natively (checked in {})",
+            paint::err(paint::Style::GREEN, "Up to date"),
+            elapsed(started.elapsed())
+        );
+    }
     println!(
         "{} {} -> {}",
         paint::out(paint::Style::GREEN, "Compiled"),
         unit.entry.display(),
-        paint::out(paint::Style::BOLD, &binary.display().to_string())
+        paint::out(paint::Style::BOLD, &built.binary.display().to_string())
     );
     if std::env::var_os("VILAN_NATIVE_REPORT_BOXED").is_some() {
         println!(
@@ -593,16 +921,29 @@ pub fn build(unit: &Unit, platform: Platform, emit_debug: bool, stdout: bool) ->
     RoundOutcome::Succeeded
 }
 
-/// `vilan run --backend rust` — build in debug, then execute.
-pub fn run(unit: &Unit, platform: Platform, args: &[String]) -> ExitCode {
-    let (directory, name) = match write_project(unit, platform, false) {
-        Ok(written) => written,
+/// `vilan run --backend rust` — build in debug, then execute. `request` is who
+/// asked for the native backend, for the info line.
+pub fn run(unit: &Unit, platform: Platform, args: &[String], request: Option<&str>) -> ExitCode {
+    let started = Instant::now();
+    announce(request);
+    let built = match write_and_build(unit, platform, false) {
+        Ok(built) => built,
         Err(code) => return code,
     };
-    let binary = match cargo_build(&directory, &name) {
-        Ok(binary) => binary,
-        Err(code) => return code,
+    // The build's closing line and what `run` runs, as one line on standard
+    // error and the last thing the CLI says: everything after it is the
+    // program's, and its standard output is the program's alone.
+    let how = if built.worked {
+        format!("built in {}", elapsed(started.elapsed()))
+    } else {
+        "up to date".to_string()
     };
+    eprintln!(
+        "{} {} ({how})",
+        paint::err(paint::Style::GREEN, "Running"),
+        built.binary.display()
+    );
+    let binary = built.binary;
     // E335: the binary is waited on through the same forwarding wait as the
     // node program, so a signal sent to `vilan run` reaches it.
     crate::install_interrupt_hook();
@@ -687,6 +1028,159 @@ error: could not compile `over` (bin "over") due to 1 previous error
             )
             .replace("   |      ", "\u{1b}[1m\u{1b}[94m   |\u{1b}[0m      ");
         assert_eq!(RustcRefusal::read(&coloured), RustcRefusal::read(OVERFLOW));
+        // N216: on a terminal cargo draws its progress bar into the same
+        // stream, and the line after it starts by returning over the bar and
+        // erasing it. The refusal reads the same through that too.
+        let redrawn = coloured.replace(
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m\u{1b}[1m: this arithmetic",
+            "    Building [=====>    ] 1/2: main(bin)\r\u{1b}[K\
+             \u{1b}[1m\u{1b}[91merror\u{1b}[0m\u{1b}[1m: this arithmetic",
+        );
+        assert_ne!(redrawn, coloured, "the bar was planted");
+        assert_eq!(RustcRefusal::read(&redrawn), RustcRefusal::read(OVERFLOW));
+    }
+
+    /// N216: what cargo is told about the stream it is relayed onto. Not a
+    /// terminal: plain, no bar, whatever else holds. A terminal: the bar at its
+    /// width (or 80 when it will not say), and colour exactly when the CLI's
+    /// own gate colours standard error — so `NO_COLOR` turns cargo's off too.
+    /// The real terminal's look is NOT verified by any test: a test owns no
+    /// terminal, and this is the function that decides.
+    #[test]
+    fn cargo_draws_for_the_stream_it_is_relayed_onto() {
+        for colored in [false, true] {
+            let piped = CargoTerminal::decide(false, colored, Some(120));
+            assert_eq!(
+                piped,
+                CargoTerminal {
+                    color: "never",
+                    progress_width: None,
+                }
+            );
+            assert_eq!(piped.arguments(), ["--color", "never"]);
+            assert_eq!(
+                piped.environment(),
+                [("CARGO_TERM_PROGRESS_WHEN", "never".to_string())]
+            );
+            assert!(!piped.redraws());
+        }
+        let terminal = CargoTerminal::decide(true, true, Some(120));
+        assert_eq!(terminal.arguments(), ["--color", "always"]);
+        assert_eq!(
+            terminal.environment(),
+            [
+                ("CARGO_TERM_PROGRESS_WHEN", "always".to_string()),
+                ("CARGO_TERM_PROGRESS_WIDTH", "120".to_string()),
+            ]
+        );
+        assert!(terminal.redraws());
+        // `NO_COLOR` (the gate said no colour) on a terminal: the bar, no colour.
+        let no_color = CargoTerminal::decide(true, false, None);
+        assert_eq!(no_color.arguments(), ["--color", "never"]);
+        assert_eq!(
+            no_color.environment(),
+            [
+                ("CARGO_TERM_PROGRESS_WHEN", "always".to_string()),
+                ("CARGO_TERM_PROGRESS_WIDTH", FALLBACK_COLUMNS.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closing_line_says_seconds_then_minutes() {
+        assert_eq!(elapsed(Duration::from_millis(420)), "0.4s");
+        assert_eq!(elapsed(Duration::from_millis(12_340)), "12.3s");
+        assert_eq!(elapsed(Duration::from_secs(125)), "2m 05s");
+    }
+
+    const OPENING: &str = "Building main.vl natively, with cargo in dist/native/main\n";
+    const FINISHED: &str =
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.25s\n";
+
+    /// Feeds `chunks` through a relay; answers what reached the stream and
+    /// whether cargo worked.
+    fn relayed(redraws: bool, chunks: &[&[u8]]) -> (String, bool) {
+        let mut out = Vec::new();
+        let worked = {
+            let mut relay = CargoRelay::new(&mut out, redraws, OPENING.to_string());
+            for chunk in chunks {
+                relay.feed(chunk);
+            }
+            relay.finish();
+            let all: Vec<u8> = chunks.concat();
+            assert_eq!(relay.captured, all, "every byte is kept for the refusal");
+            relay.worked
+        };
+        (String::from_utf8(out).expect("utf-8"), worked)
+    }
+
+    /// N216, piped: the opening, then cargo's lines as they are — less its
+    /// closing `Finished` line, which the CLI's own closing line replaces.
+    #[test]
+    fn a_piped_build_relays_cargos_lines_without_its_closing_one() {
+        let compiling = "   Compiling vilan-rt v0.57.0\n   Compiling main v0.0.0\n";
+        let whole = format!("{compiling}{FINISHED}");
+        let (out, worked) = relayed(false, &[whole.as_bytes()]);
+        assert_eq!(out, format!("{OPENING}{compiling}"));
+        assert!(worked);
+        // Split anywhere — a pipe's reads are not lines — the same bytes.
+        let bytes: Vec<&[u8]> = whole.as_bytes().chunks(3).collect();
+        assert_eq!(relayed(false, &bytes), (out, true));
+    }
+
+    /// N216: a build with nothing to do — cargo says only `Finished` — relays
+    /// nothing at all, opening included: the CLI's one closing line is the
+    /// whole of it.
+    #[test]
+    fn a_build_with_nothing_to_do_relays_nothing() {
+        assert_eq!(
+            relayed(false, &[FINISHED.as_bytes()]),
+            (String::new(), false)
+        );
+        assert_eq!(
+            relayed(true, &[FINISHED.as_bytes()]),
+            (String::new(), false)
+        );
+    }
+
+    /// N216: cargo waiting on another cargo's lock is passed through, but it is
+    /// not work — a build that waited and then had nothing to do is still up
+    /// to date, with no opening line (the whole-set differential runs many
+    /// native builds at once and saw four such lines counted as a build).
+    #[test]
+    fn a_wait_on_another_cargos_lock_is_relayed_but_is_not_work() {
+        let waiting = "    Blocking waiting for file lock on package cache\n";
+        let whole = format!("{waiting}{waiting}{FINISHED}");
+        assert_eq!(
+            relayed(false, &[whole.as_bytes()]),
+            (format!("{waiting}{waiting}"), false)
+        );
+        // Followed by real work, the opening comes before the work, after the wait.
+        let compiling = "   Compiling main v0.0.0\n";
+        let whole = format!("{waiting}{compiling}{FINISHED}");
+        assert_eq!(
+            relayed(false, &[whole.as_bytes()]),
+            (format!("{waiting}{OPENING}{compiling}"), true)
+        );
+    }
+
+    /// N216, a terminal: the bar cargo is redrawing reaches it at once (a line
+    /// with no newline yet), and when the next line turns out to be the
+    /// closing one, what was shown of it is wiped rather than left drawn.
+    #[test]
+    fn a_terminal_sees_the_bar_and_not_the_closing_line() {
+        let compiling = "   Compiling main v0.0.0\n";
+        let bar = "    Building [=====>    ] 1/2: main(bin)";
+        let closing = format!("\r\u{1b}[K{FINISHED}");
+        let (out, worked) = relayed(
+            true,
+            &[compiling.as_bytes(), bar.as_bytes(), closing.as_bytes()],
+        );
+        assert_eq!(out, format!("{OPENING}{compiling}{bar}\r\u{1b}[K"));
+        assert!(worked);
+        // Piped, a bar is never relayed part-way: only whole lines go through.
+        let (piped, _) = relayed(false, &[compiling.as_bytes(), b"    Building [=>"]);
+        assert_eq!(piped, format!("{OPENING}{compiling}    Building [=>\n"));
     }
 
     #[test]

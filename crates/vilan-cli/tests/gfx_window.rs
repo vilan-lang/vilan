@@ -48,6 +48,30 @@
 //!     the GPU crate's unit tests (`src/host/report.rs`); this proves the
 //!     host prints them, from a real adapter.
 //!
+//! 11. F198, a window's options (`crates/vilan-cli/tests/gfx/window-options`):
+//!     the impossible requests `open` refuses, in its own words; then, read
+//!     from the X server from outside (the injector's `props`) after each step
+//!     the program says it took, the geometry for the position and the
+//!     centring, `WM_NORMAL_HINTS` for the size limits and resizability, the
+//!     Motif hints for the decorations, and the title; and the requests a
+//!     window manager would act on (`watch`: maximise, restore, minimise, a
+//!     move and a resize started from a pointer press), seen on their way to
+//!     the root window.
+//!
+//!     xvfb runs NO window manager, so this is what is real and what is only
+//!     a hint. REAL, observed: the position given at open and set later, the
+//!     centring (the window's geometry on the root, which the program also
+//!     reads back), the title. HINTS, read back exactly but acted on by no one
+//!     here: the size limits and resizability (`WM_NORMAL_HINTS`), the
+//!     decorations (`_MOTIF_WM_HINTS`; with no window manager there is no
+//!     frame either way). REQUESTS, seen sent and acted on by no one: maximise
+//!     (`maximized()` stays `false`), minimise, the move and the resize — so
+//!     `start_drag` and `start_resize` are pinned as "the request reaches the
+//!     X server with the right action, and the program goes on". The taskbar
+//!     and the shadow are ignored on X11: the hardware report names them as
+//!     asked (item 10's switch), which is what is checked by hand on Windows
+//!     and macOS.
+//!
 //! # When it runs
 //!
 //! On Linux with `xvfb-run` and `cargo`, and a software Vulkan adapter (Mesa's
@@ -57,6 +81,7 @@
 //! goldens with `VILAN_REGENERATE_GFX_GOLDENS=1` and LOOK at them before
 //! committing.
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -542,4 +567,284 @@ fn the_report_switch_prints_the_adapter_at_start_and_the_frames_at_exit() {
     assert!(start < exit, "the exit report came first:\n{on}");
     assert_eq!(on.matches("--- vilan gfx report: start ---").count(), 1);
     assert_eq!(on.matches("--- vilan gfx report: exit ---").count(), 1);
+}
+
+/// The window-options program (item 11 above), staged and built under its own
+/// entry name: each test builds it apart (they run in parallel), and the
+/// shared target directory must not hold it as `main`, the example's binary,
+/// which the SIGTERM step finds by its path.
+fn build_window_options(entry: &str) -> PathBuf {
+    let staged = scratch().join(entry);
+    let _ = std::fs::remove_dir_all(&staged);
+    std::fs::create_dir_all(&staged).expect("stage the program");
+    let program = repository_root().join("crates/vilan-cli/tests/gfx/window-options");
+    std::fs::copy(program.join("vilan.toml"), staged.join("vilan.toml")).expect("its manifest");
+    std::fs::copy(program.join("main.vl"), staged.join(format!("{entry}.vl"))).expect("its source");
+    build_native(&staged, entry)
+}
+
+/// The injector's `props` for the run's window, one line per property.
+fn props(running: &Running, injector: &Path) -> Vec<String> {
+    running
+        .inject_output(injector, &["props"])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn assert_props(running: &Running, injector: &Path, wanted: &[&str], when: &str) {
+    let held = props(running, injector);
+    for line in wanted {
+        assert!(
+            held.iter().any(|held| held == line),
+            "{when}: the X server does not hold `{line}`:\n{}",
+            held.join("\n")
+        );
+    }
+}
+
+/// The injector's `watch`, listening on the run's display.
+struct Watcher {
+    child: std::process::Child,
+    lines: std::thread::JoinHandle<Vec<String>>,
+}
+
+impl Watcher {
+    /// Starts `watch COUNT` and returns once it is listening.
+    fn start(running: &Running, injector: &Path, count: u32) -> Watcher {
+        let mut child = running.start_injector(injector, &["watch", &count.to_string()]);
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut first = String::new();
+        stdout.read_line(&mut first).expect("read the watcher");
+        assert_eq!(first.trim(), "watching", "the watcher did not start");
+        let lines = std::thread::spawn(move || stdout.lines().map_while(Result::ok).collect());
+        Watcher { child, lines }
+    }
+
+    /// The messages it saw: it exits after its count of them, or fails after
+    /// a minute.
+    fn finish(mut self) -> Vec<String> {
+        let status = self.child.wait().expect("wait on the watcher");
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+        }
+        let lines = self.lines.join().expect("the watcher's lines");
+        assert!(
+            status.success(),
+            "the watcher failed ({status}): {stderr}\nit saw:\n{}",
+            lines.join("\n")
+        );
+        lines
+    }
+}
+
+/// The line of `seen` that starts with `prefix`, or a failure showing them all.
+fn line_starting<'seen>(seen: &'seen [String], prefix: &str) -> &'seen str {
+    seen.iter()
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line `{prefix}..`:\n{}", seen.join("\n")))
+}
+
+/// F198 (item 11 above): the first window — refusals, options at open, then
+/// changes while it is open, each read from the X server once the program
+/// says it made it.
+#[test]
+fn window_options_reach_the_x_server_and_read_back() {
+    if !may_run(tools_missing()) {
+        return;
+    }
+    let binary = build_window_options("options_first");
+    let injector = build_injector();
+    let started = Instant::now();
+    let mut running = Running::start(&binary, &["--first"], "vilan options");
+    let ready = running.wait_for("first ready", started);
+
+    // The impossible requests, before any window: `open`'s own words.
+    for wanted in [
+        "min over max: cannot give a window a minimum size of 400 x 100 dp and a maximum of 350 \
+         x 900 dp: the minimum is larger",
+        "under min: cannot open a window of 300 x 200 dp: its minimum size is 320 x 100 dp",
+        "over max: cannot open a window of 300 x 200 dp: its maximum size is 800 x 150 dp",
+        "min zero: cannot give a window a minimum size of 0 x 100 dp: both sides must be at least 1",
+        "position: cannot place a window at NaN, 10 dp: both must be finite numbers",
+    ] {
+        assert!(
+            running.seen.iter().any(|line| line == wanted),
+            "no line `{wanted}`:\n{}",
+            running.seen.join("\n")
+        );
+    }
+
+    // Opened at (37, 52), 300 x 200, undecorated, limited to 200 x 100 ..
+    // 800 x 600: as the program reads it, and as the X server holds it.
+    assert!(
+        ready.contains("at=37,52 size=300x200 maximized=false"),
+        "{ready}"
+    );
+    assert_props(
+        &running,
+        &injector,
+        &[
+            "geometry 37 52 300 200",
+            "normal-hints min=200x100 max=800x600",
+            "motif decorations=0",
+            "title vilan options",
+        ],
+        "at open",
+    );
+
+    // 1: decorated, unresizable, moved, renamed; a position that is not a
+    // number refused.
+    running.inject(&injector, &["key", "1"]);
+    let step = running.wait_for("step 1 ", started);
+    assert!(step.contains("at=100,120 size=300x200"), "{step}");
+    assert!(running.seen.iter().any(|line| line == "position: ok"));
+    assert!(
+        running.seen.iter().any(|line| line
+            == "position nan: cannot place a window at inf, 0 dp: both must be finite numbers"),
+        "{}",
+        running.seen.join("\n")
+    );
+    running.retitle("vilan options renamed");
+    assert_props(
+        &running,
+        &injector,
+        &[
+            "geometry 100 120 300 200",
+            // `winit`'s unresizable window on X11: both limits at its size.
+            "normal-hints min=300x200 max=300x200",
+            "motif decorations=1",
+            "title vilan options renamed",
+        ],
+        "after step 1",
+    );
+
+    // 2: resizable again, a new minimum, two refusals, no maximum.
+    running.inject(&injector, &["key", "2"]);
+    running.wait_for("step 2 ", started);
+    for wanted in [
+        "min: ok",
+        "min over max: cannot give a window a minimum size of 900 x 10 dp and a maximum of 800 x \
+         600 dp: the minimum is larger",
+        "max zero: cannot give a window a maximum size of 0.5 x 400 dp: both sides must be at \
+         least 1",
+    ] {
+        assert!(
+            running.seen.iter().any(|line| line == wanted),
+            "no line `{wanted}`:\n{}",
+            running.seen.join("\n")
+        );
+    }
+    assert_props(
+        &running,
+        &injector,
+        &["normal-hints min=250x150 max=none"],
+        "after step 2",
+    );
+
+    // 3: maximise, restore, minimise — requests to a window manager, seen on
+    // their way; none acts on them here, so the window stays as it was.
+    let watcher = Watcher::start(&running, &injector, 3);
+    running.inject(&injector, &["key", "3"]);
+    let step = running.wait_for("step 3 ", started);
+    assert!(step.contains("maximized=false"), "{step}");
+    assert_eq!(
+        watcher.finish(),
+        vec![
+            "message _NET_WM_STATE 1 _NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_MAXIMIZED_VERT 0 0",
+            "message _NET_WM_STATE 0 _NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_MAXIMIZED_VERT 0 0",
+            "message WM_CHANGE_STATE 3 0 0 0 0",
+        ]
+    );
+
+    // A press starts a move, the next a resize from the bottom-right corner:
+    // `_NET_WM_MOVERESIZE` at the pointer's root position, action 8 (move)
+    // then 4 (bottom right), button 1.
+    let watcher = Watcher::start(&running, &injector, 2);
+    running.inject(&injector, &["move", "50", "50", "press"]);
+    running.wait_for("drag started", started);
+    running.inject(&injector, &["release", "press"]);
+    running.wait_for("resize started", started);
+    running.inject(&injector, &["release"]);
+    assert_eq!(
+        watcher.finish(),
+        vec![
+            "message _NET_WM_MOVERESIZE 150 170 8 1 1",
+            "message _NET_WM_MOVERESIZE 150 170 4 1 1",
+        ]
+    );
+
+    running.inject(&injector, &["close"]);
+    let (code, seen, stderr) = running.exit(started);
+    assert_eq!(
+        code,
+        Some(0),
+        "the run ended with {code:?}:\n{}\n--- stderr\n{stderr}",
+        seen.join("\n")
+    );
+}
+
+/// F198 (item 11 above): the second window — opened unresizable with a
+/// minimum, centred (the later of `position` and `centered` winning), out of
+/// the taskbar and with a shadow (both ignored on X11, named by the report);
+/// made resizable, it takes the minimum it was opened with and no maximum,
+/// where `winit` alone left it stuck at its size.
+#[test]
+fn an_unresizable_window_opens_centred_and_resizes_once_allowed() {
+    if !may_run(tools_missing()) {
+        return;
+    }
+    let binary = build_window_options("options_second");
+    let injector = build_injector();
+    let started = Instant::now();
+    let mut running = Running::start_in(
+        &binary,
+        &["--second"],
+        "vilan centred",
+        &[("VILAN_GFX_REPORT".to_string(), "1".to_string())],
+    );
+    let ready = running.wait_for("second ready", started);
+    // xvfb's one screen is 1280 x 1024: (1280 - 300) / 2, (1024 - 200) / 2.
+    assert!(
+        ready.contains("at=490,412 size=300x200"),
+        "not centred: {ready}"
+    );
+    assert_props(
+        &running,
+        &injector,
+        &[
+            "geometry 490 412 300 200",
+            "normal-hints min=300x200 max=300x200",
+            "motif decorations=1",
+        ],
+        "at open",
+    );
+    running.inject(&injector, &["key", "1"]);
+    running.wait_for("step 1 ", started);
+    assert_props(
+        &running,
+        &injector,
+        &["normal-hints min=100x80 max=none"],
+        "made resizable",
+    );
+    running.inject(&injector, &["close"]);
+    let (code, seen, stderr) = running.exit(started);
+    // Older `xvfb-run` scripts merge the program's stderr into stdout.
+    let said = format!("{}\n--- stderr\n{stderr}", seen.join("\n"));
+    assert_eq!(code, Some(0), "the run ended with {code:?}:\n{said}");
+    let lines: Vec<String> = said.lines().map(str::to_string).collect();
+    assert_eq!(
+        line_starting(&lines, "window options: "),
+        "window options: decorations true, resizable false, min size 100x80 dp, max size none, \
+         position centered, skip taskbar true, shadow true"
+    );
+    assert_eq!(
+        line_starting(&lines, "window outer position: "),
+        "window outer position: 490,412 px"
+    );
+    assert_eq!(
+        line_starting(&lines, "window state: "),
+        "window state: decorated true, resizable false (as the window system reports them)"
+    );
 }

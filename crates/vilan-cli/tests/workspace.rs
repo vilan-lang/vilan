@@ -2500,3 +2500,335 @@ fn f27_the_twin_note_names_the_attribute_that_moves_the_file() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── F190: `[package] backend` chooses the emitter a bare command uses ──
+//
+// Which backend was SELECTED is read off `vilan build --stdout`, which prints
+// the emitted program and builds nothing: Rust source opens `fn main()`, and
+// the JavaScript bundle never does. Two pins build natively for real (one
+// `run`, one `build`), sharing one cargo target directory so the runtime
+// compiles once.
+
+/// A package whose `main` prints `hello native`, with `package_keys` (each a
+/// `key = value` line) under `[package]`.
+fn backend_package(tag: &str, package_keys: &str) -> PathBuf {
+    let dir = temp_project(tag);
+    write(
+        &dir,
+        "vilan.toml",
+        &format!("[package]\nname = \"app\"\n{package_keys}"),
+    );
+    write(
+        &dir,
+        "src/main.vl",
+        "fun main() {\n\tprint(\"hello native\");\n}\n",
+    );
+    dir
+}
+
+/// Whether `vilan build --stdout` printed the native backend's Rust (and not
+/// the JavaScript bundle).
+fn printed_rust(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stdout).contains("fn main()")
+}
+
+/// `vilan <args>` run IN `dir`, building natively against this checkout's
+/// runtime crate into one target directory shared by the native pins.
+fn vilan_native_in(dir: &Path, args: &[&str]) -> Output {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    Command::new(env!("CARGO_BIN_EXE_vilan"))
+        .args(args)
+        .current_dir(dir)
+        .env("NO_COLOR", "1")
+        .env("VILAN_RT", manifest.join("../vilan-rt"))
+        .env(
+            "CARGO_TARGET_DIR",
+            support::scratch_root().join("workspace-backend-native"),
+        )
+        .output()
+        .expect("run vilan")
+}
+
+#[test]
+fn backend_rust_in_the_manifest_makes_a_bare_build_native() {
+    let dir = backend_package("backend_rust_build", "backend = \"rust\"\n");
+    let output = vilan_plain(&["build", "--stdout", dir.to_str().unwrap()]);
+    assert!(
+        output.status.success() && printed_rust(&output),
+        "`backend = \"rust\"` and no flag: the native backend\n{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_backend_key_builds_javascript_as_before() {
+    let dir = backend_package("backend_absent", "");
+    let output = vilan_plain(&["build", "--stdout", dir.to_str().unwrap()]);
+    assert!(
+        output.status.success() && !printed_rust(&output),
+        "no key, no flag: JavaScript\n{}",
+        combined(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("hello native"),
+        "{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backend_js_in_the_manifest_is_the_default_said_out_loud() {
+    let dir = backend_package("backend_js", "backend = \"js\"\n");
+    let output = vilan_plain(&["build", "--stdout", dir.to_str().unwrap()]);
+    assert!(
+        output.status.success() && !printed_rust(&output),
+        "{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_backend_flag_overrides_the_manifest_toward_javascript() {
+    let dir = backend_package("backend_flag_js", "backend = \"rust\"\n");
+    let output = vilan_plain(&[
+        "build",
+        "--backend",
+        "js",
+        "--stdout",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success() && !printed_rust(&output),
+        "`--backend js` over `backend = \"rust\"`: JavaScript\n{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_backend_flag_overrides_the_manifest_toward_rust() {
+    let dir = backend_package("backend_flag_rust", "backend = \"js\"\n");
+    let output = vilan_plain(&[
+        "build",
+        "--backend",
+        "rust",
+        "--stdout",
+        dir.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success() && printed_rust(&output),
+        "`--backend rust` over `backend = \"js\"`: the native backend\n{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unknown_backend_in_the_manifest_is_an_error_naming_the_two() {
+    let dir = backend_package("backend_unknown", "backend = \"native\"\n");
+    for command in ["build", "check"] {
+        let output = vilan_plain(&[command, dir.to_str().unwrap()]);
+        let text = combined(&output);
+        assert!(
+            !output.status.success()
+                && text.contains(
+                    "invalid `[package] backend`: unknown backend `native` (expected `js` or \
+                     `rust`)"
+                ),
+            "`vilan {command}`:\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_of_a_native_package_addressed_by_path_builds_natively() {
+    // The key is a fact about the package, and a file addressed by path
+    // compiles as a file OF its package (G20).
+    let dir = backend_package("backend_file_mode", "backend = \"rust\"\n");
+    let file = dir.join("src/main.vl");
+    let output = vilan_plain(&["build", "--stdout", file.to_str().unwrap()]);
+    assert!(
+        output.status.success() && printed_rust(&output),
+        "{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_path_reads_the_backend_of_the_enclosing_package() {
+    let dir = backend_package("backend_cwd", "backend = \"rust\"\n");
+    let output = Command::new(env!("CARGO_BIN_EXE_vilan"))
+        .args(["build", "--stdout"])
+        .current_dir(dir.join("src"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run vilan");
+    assert!(
+        output.status.success() && printed_rust(&output),
+        "{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bare_file_with_no_manifest_still_builds_javascript() {
+    let dir = temp_project("backend_bare_file");
+    write(&dir, "main.vl", "fun main() {\n\tprint(\"bare\");\n}\n");
+    let output = vilan_plain(&["build", "--stdout", dir.join("main.vl").to_str().unwrap()]);
+    assert!(
+        output.status.success() && !printed_rust(&output),
+        "{}",
+        combined(&output)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_native_package_with_entry_sections_is_refused_naming_the_key() {
+    // The native backend builds ONE entry, and a package with
+    // `[entry.<name>]` sections is a workspace of legs: the refusal names the
+    // key that asked for it and the flag that overrides it, and the flag does.
+    let dir = temp_project("backend_entries");
+    write(
+        &dir,
+        "vilan.toml",
+        "[package]\nname = \"app\"\nbackend = \"rust\"\n\n[entry.server]\ntarget = \"node\"\n",
+    );
+    write(&dir, "src/server.vl", "fun main() {\n\tprint(\"up\");\n}\n");
+    let refused = vilan_plain(&["build", dir.to_str().unwrap()]);
+    let text = combined(&refused);
+    assert!(
+        !refused.status.success()
+            && text.contains("`backend = \"rust\"` (in ")
+            && text.contains("builds ONE entry, not a workspace")
+            && text.contains("pass `--backend js`"),
+        "{text}"
+    );
+    let run = vilan_plain(&["run", dir.to_str().unwrap()]);
+    assert!(
+        !run.status.success() && combined(&run).contains("runs ONE entry, not a workspace"),
+        "{}",
+        combined(&run)
+    );
+    let overridden = vilan_plain(&["build", "--backend", "js", dir.to_str().unwrap()]);
+    assert!(
+        overridden.status.success() && dir.join("dist/server.mjs").is_file(),
+        "`--backend js` builds the legs as JavaScript:\n{}",
+        combined(&overridden)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_workspace_with_a_native_member_is_refused_naming_the_member() {
+    // A `[project]` has no backend of its own; a member that asks for the
+    // native one is named rather than quietly built as JavaScript.
+    let dir = temp_project("backend_project_member");
+    write(
+        &dir,
+        "vilan.toml",
+        "[project]\npackages = [\"web\", \"desk\"]\n",
+    );
+    write(&dir, "web/vilan.toml", "[package]\nname = \"web\"\n");
+    write(&dir, "web/src/main.vl", "fun main() {}\n");
+    write(
+        &dir,
+        "desk/vilan.toml",
+        "[package]\nname = \"desk\"\nbackend = \"rust\"\n",
+    );
+    write(&dir, "desk/src/main.vl", "fun main() {}\n");
+    let refused = vilan_plain(&["build", dir.to_str().unwrap()]);
+    let text = combined(&refused);
+    assert!(
+        !refused.status.success()
+            && text.contains("`backend = \"rust\"` (in ")
+            && text.contains("desk")
+            && text.contains("builds ONE entry, not a workspace"),
+        "{text}"
+    );
+    let overridden = vilan_plain(&["build", "--backend", "js", dir.to_str().unwrap()]);
+    assert!(
+        overridden.status.success(),
+        "`--backend js` builds every member as JavaScript:\n{}",
+        combined(&overridden)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_watch_and_inspect_name_the_manifest_key_when_it_chose_native() {
+    // The JS dev loop and node's inspector do not exist natively; with the
+    // key (and no flag) the refusal names the key, not a flag never typed.
+    let dir = backend_package("backend_run_refusals", "backend = \"rust\"\n");
+    // The refusal exits at once; if the key were NOT read, `run --watch`
+    // would start the JavaScript dev loop and never exit. The deadline is
+    // only that regression's failure mode, not an ordering this pin relies on.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vilan"))
+        .args(["run", "--watch", dir.to_str().unwrap()])
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run vilan");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().expect("poll the child").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`vilan run --watch` did not refuse: it started a watch loop");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let watched = child.wait_with_output().expect("collect the output");
+    let text = combined(&watched);
+    assert!(
+        !watched.status.success()
+            && text.contains("`backend = \"rust\"` (in ")
+            && text.contains("has no `--watch` yet"),
+        "{text}"
+    );
+    let inspected = vilan_plain(&["run", "--inspect", dir.to_str().unwrap()]);
+    let text = combined(&inspected);
+    assert!(
+        !inspected.status.success()
+            && text.contains("`backend = \"rust\"` (in ")
+            && text.contains("runs no node"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backend_rust_in_the_manifest_makes_a_bare_run_and_build_native() {
+    // The two real native builds: `vilan run .` and `vilan build .` with no
+    // flag, in the package directory — the owner's exact commands.
+    let dir = backend_package("backend_rust_run", "backend = \"rust\"\n");
+    let ran = vilan_native_in(&dir, &["run", "."]);
+    assert!(
+        ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("hello native"),
+        "{}",
+        combined(&ran)
+    );
+    assert!(
+        dir.join("dist/native").is_dir(),
+        "the native run built under dist/native/"
+    );
+    let _ = std::fs::remove_dir_all(dir.join("dist"));
+    let built = vilan_native_in(&dir, &["build", "."]);
+    assert!(
+        built.status.success() && dir.join("dist/native").is_dir(),
+        "{}",
+        combined(&built)
+    );
+    assert!(
+        !dir.join("src/main.mjs").exists() && !dir.join("main.mjs").exists(),
+        "and no JavaScript bundle beside it"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

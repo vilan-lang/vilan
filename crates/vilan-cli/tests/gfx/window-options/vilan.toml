@@ -1,0 +1,7 @@
+# F198's end-to-end program: `std::gfx`'s window options, opened and changed in
+# a real window under xvfb by `crates/vilan-cli/tests/gfx_window.rs`, which reads
+# what the X server holds for the window from outside. See `main.vl`.
+[package]
+name = "window_options"
+root = "."
+backend = "rust"

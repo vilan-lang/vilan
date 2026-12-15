@@ -1,0 +1,159 @@
+// F198's end-to-end program: a window opened with options, and changed while it
+// is open, each step printing what the window reads back. Driven by
+// `crates/vilan-cli/tests/gfx_window.rs` under xvfb, which reads the real window's
+// properties from the X server between the steps.
+//
+//   --first    the impossible requests `open` refuses; then a window with no
+//              decorations, size limits and a position. Typing `1` changes its
+//              decorations, resizability, position and title, `2` makes it
+//              resizable and changes its limits, `3` maximises, restores and
+//              minimises it; a pointer press starts a move, the next a resize
+//              from the bottom-right corner
+//   --second   a window opened unresizable, centred, with a minimum size, out of
+//              the taskbar and with a shadow (both ignored on X11); typing `1`
+//              makes it resizable
+//
+// Every step prints its line after it is done, so the test reads the window only
+// once the program has asked for the change.
+
+import std::gfx::{ Event, Frame, Window, WindowBuilder, WindowEdge, dp };
+import std::io::print;
+import std::process::args;
+import std::shared::Shared;
+
+/// Where the window is, its size and whether it is maximised, as it reads them.
+fun describe(window: Window): str {
+	let size = window.size();
+	let at = match window.position() {
+		Some(let point) => i"{point.x.value()},{point.y.value()}",
+		None => "unknown",
+	};
+	i"at={at} size={size.width.value()}x{size.height.value()} maximized={window.maximized()}"
+}
+
+fun said(what: str, result: Result<void, str>) {
+	match result {
+		Ok(let _done) => print(i"{what}: ok"),
+		Err(let reason) => print(i"{what}: {reason}"),
+	}
+}
+
+/// Opens `builder`, which must be refused, and prints why.
+fun refused(what: str, builder: WindowBuilder) {
+	match builder.open() {
+		Ok(let window) => {
+			print(i"{what}: opened");
+			window.close();
+		},
+		Err(let reason) => print(i"{what}: {reason}"),
+	}
+}
+
+fun first() {
+	let sized = Window::builder().title("vilan refused").size(dp(300), dp(200));
+	refused("min over max", sized.min_size(dp(400), dp(100)).max_size(dp(350), dp(900)));
+	refused("under min", sized.min_size(dp(320), dp(100)));
+	refused("over max", sized.max_size(dp(800), dp(150)));
+	refused("min zero", sized.min_size(dp(0), dp(100)));
+	refused("position", sized.position(dp(0.0 / 0.0), dp(10)));
+	let window = match Window::builder()
+		.title("vilan options")
+		.size(dp(300), dp(200))
+		.decorations(false)
+		.min_size(dp(200), dp(100))
+		.max_size(dp(800), dp(600))
+		.position(dp(37), dp(52))
+		.open() {
+		Ok(let window) => window,
+		Err(let reason) => {
+			print(i"no window: {reason}");
+			ret;
+		},
+	};
+	let presses: Shared<i32> = Shared::new(0);
+	window.on_frame(|_frame: Frame| {
+		print(i"first ready {describe(window)}");
+	});
+	window.on_event(|event: Event| {
+		match event {
+			Event::TextInput(let text) => match text {
+				"1" => {
+					window.set_decorations(true);
+					window.set_resizable(false);
+					said("position", window.set_position(dp(100), dp(120)));
+					said("position nan", window.set_position(dp(1.0 / 0.0), dp(0)));
+					window.set_title("vilan options renamed");
+					print(i"step 1 {describe(window)}");
+				},
+				"2" => {
+					window.set_resizable(true);
+					said("min", window.set_min_size(dp(250), dp(150)));
+					said("min over max", window.set_min_size(dp(900), dp(10)));
+					said("max zero", window.set_max_size(dp(0.5), dp(400)));
+					window.clear_max_size();
+					print(i"step 2 {describe(window)}");
+				},
+				"3" => {
+					window.maximize();
+					window.set_maximized(false);
+					window.minimize();
+					print(i"step 3 {describe(window)}");
+				},
+				_ => {},
+			},
+			Event::PointerPressed(let _pointer) => {
+				presses.write() = presses.read() + 1;
+				if presses.read() == 1 {
+					window.start_drag();
+					print("drag started");
+				} else {
+					window.start_resize(WindowEdge::BottomRight);
+					print("resize started");
+				}
+			},
+			_ => {},
+		}
+	});
+}
+
+fun second() {
+	let window = match Window::builder()
+		.title("vilan centred")
+		.size(dp(300), dp(200))
+		.resizable(false)
+		.min_size(dp(100), dp(80))
+		.position(dp(5), dp(5))
+		.centered()
+		.skip_taskbar(true)
+		.shadow(true)
+		.open() {
+		Ok(let window) => window,
+		Err(let reason) => {
+			print(i"no window: {reason}");
+			ret;
+		},
+	};
+	window.on_frame(|_frame: Frame| {
+		print(i"second ready {describe(window)}");
+	});
+	window.on_event(|event: Event| {
+		match event {
+			Event::TextInput(let text) => {
+				if text == "1" {
+					window.set_resizable(true);
+					print(i"step 1 {describe(window)}");
+				}
+			},
+			_ => {},
+		}
+	});
+}
+
+fun main() {
+	let arguments = args();
+	if arguments.contains("--second") {
+		second();
+	} else {
+		first();
+	}
+}

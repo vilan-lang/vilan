@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use winit::window::Window;
 
+use super::options::WindowOptions;
 use crate::atlas::AtlasStats;
 use crate::renderer::FrameStats;
 use crate::window::{SurfaceCounts, WindowRenderer};
@@ -100,10 +101,10 @@ fn emit(text: &str) {
 }
 
 /// Window `id` exists with its renderer: the start report.
-pub(crate) fn window_ready(id: u32, renderer: &WindowRenderer) {
+pub(crate) fn window_ready(id: u32, renderer: &WindowRenderer, options: &WindowOptions) {
     with_report(|report| {
         report.windows.entry(id).or_default();
-        emit(&StartFacts::read(id, renderer).text());
+        emit(&StartFacts::read(id, renderer, options).text());
     });
 }
 
@@ -606,10 +607,18 @@ pub(crate) struct StartFacts {
     pub(crate) scale_factor: f64,
     pub(crate) text_scale: f64,
     pub(crate) monitor: Option<MonitorFacts>,
+    /// The options it was opened with, as asked (F198): the ones the window
+    /// system cannot read back (the taskbar, the shadow) are checked by eye.
+    pub(crate) options: String,
+    /// Its outer position as the window system reports it, in physical
+    /// pixels; `None` where it cannot (Wayland).
+    pub(crate) outer_position: Option<(i32, i32)>,
+    pub(crate) decorated: bool,
+    pub(crate) resizable: bool,
 }
 
 impl StartFacts {
-    fn read(window: u32, renderer: &WindowRenderer) -> StartFacts {
+    fn read(window: u32, renderer: &WindowRenderer, options: &WindowOptions) -> StartFacts {
         let context = renderer.context();
         let configuration = renderer.configuration();
         let capabilities = renderer.capabilities();
@@ -642,6 +651,13 @@ impl StartFacts {
             scale_factor: handle.scale_factor(),
             text_scale: super::TEXT_SCALE,
             monitor: MonitorFacts::read(handle),
+            options: options.text(),
+            outer_position: handle
+                .outer_position()
+                .ok()
+                .map(|position| (position.x, position.y)),
+            decorated: handle.is_decorated(),
+            resizable: handle.is_resizable(),
         }
     }
 
@@ -773,6 +789,19 @@ impl StartFacts {
             self.monitor
                 .as_ref()
                 .map_or_else(|| "unknown".to_string(), MonitorFacts::text),
+        );
+        line("window options", self.options.clone());
+        line(
+            "window outer position",
+            self.outer_position
+                .map_or_else(|| "unknown".to_string(), |(x, y)| format!("{x},{y} px")),
+        );
+        line(
+            "window state",
+            format!(
+                "decorated {}, resizable {} (as the window system reports them)",
+                self.decorated, self.resizable
+            ),
         );
         text.push_str("--- end ---\n");
         text
@@ -1007,6 +1036,16 @@ instance buffers: 96.0 KiB at most
                 size: (2560, 1440),
                 scale_factor: 1.5,
             }),
+            options: WindowOptions {
+                decorations: false,
+                skip_taskbar: true,
+                shadow: Some(true),
+                ..WindowOptions::default()
+            }
+            .text(),
+            outer_position: Some((-8, 120)),
+            decorated: false,
+            resizable: true,
         };
         assert_eq!(
             facts.text(),
@@ -1034,6 +1073,9 @@ window inner size: 720x600 px
 scale factor: 1.5
 text scale: 1 (the system's text size setting is not read)
 monitor: \\\\.\\DISPLAY1, 2560x1440 px, 143.998 Hz, scale factor 1.5
+window options: decorations false, resizable true, min size none, max size none, position the system's, skip taskbar true, shadow true
+window outer position: -8,120 px
+window state: decorated false, resizable true (as the window system reports them)
 --- end ---
 "
         );

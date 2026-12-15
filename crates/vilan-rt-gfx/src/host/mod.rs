@@ -73,11 +73,13 @@
 mod access;
 pub mod clipboard;
 mod input;
+mod options;
 mod paths;
 mod report;
 mod shell;
 pub mod ui;
 
+pub use options::open_option;
 pub use paths::{
     PathBuilder, path, path_builder, path_finish, path_number, path_parse, path_segment,
 };
@@ -139,6 +141,9 @@ pub(crate) struct WindowSlot {
     /// The size asked for, in dp, until the window exists.
     pub(crate) requested: (f64, f64),
     pub(crate) background: Color,
+    /// The options it was asked to open with (F198), and its size limits and
+    /// resizability as they stand since.
+    pub(crate) options: options::WindowOptions,
     /// `None` until the host has made the window.
     pub(crate) window: Option<Arc<Window>>,
     /// The open's answer, once the host has one, for the source to deliver.
@@ -316,8 +321,10 @@ pub fn block_on<T: Clone + 'static>(body: impl Future<Output = T> + 'static) -> 
 
 /// `__gfx_open(title, width, height, red, green, blue, alpha)` —
 /// `WindowBuilder::open`: a window `width` x `height` dp, titled `title`,
-/// cleared to the background colour every frame. Answers once the host has
-/// made the window, or why it could not.
+/// cleared to the background colour every frame, with the options
+/// [`open_option`] set since the last open (taken at this call). Answers once
+/// the host has made the window, or why it could not: an impossible size or
+/// option is refused at once (`options.rs`).
 #[allow(
     clippy::too_many_arguments,
     reason = "an extern's arguments are the vilan call's, one scalar each"
@@ -331,6 +338,9 @@ pub fn open(
     blue: f64,
     alpha: f64,
 ) -> Task<Result<u32, Str>> {
+    // Taken NOW, at the call, whatever the answer: a refused open takes its
+    // options with it, and the next open starts from none (`options.rs`).
+    let window_options = options::take_pending();
     let refusal = STATE.with(|state| match &state.borrow().system {
         WindowSystem::Ready => None,
         WindowSystem::Unavailable(reason) => Some(reason.clone()),
@@ -339,11 +349,7 @@ pub fn open(
                 .to_string(),
         ),
     });
-    let refusal = refusal.or_else(|| {
-        (!(width >= 1.0 && height >= 1.0 && width.is_finite() && height.is_finite())).then(|| {
-            format!("cannot open a window of {width} x {height} dp: both sides must be at least 1")
-        })
-    });
+    let refusal = refusal.or_else(|| window_options.refusal(width, height));
     if let Some(reason) = refusal {
         return promise(Rc::new(move |resolve: Answer| {
             resolve(Err(str_new(&reason)))
@@ -359,6 +365,7 @@ pub fn open(
                 title: title.to_string(),
                 requested: (width, height),
                 background: Color::new(red as f32, green as f32, blue as f32, alpha as f32),
+                options: window_options,
                 window: None,
                 answer: None,
                 resolve: None,
@@ -431,9 +438,25 @@ pub fn on_event(id: u32, callback: Rc<dyn Fn()>) {
 }
 
 /// `__gfx_window_number(id, which)` — the window's width (0) and height (1)
-/// in dp, its scale factor (2), and whether it has the system's keyboard
-/// focus (3: 1 or 0). A closed window answers 0.
+/// in dp, its scale factor (2), whether it has the system's keyboard focus
+/// (3: 1 or 0), whether the platform can say where it is (4: 1 or 0; never on
+/// Wayland), its outer top-left corner in the virtual desktop in dp (5: x, 6:
+/// y; 0 where 4 is 0), and whether it is maximised (7: 1 or 0). A closed
+/// window answers 0.
 pub fn window_number(id: u32, which: i32) -> f64 {
+    if (4..=7).contains(&which) {
+        // Asked of the window system with the state not borrowed.
+        let Some(window) = with_window(id, |slot| slot.window.clone()).flatten() else {
+            return 0.0;
+        };
+        let position = options::position(&window);
+        return match which {
+            4 => f64::from(u8::from(position.is_some())),
+            5 => position.map_or(0.0, |(x, _)| x),
+            6 => position.map_or(0.0, |(_, y)| y),
+            _ => f64::from(u8::from(window.is_maximized())),
+        };
+    }
     with_window(id, |slot| match which {
         0 => slot.size().0,
         1 => slot.size().1,
@@ -442,6 +465,46 @@ pub fn window_number(id: u32, which: i32) -> f64 {
         _ => panic_with(&format!("{which} is not a `std::gfx` window number")),
     })
     .unwrap_or(0.0)
+}
+
+/// `__gfx_window_set(id, which, a, b)` — changes an open window: its
+/// decorations (0), resizability (1), minimum (2) and maximum (3) size in dp,
+/// position in dp (4), no minimum (8) or maximum (9), minimised (10),
+/// maximised or not (11), a move (12) or a resize from edge `a` (13) by the
+/// held pointer — `options.rs`'s [`which`](options::which) table, shared with
+/// [`open_option`]. Answers `""`, or why the request is impossible (a limit
+/// under 1 dp or not finite, a minimum over the maximum, a position that is
+/// not finite). A closed window takes any request and does nothing.
+pub fn window_set(id: u32, which: i32, a: f64, b: f64) -> Str {
+    // The state is not borrowed while the window system runs the request: a
+    // platform may deliver a window event from inside it.
+    let open = with_window(id, |slot| (slot.options.clone(), slot.window.clone()));
+    let refusal = match open {
+        Some((mut window_options, window)) => {
+            let refusal = options::apply(&mut window_options, window.as_deref(), which, a, b);
+            with_window(id, |slot| slot.options = window_options);
+            refusal
+        }
+        // Closed: nothing to change, but an index that is no request at all
+        // is still the program's mistake, and fails it.
+        None => {
+            let _ = options::apply(&mut options::WindowOptions::default(), None, which, a, b);
+            None
+        }
+    };
+    str_new(refusal.as_deref().unwrap_or(""))
+}
+
+/// `__gfx_set_title(id, title)` — `Window::set_title`: the title bar's text.
+pub fn set_title(id: u32, title: &Str) {
+    let window = with_window(id, |slot| {
+        slot.title = title.to_string();
+        slot.window.clone()
+    })
+    .flatten();
+    if let Some(window) = window {
+        window.set_title(title);
+    }
 }
 
 /// `__gfx_event_next(id)` — takes window `id`'s next event, answering its

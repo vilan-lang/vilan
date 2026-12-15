@@ -135,8 +135,10 @@ enum PostBuild {
     Artifacts(&'static [&'static str]),
     BuildOnly,
     /// F1 M2: a NATIVE-ONLY example (it reaches `module`, which only the Rust
-    /// backend builds). Here it must CHECK clean and its JavaScript build must
-    /// refuse it by the module's name; the native build and run are
+    /// backend builds). Here it must declare `[package] backend = "rust"` (F190:
+    /// a bare `vilan run .` is the window), CHECK clean, and its JavaScript
+    /// build — asked for with `--backend js`, which overrides the manifest —
+    /// must refuse it by the module's name; the native build and run are
     /// `desktop_shell.rs`'s and `gfx_window.rs`'s, which need a window system
     /// this gate does not.
     NativeOnly {
@@ -429,6 +431,16 @@ fn build_example(directory: &str) -> Option<String> {
 /// it naming `module`. Its failure, or `None` when both hold.
 fn check_native_only(directory: &str, staged: &std::path::Path, module: &str) -> Option<String> {
     let path = staged.to_str().expect("utf-8 temp path");
+    let manifest_text = std::fs::read_to_string(staged.join("vilan.toml")).unwrap_or_default();
+    let declared = vilan_core::manifest::Manifest::parse(&manifest_text)
+        .ok()
+        .and_then(|(manifest, _)| manifest.package?.resolved_backend());
+    if declared != Some(vilan_core::target::Backend::Rust) {
+        return Some(format!(
+            "--- {directory}: a native-only example declares `backend = \"rust\"` under \
+             `[package]`, so a bare `vilan run .` builds it natively; it declares {declared:?}"
+        ));
+    }
     let checked = Command::new(env!("CARGO_BIN_EXE_vilan"))
         .args(["check", path])
         .output()
@@ -442,7 +454,7 @@ fn check_native_only(directory: &str, staged: &std::path::Path, module: &str) ->
         ));
     }
     let built = Command::new(env!("CARGO_BIN_EXE_vilan"))
-        .args(["build", path])
+        .args(["build", "--backend", "js", path])
         .output()
         .expect("run vilan");
     let said = format!(

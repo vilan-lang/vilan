@@ -10,9 +10,11 @@ not builds its window from [`std::ui`](ui.md)'s elements, laid out for it. The
 [native guide](../guide/native.md#a-gpu-drawn-window) walks through a whole
 program.
 
-**Native only.** A GPU window is part of a `--backend rust` build. The
-JavaScript build refuses a program that reaches this module, naming it; `vilan
-check` accepts one, because a check is the same for both backends. It is a
+**Native only.** A GPU window is part of a native build: `vilan run --backend
+rust .`, or a plain `vilan run .` in a package whose `vilan.toml` sets
+`backend = "rust"` under `[package]`. The JavaScript build refuses a program
+that reaches this module, naming it; `vilan check` accepts one, because a check
+is the same for both backends. It is a
 process module, so a browser build that reaches it is refused at the platform
 check. What is plain vilan — lengths, geometry, colours, the builders — runs
 anywhere; the refusal is by reach, at the first call that needs the GPU or the
@@ -270,12 +272,14 @@ impl Window {
 	fun size(self): Size                          // 0 x 0 once closed
 	fun scale_factor(self): f64
 	fun focused(self): bool                       // has the system's keyboard focus
+	// and the window's options: see "Window options" below
 }
 impl WindowBuilder {
 	fun title(own self, title: str): WindowBuilder
 	fun size(own self, width: Dp, height: Dp): WindowBuilder
 	fun background(own self, color: Color): WindowBuilder   // every frame starts from it
 	fun open(self): Result<Window, str>                     // async
+	// and the window's options: see "Window options" below
 }
 ```
 
@@ -289,6 +293,123 @@ or changes scale, when the system shows a part of it again, and when the program
 asks with `request_redraw` (any number of requests before the frame are one
 frame). Nothing draws on a timer: a program that changes what it shows asks, and
 an idle window costs no CPU and no GPU time.
+
+## Window options
+
+A window may open without a title bar and border, unresizable, between a
+smallest and a largest size, at a place or centred, out of the taskbar; and an
+open window can change those, move, be renamed, minimised and maximised, and be
+moved or resized by the person's pointer where the program says.
+
+```vilan,fragment
+enum WindowEdge { Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight }
+impl WindowBuilder {
+	fun decorations(own self, decorations: bool): WindowBuilder   // false: no title bar, no border
+	fun resizable(own self, resizable: bool): WindowBuilder
+	fun min_size(own self, width: Dp, height: Dp): WindowBuilder
+	fun max_size(own self, width: Dp, height: Dp): WindowBuilder
+	fun position(own self, x: Dp, y: Dp): WindowBuilder           // the later of these two wins
+	fun centered(own self): WindowBuilder
+	fun skip_taskbar(own self, skip: bool): WindowBuilder
+	fun shadow(own self, shadow: bool): WindowBuilder             // an undecorated window's
+}
+impl Window {
+	fun set_decorations(self, decorations: bool)
+	fun set_resizable(self, resizable: bool)
+	fun set_min_size(self, width: Dp, height: Dp): Result<void, str>
+	fun set_max_size(self, width: Dp, height: Dp): Result<void, str>
+	fun clear_min_size(self)
+	fun clear_max_size(self)
+	fun set_position(self, x: Dp, y: Dp): Result<void, str>
+	fun position(self): Option<Point>       // None where the platform cannot say
+	fun set_title(self, title: str)
+	fun minimize(self)
+	fun maximize(self)                      // a maximised window stays so
+	fun set_maximized(self, maximized: bool)
+	fun maximized(self): bool
+	fun start_drag(self)                    // from a pointer press
+	fun start_resize(self, edge: WindowEdge)
+}
+```
+
+**Lengths and places are dp.** A position is the window's outer top-left
+corner (its frame's, when it has one) in the virtual desktop's coordinates —
+the primary monitor's top-left corner is 0, 0, and a monitor to its left is at
+negative x — converted at the window's scale factor.
+
+**An impossible request is an `Err`**, from `open` as for a size under 1 dp, and
+from `set_min_size`, `set_max_size` and `set_position` on an open window: a
+smallest or largest side under 1 dp or not finite, a smallest size larger than
+the largest, a window size outside the two (at `open`), a coordinate that is not
+a finite number. A request to a closed window does nothing, as every other call
+on one does.
+
+**An option the platform does not have is ignored**, and nothing asks which it
+has: a program written for one desktop opens on the others.
+
+| Option | Windows | macOS | X11 | Wayland |
+|---|---|---|---|---|
+| `decorations`, `set_decorations` | applies | applies | applies (a hint to the window manager) | applies |
+| `resizable`, `set_resizable` | applies | applies | applies (a hint; Xfwm ignores it) | applies |
+| `min_size`, `max_size` and their setters | applies | applies | applies (a hint) | applies |
+| `position`, `set_position`, `centered` | applies | applies (`position` places the inside's corner, the title bar above it) | applies | ignored |
+| `position()` | reads | reads | reads | `None` |
+| `skip_taskbar` | applies | ignored (the Dock's entry is the application's) | ignored | ignored |
+| `shadow` | applies (off unless asked; a 1 px line along the top) | applies (on unless asked) | ignored | ignored |
+| `set_title` | applies | applies | applies | applies |
+| `minimize` | applies | applies | applies (a request to the window manager) | applies; cannot be undone from the program |
+| `maximize`, `set_maximized`, `maximized()` | applies | applies | applies (a request to the window manager) | applies |
+| `start_drag` | applies | applies | applies (a request to the window manager) | applies |
+| `start_resize` | applies | ignored | applies (a request to the window manager) | applies |
+
+While a window is not resizable its size limits are kept, and apply again when
+it is made resizable. Windows and macOS grow or shrink a window outside a new
+limit at once; on X11 a limit is a hint the window manager holds the next
+resize to.
+
+**An undecorated window is moved and resized where the program says.** The
+person can no longer grab a title bar or a border, so the program calls
+`start_drag` (or `start_resize` with an edge) from a pointer PRESS — while the
+button is held, the window system then follows the pointer until it is
+released. Called with no press held it does nothing, and a refusal from the
+window system is ignored. A `std::ui` element's `on_press` handler reaches the
+window the way any callback does, by capturing it:
+
+```vilan,native
+import std::gfx::{ Color, Window, dp };
+import std::io::print;
+import std::ui::{ Align, column, mount, row, style, text };
+
+fun main() {
+	let window = match Window::builder()
+		.title("Notes")
+		.size(dp(360), dp(240))
+		.decorations(false)
+		.min_size(dp(240), dp(160))
+		.centered()
+		.open() {
+		Ok(let window) => window,
+		Err(let reason) => {
+			print(i"no window: {reason}");
+			ret;
+		},
+	};
+	// A title bar of the app's own: pressed, it moves the window.
+	let bar = row()
+		.height(dp(32))
+		.padding_x(dp(12))
+		.align(Align::Center)
+		.style(style().background(Color::rgb(40, 44, 52)).text_color(Color::white()))
+		.child(text().child("Notes"))
+		.on_press(|| window.start_drag());
+	mount(window, column().child(bar).child(text().child("Drag the bar to move me.")));
+}
+main();
+```
+
+Not here yet: fullscreen, always on top, the window's icon, a list of the
+monitors, Windows 11's border colour and corner style, a transparent window,
+and a typed drag region or title-bar element in `std::ui`.
 
 ## Events
 

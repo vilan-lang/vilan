@@ -9,6 +9,43 @@ vilan build --backend rust hello.vl   # writes dist/native/hello/ and builds it
 vilan run   --backend rust hello.vl   # builds, then runs the binary
 ```
 
+While cargo compiles, its own progress is shown on stderr, between a line
+saying what is being built and a last line saying what runs; the program's
+output starts after it, and its stdout is the program's alone:
+
+```text
+info: building natively (`--backend rust`)
+Building hello.vl natively, with cargo in ./dist/native/hello
+   Compiling hello v0.0.0 (…/dist/native/hello)
+Running ./dist/native/hello/target/debug/hello (built in 1.2s)
+```
+
+The first build of a project compiles the runtime too — for a window or a
+GPU-drawn UI, the whole graphics stack, which takes minutes — and says so;
+later builds reuse it, and a build with nothing to do says only
+`Running … (up to date)`.
+
+A package that is always native — a window, a GPU-drawn UI — says so once, in
+its manifest, and then needs no flag:
+
+```toml
+[package]
+name = "counter"
+backend = "rust"   # "js" (the default) or "rust"
+```
+
+```sh
+vilan run .                    # the native binary
+vilan run --backend js .       # the flag overrides the manifest, either way
+```
+
+The key belongs to the package, so a file of the package addressed by path
+(`vilan run src/main.vl`) takes it too. It does not reach a workspace's legs:
+the native backend builds one entry, so a package with `[entry.<name>]`
+sections, or a workspace with a member that asks for it, is refused by name
+when built natively — point the command at a `.vl` file, or pass
+`--backend js`.
+
 The program is the same program. The point of the backend is that its output is
 a binary with no runtime host — no Node, no browser, no garbage collector — and
 the way that is kept honest is a differential: every program the backend accepts
@@ -184,7 +221,7 @@ main();
 ```
 
 ```sh
-vilan run --backend rust .
+vilan run .   # with `backend = "rust"` in vilan.toml, or: vilan run --backend rust .
 ```
 
 **Closing the window ends the program cleanly.** Closing the last window — by
@@ -192,9 +229,9 @@ hand or with `Window::close` — is the program's graceful stop, the one SIGTERM
 makes: the server stops accepting and drains, `main` returns, and the process
 exits with code 0. SIGTERM does the same with the window open.
 
-**Native only, by name.** `vilan build` (the JavaScript backend) refuses a
-program that reaches `std::window`, saying so; `vilan check` accepts it, since
-a check is the same for both backends.
+**Native only, by name.** The JavaScript backend refuses a program that
+reaches `std::window`, saying so and naming both ways to ask for the native
+one; `vilan check` accepts it, since a check is the same for both backends.
 
 **What happens underneath.** A window system wants the process's main thread
 — macOS refuses any other, and GTK and Windows bind a window to the thread
@@ -309,7 +346,7 @@ main();
 ```
 
 ```sh
-vilan run --backend rust .
+vilan run .   # with `backend = "rust"` in vilan.toml, or: vilan run --backend rust .
 ```
 
 **Frames on demand.** Nothing draws on a timer. A frame is drawn when the window
@@ -319,14 +356,22 @@ when the count does. An idle window costs no CPU and no GPU time. Text is
 shaped into a `TextLayout` once, when it changes, and drawn in every frame that
 shows it.
 
+**The window's own options** — no title bar or border, not resizable, a
+smallest and largest size, a position or centred, out of the taskbar — are more
+calls on the builder, and an open window can change them, move and be dragged
+by the pointer where the program says: `std::gfx`'s
+[Window options](../std/gfx.md#window-options) has them and where each applies.
+
 **Closing the window ends the program cleanly**, as a desktop window's does:
 the close button's request arrives as `Event::CloseRequested`, the window closes
 after that turn, and closing the last window is the graceful stop SIGTERM makes
 — servers drain, `main` returns, exit code 0. A failure in a callback is the
 program's failure, exit code 1.
 
-**Native only, by name.** `vilan build` (the JavaScript backend) refuses a
-program that reaches `std::gfx`, saying so; `vilan check` accepts it.
+**Native only, by name.** The JavaScript backend refuses a program that
+reaches `std::gfx`, saying so and naming both ways to ask for the native one
+(`--backend rust`, or `backend = "rust"` under `[package]`); `vilan check`
+accepts it.
 
 **What happens underneath.** The window system's loop (`winit`) owns the
 process's main thread, and the program runs ON THAT THREAD, inside it: the

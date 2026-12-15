@@ -138,12 +138,20 @@ single-platform `vilan build` checks its own twins and no others, and
 
 ## 11.4 Manifests (`vilan.toml`)
 
-The manifest declares what a directory builds. Sections:
+The manifest declares what a directory builds. A key that no table
+reads — at the top level or inside any table whose keys are listed
+below — is ignored with a warning naming the table and the key (and the
+nearest known key, when one is close), never refused: an older toolchain
+keeps reading a newer manifest. `[lints]` and `[check]` are the
+exceptions, and refuse an unknown key. Sections:
 
 - **`[package]`**: an application or plain package: `name`,
   `description`, `root` (source root; default `src/`), `generated`
   (below), `entry` (the entry file, when there is exactly one),
-  `target` (a platform; default `node`), and `dependencies` (name →
+  `target` (a platform; default `node`), `backend` (the emitter
+  `build` and `run` use without a `--backend` flag: `"js"`, the default,
+  or `"rust"`; the flag overrides it, and any other value is a manifest
+  error naming the two), and `dependencies` (name →
   `{ path = "…" }` for a local directory, or
   `{ git = "…", tag | rev = "…" }` for a `[library]` repository pinned
   to exactly one of a tag or a commit; registry dependencies are future

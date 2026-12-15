@@ -118,7 +118,9 @@ A bare literal is not a mix: it takes the type of what it meets. If
 `stamp` is an `i53`, `stamp + 1000` and `1000 + stamp` are both `i53`
 arithmetic, and so is `let delay = 1000; stamp + delay` — an unannotated
 binding of a literal takes its type from its first typed use, and is an
-`i32` only when no use says otherwise.
+`i32` only when no use says otherwise. Literals that meet only each
+other — the arms of `ok then 0.5 else 1`, the elements of `[1, 0.5]` —
+are `f64` together as soon as one of them has a fraction.
 
 > **Going deeper.** The `as_*` conversions use Rust's `as` semantics:
 > floats truncate toward zero, and integers fold two's-complement into

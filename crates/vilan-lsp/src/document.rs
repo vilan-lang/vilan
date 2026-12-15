@@ -11,7 +11,9 @@ use vilan_core::analyzer::{
     DERIVED_SOURCE, Expr, ExprIfBranch, KeyLiteralStep, Parameter, SourceId,
 };
 use vilan_core::cancel::CancelToken;
-use vilan_core::formatter::{ModuleRescue, STYLE_BREAKPOINT_WIDTHS, STYLE_CONDITION_METHODS};
+use vilan_core::formatter::{
+    ModuleRescue, STYLE_BREAKPOINT_WIDTHS, STYLE_CONDITION_METHODS, narrowed_edit,
+};
 use vilan_core::fx::{FxHashMap as HashMap, FxHashSet};
 use vilan_core::id::Id;
 use vilan_core::leak_tally::{LeakSite, Leaked};
@@ -62,10 +64,11 @@ struct ProjectContext {
     /// F27 R1: per color, the KIND of fact that chose it — the one word the
     /// status line shows (`PlatformReason::kind`).
     platform_kinds: Vec<(BuildPlatform, &'static str)>,
-    /// Why the project didn't resolve, when it didn't (F5 S5). Everything below
-    /// still degrades exactly as it did — the difference is that the reason is
-    /// now published instead of swallowed.
-    manifest_problem: Option<ManifestProblem>,
+    /// Why the project didn't resolve, when it didn't (F5 S5), and the
+    /// manifest's own warnings — an unknown key in any of its tables (N215).
+    /// Everything below still degrades exactly as it did — the difference is
+    /// that the reasons are published instead of swallowed.
+    manifest_problems: Vec<ManifestProblem>,
     /// The directory of the `vilan.toml` this context resolved from — the
     /// package's identity for E124's clock, which is keyed per PACKAGE and not
     /// per file or per source root. `None` when no manifest was found.
@@ -92,7 +95,7 @@ impl ProjectContext {
             workspace: BuildWorkspace::default(),
             platform_reasons: Vec::new(),
             platform_kinds: Vec::new(),
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             manifest_dir: None,
             unloaded_by_entries: None,
             generated: false,
@@ -229,22 +232,33 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
     let Ok(contents) = std::fs::read_to_string(&manifest_path) else {
         return ProjectContext::none();
     };
-    let manifest = match Manifest::parse(&contents) {
-        Ok((manifest, _warnings)) => manifest,
+    let (manifest, warnings) = match Manifest::parse(&contents) {
+        Ok(parsed) => parsed,
         // A manifest that doesn't parse resolves nothing, and until F5 S5 said
         // nothing either — the file the user is editing just quietly lost its
         // package. The wording is the CLI's, so both surfaces agree.
         Err(error) => {
             return ProjectContext {
-                manifest_problem: Some(ManifestProblem {
+                manifest_problems: vec![ManifestProblem {
                     path: manifest_path.clone(),
                     message: format!("invalid {}: {error}", manifest_path.display()),
                     warning: false,
-                }),
+                }],
                 ..ProjectContext::none()
             };
         }
     };
+
+    // N215: the manifest's own warnings (an unknown key, in the CLI's words),
+    // published on `vilan.toml` beside whatever else the manifest says.
+    let mut manifest_problems: Vec<ManifestProblem> = warnings
+        .into_iter()
+        .map(|warning| ManifestProblem {
+            path: manifest_path.clone(),
+            message: warning,
+            warning: true,
+        })
+        .collect();
 
     // A package: root `pkg::` at its declared source root and resolve its
     // dependency workspace (best-effort — a resolution error degrades to no
@@ -296,7 +310,8 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
         let mut platforms = choices.into_iter().map(|choice| choice.platform);
         let platform = platforms.next();
         let shared_platforms: Vec<BuildPlatform> = platforms.collect();
-        let (mut workspace, manifest_problem) = resolve_dependencies(root, &manifest_path);
+        let (mut workspace, dependency_problem) = resolve_dependencies(root, &manifest_path);
+        manifest_problems.extend(dependency_problem);
         workspace.platform_reason = platform.and_then(|platform| {
             platform_reasons
                 .iter()
@@ -347,7 +362,7 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             workspace,
             platform_reasons,
             platform_kinds,
-            manifest_problem,
+            manifest_problems,
             manifest_dir: Some(vilan_core::util::canonical_path(root)),
             unloaded_by_entries,
             generated,
@@ -386,7 +401,8 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             .max_by_key(|layer| layer.root.as_os_str().len())
             .map(|layer| layer.root.clone())
             .unwrap_or(spec.base_root);
-        let (mut workspace, manifest_problem) = resolve_dependencies(root, &manifest_path);
+        let (mut workspace, dependency_problem) = resolve_dependencies(root, &manifest_path);
+        manifest_problems.extend(dependency_problem);
         workspace.generated_root = manifest
             .generated_root()
             .map(|generated| vilan_core::util::canonical_path(root.join(generated)));
@@ -399,7 +415,7 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
             // above), so there is no colour to explain.
             platform_reasons: Vec::new(),
             platform_kinds: Vec::new(),
-            manifest_problem,
+            manifest_problems,
             // A `[library]` has no entries — validation refuses them outright —
             // so it has no union and gets NO top-level gray, workspace member
             // or not (`dead-code-paint.md` §4, determination 9). Every top-level
@@ -1017,9 +1033,10 @@ pub struct Document {
     /// rendered lines like ``requires the `@process` platform its file declares (via `…`)``
     /// — appended to the hover of any function that carries one.
     platform_requirements: Arc<HashMap<Id, String>>,
-    /// The `vilan.toml` failure behind this analysis, if any — published as one
-    /// diagnostic on the manifest itself (see [`ManifestProblem`]).
-    manifest_problem: Option<ManifestProblem>,
+    /// The `vilan.toml` failure behind this analysis, if any, and the
+    /// manifest's warnings — each published as a diagnostic on the manifest
+    /// itself (see [`ManifestProblem`]).
+    manifest_problems: Vec<ManifestProblem>,
     /// What the OTHER legs of a multi-entry package say about this file (E113):
     /// a module shared between a browser entry and a node one is compiled once
     /// per leg and must type-check under each, so the editor reports the union
@@ -1925,7 +1942,7 @@ impl Document {
             retained_tail: Vec::new(),
             retained_tail_start: usize::MAX,
             platform_requirements: Arc::default(),
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             shared_diagnostics: Vec::new(),
             import_roots: None,
             analysis_revision: 0,
@@ -2033,7 +2050,7 @@ impl Document {
             LeakSite::LspEntryText,
             text.len(),
         );
-        let manifest_problem = context.manifest_problem.take();
+        let manifest_problems = std::mem::take(&mut context.manifest_problems);
         let manifest_dir = context.manifest_dir.take();
         let unloaded_by_entries = context.unloaded_by_entries.take();
         let generated = context.generated;
@@ -2294,7 +2311,7 @@ impl Document {
             retained_tail: Vec::new(),
             retained_tail_start: usize::MAX,
             platform_requirements,
-            manifest_problem,
+            manifest_problems,
             shared_diagnostics,
             import_roots: Some(import_roots),
             analysis_revision: 0,
@@ -2617,7 +2634,7 @@ impl Document {
             platform_requirements: Arc::clone(&world.platform_requirements),
             // The entry's analysis owns the manifest's diagnostic and every
             // leg's; a view publishes neither.
-            manifest_problem: None,
+            manifest_problems: Vec::new(),
             shared_diagnostics: Vec::new(),
             import_roots: world.import_roots.clone(),
             analysis_revision: world.analysis_revision,
@@ -2824,7 +2841,8 @@ impl Document {
                 published.push(shared.clone());
             }
         }
-        // The manifest channel (F5 S5): ONE diagnostic, on `vilan.toml` itself
+        // The manifest channel (F5 S5): its diagnostics — the failure, and
+        // since N215 each unknown-key warning — on `vilan.toml` itself
         // — which is where the mistake is, and where the planner already knows
         // how to publish (it addresses every non-entry file the same way, open
         // or not). The span is the start of the file: the failure belongs to
@@ -2832,7 +2850,7 @@ impl Document {
         // TOML for spans, which this slice deliberately does not do. Two open
         // files in one broken package publish the identical diagnostic, and the
         // planner's union dedups it to one.
-        if let Some(problem) = &self.manifest_problem {
+        for problem in &self.manifest_problems {
             published.push(PublishedDiagnostic {
                 path: Some(problem.path.clone()),
                 span: Span::from(0..0),
@@ -3304,7 +3322,7 @@ impl Document {
             field_spans,
             reference_index,
             platform_requirements,
-            manifest_problem,
+            manifest_problems,
             shared_diagnostics,
             import_roots,
             analysis_revision,
@@ -3369,7 +3387,7 @@ impl Document {
         self.field_spans = field_spans;
         self.reference_index = reference_index;
         self.platform_requirements = platform_requirements;
-        self.manifest_problem = manifest_problem;
+        self.manifest_problems = manifest_problems;
         self.shared_diagnostics = shared_diagnostics;
         self.import_roots = import_roots;
         self.analysis_revision = analysis_revision;
@@ -5777,8 +5795,17 @@ impl Document {
 
     /// B570 S3: the focus file's `auto` diagnostics with their rewrites —
     /// the stale ERRORS and the unfilled WARNINGS — in analyzed coordinates,
-    /// and whether the file carries any OTHER error.
-    fn auto_rewrites(&self) -> (Vec<(Span, String, bool)>, bool) {
+    /// each with the imports its written type needs (B789), and whether the
+    /// file carries any OTHER error.
+    fn auto_rewrites(&self) -> (Vec<(Span, String, Vec<String>)>, bool) {
+        let rewrite_of = |span: Span, message: &str| {
+            let rewrite = vilan_core::analyzer::auto_annotation_rewrite(message)?;
+            let imports = vilan_core::analyzer::auto_annotation_imports(message)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            Some((span, rewrite.to_string(), imports))
+        };
         let mut rewrites = Vec::new();
         let mut other_errors = false;
         for (index, diagnostic) in self.diagnostics.iter().enumerate() {
@@ -5791,8 +5818,8 @@ impl Document {
             {
                 continue;
             }
-            match vilan_core::analyzer::auto_annotation_rewrite(&diagnostic.msg) {
-                Some(rewrite) => rewrites.push((diagnostic.span, rewrite.to_string(), true)),
+            match rewrite_of(diagnostic.span, &diagnostic.msg) {
+                Some(rewrite) => rewrites.push(rewrite),
                 None => other_errors = true,
             }
         }
@@ -5806,17 +5833,42 @@ impl Document {
             {
                 continue;
             }
-            if let Some(rewrite) = vilan_core::analyzer::auto_annotation_rewrite(&warning.msg) {
-                rewrites.push((warning.span, rewrite.to_string(), false));
-            }
+            rewrites.extend(rewrite_of(warning.span, &warning.msg));
         }
         (rewrites, other_errors)
     }
 
+    /// B789: `rewrites` as the edits that write them into the analyzed text —
+    /// every annotation, and every import they need where the import
+    /// organizer would put it (`edits_with_imports`). `None` when the imports
+    /// cannot be written; the rewrites that need one are then not offered.
+    fn auto_rewrite_edits(
+        &self,
+        rewrites: &[&(Span, String, Vec<String>)],
+    ) -> Option<Vec<(Span, String)>> {
+        let imports: Vec<&str> = rewrites
+            .iter()
+            .flat_map(|(_, _, imports)| imports.iter().map(String::as_str))
+            .collect();
+        let mut edits: Vec<(Span, String)> = rewrites
+            .iter()
+            .map(|(span, rewrite, _)| (*span, rewrite.clone()))
+            .collect();
+        edits.sort_by_key(|(span, _)| (span.start, span.end));
+        edits.dedup_by_key(|(span, _)| (span.start, span.end));
+        vilan_core::formatter::edits_with_imports(
+            self.analyzed_text(),
+            edits,
+            &imports,
+            vilan_core::formatter::FormatOptions::default(),
+        )
+    }
+
     /// B570 S3 (§4.3): the on-save action's edits — every stale or unfilled
-    /// `auto` in the file rewritten, from the analysis the editor already
-    /// holds. None while the file has any other error (a type filled from a
-    /// broken program is noise), and none while the buffer is ahead of it.
+    /// `auto` in the file rewritten, with the imports the written types need
+    /// (B789), from the analysis the editor already holds. None while the
+    /// file has any other error (a type filled from a broken program is
+    /// noise), and none while the buffer is ahead of it.
     pub fn auto_fix_all(&self) -> Vec<(Span, String)> {
         if self.is_stale() {
             return Vec::new();
@@ -5825,23 +5877,60 @@ impl Document {
         if other_errors {
             return Vec::new();
         }
-        let mut edits: Vec<(Span, String)> = rewrites
-            .into_iter()
-            .map(|(span, rewrite, _)| (span, rewrite))
-            .collect();
-        edits.sort_by_key(|(span, _)| (span.start, span.end));
-        edits.dedup_by_key(|(span, _)| (span.start, span.end));
-        edits
+        let all: Vec<_> = rewrites.iter().collect();
+        self.auto_rewrite_edits(&all)
+            .or_else(|| {
+                let bare: Vec<_> = rewrites
+                    .iter()
+                    .filter(|(_, _, imports)| imports.is_empty())
+                    .collect();
+                self.auto_rewrite_edits(&bare)
+            })
+            .unwrap_or_default()
+    }
+
+    /// B789: the quick fix a stale or unfilled `auto` at `range` carries when
+    /// its type needs an import — ONE action, the annotation and the import
+    /// together, in the LIVE buffer's coordinates (each edit carried as
+    /// [`Document::live_quickfixes`] carries one, and the fix dropped when an
+    /// edit since touched what it rewrites). The rewrites that need no import
+    /// are [`Self::auto_quickfixes`]' ordinary single-edit fixes.
+    pub fn live_auto_import_fixes(&self, range: Span) -> Vec<(String, Vec<(Span, String)>)> {
+        let trail = self.edit_trail();
+        let range = trail.back_span(range);
+        let (rewrites, _) = self.auto_rewrites();
+        let mut fixes = Vec::new();
+        for rewrite in &rewrites {
+            let (span, annotation, imports) = rewrite;
+            if imports.is_empty() || !spans_overlap(*span, range) {
+                continue;
+            }
+            let Some(edits) = self.auto_rewrite_edits(&[rewrite]) else {
+                continue;
+            };
+            let live: Option<Vec<(Span, String)>> = edits
+                .into_iter()
+                .map(|(span, text)| Some((trail.follow_untouched(span)?, text)))
+                .collect();
+            if let Some(live) = live {
+                fixes.push((
+                    format!("Write `{annotation}` and import `{}`", imports.join("`, `")),
+                    live,
+                ));
+            }
+        }
+        fixes
     }
 
     /// B570 S3: the quick fixes `auto` adds at `range` — the rewrite a stale
-    /// or unfilled one carries, and "Add `auto` type" on an unannotated
-    /// return or binding (its name).
+    /// or unfilled one carries (one whose type needs an import is
+    /// [`Self::live_auto_import_fixes`]'), and "Add `auto` type" on an
+    /// unannotated return or binding (its name).
     fn auto_quickfixes(&self, program: &Program, range: Span) -> Vec<QuickFix> {
         let mut fixes = Vec::new();
         let (rewrites, _) = self.auto_rewrites();
-        for (span, rewrite, _) in rewrites {
-            if spans_overlap(span, range) {
+        for (span, rewrite, imports) in rewrites {
+            if imports.is_empty() && spans_overlap(span, range) {
                 fixes.push(QuickFix {
                     title: format!("Write `{rewrite}`"),
                     span,
@@ -6166,14 +6255,28 @@ impl Document {
                     collect_css_spans(item, &mut css);
                 }
             }
-            let scaffolding: std::collections::HashSet<(usize, usize)> = markup
+            // E374: the markup OWNS the spans it paints. A web tag lowers to
+            // the `view` accessor, whose reference keeps the wide `<tag` span
+            // above and so never met the tag's own; a TYPED element
+            // (native-ui.md section 12) lowers to a call of its `[element]`
+            // function and each head item to a method of what that returns,
+            // and those references sit on exactly the tag's name and the
+            // item's name. Two tokens on one span, and the sweep below keeps
+            // the first pushed: `<column style(..)>` painted `column` as a
+            // function and `style` as a method while `</column>`, which has
+            // no reference, painted as a tag. So an analyzed token on a span
+            // the markup paints is dropped here, as the scaffolding is, and
+            // an element reads the same whichever kind it is.
+            let claimed: std::collections::HashSet<(usize, usize)> = markup
                 .scaffolding
                 .iter()
                 .chain(css.scaffolding.iter())
+                .chain(markup.tags.iter())
+                .chain(markup.attributes.iter())
                 .map(|span| (span.start, span.end))
                 .collect();
-            if !scaffolding.is_empty() {
-                tokens.retain(|(span, _, _)| !scaffolding.contains(&(span.start, span.end)));
+            if !claimed.is_empty() {
+                tokens.retain(|(span, _, _)| !claimed.contains(&(span.start, span.end)));
             }
             for span in markup.tags {
                 tokens.push((span, TokenKind::Tag, 0));
@@ -11440,45 +11543,6 @@ fn field_spans_of(program: &Program, focus: SourceId) -> Vec<(usize, usize, Id, 
     rows
 }
 
-/// Replaces the byte range `span` in `source` with `replacement`. The
-/// primitive [`Document::add_all_missing_imports_edit`] folds a SEQUENCE of
-/// `insert_import` edits through, each computed against the previous
-/// splice's result — so two new imports from the same not-yet-imported
-/// module land in one merged brace set, exactly as two separate manual
-/// add-imports would.
-/// The one edit that turns `before` into `after`, narrowed to the text that
-/// differs: their common prefix and suffix are trimmed (on character
-/// boundaries, and never overlapping), so an edit computed by rewriting the
-/// whole buffer still lands as a small one, and the client keeps the caret and
-/// the folds outside it.
-fn narrowed_edit(before: &str, after: &str) -> (Span, String) {
-    let mut prefix = before
-        .bytes()
-        .zip(after.bytes())
-        .take_while(|(left, right)| left == right)
-        .count();
-    while !before.is_char_boundary(prefix) || !after.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let room = before.len().min(after.len()) - prefix;
-    let mut suffix = before
-        .bytes()
-        .rev()
-        .zip(after.bytes().rev())
-        .take(room)
-        .take_while(|(left, right)| left == right)
-        .count();
-    while !before.is_char_boundary(before.len() - suffix)
-        || !after.is_char_boundary(after.len() - suffix)
-    {
-        suffix -= 1;
-    }
-    (
-        Span::from(prefix..before.len() - suffix),
-        after[prefix..after.len() - suffix].to_string(),
-    )
-}
-
 #[cfg(test)]
 mod narrowed_edit_tests {
     use super::{narrowed_edit, splice};
@@ -11516,6 +11580,12 @@ mod narrowed_edit_tests {
     }
 }
 
+/// Replaces the byte range `span` in `source` with `replacement`. The
+/// primitive [`Document::add_all_missing_imports_edit`] folds a SEQUENCE of
+/// `insert_import` edits through, each computed against the previous
+/// splice's result — so two new imports from the same not-yet-imported
+/// module land in one merged brace set, exactly as two separate manual
+/// add-imports would.
 fn splice(source: &str, span: Span, replacement: &str) -> String {
     let range = span.into_range();
     let mut result =
@@ -15751,8 +15821,9 @@ pub(crate) mod tests {
     // ── the `vilan.toml` diagnostic channel (F5 S5; distribution.md §7's S4
     // residual: manifest failures were swallowed) ──
     //
-    // The whole channel is ONE diagnostic per analysis, addressed to the
-    // manifest, with the severity the failure deserves.
+    // The channel is the failure (one per analysis) and, since N215, each of
+    // the manifest's unknown-key warnings — addressed to the manifest, with
+    // the severity each deserves.
 
     /// The manifest diagnostic in `document`'s published set, if any: the one
     /// item attributed to a `vilan.toml`.
@@ -15867,6 +15938,53 @@ pub(crate) mod tests {
             item.message
         );
         assert!(item.message.contains("vilan build"), "{}", item.message);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N215: an unknown key in a manifest table is published on the manifest
+    /// as a WARNING, in the CLI's words — beside the failure, when the
+    /// manifest has one too, rather than instead of it.
+    #[test]
+    fn an_unknown_manifest_key_publishes_a_warning_on_the_manifest() {
+        let (dir, document) = analyze_workspace(&[
+            ("src/main.vl", "fun main() {}\n"),
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\ndefualt-entry = \"server\"\n\
+                 [package.dependencies]\nshapes = { path = \"../missing\" }\n",
+            ),
+        ]);
+        let manifest_items: Vec<PublishedDiagnostic> = document
+            .published_diagnostics()
+            .into_iter()
+            .filter(|item| {
+                item.path
+                    .as_ref()
+                    .is_some_and(|path| path.ends_with("vilan.toml"))
+            })
+            .collect();
+        let warning = manifest_items
+            .iter()
+            .find(|item| item.message.contains("defualt-entry"))
+            .expect("the unknown key is published");
+        assert!(
+            warning.warning,
+            "an unknown key is a warning, never an error"
+        );
+        assert_eq!(
+            warning.message,
+            "`[package]` has no key `defualt-entry` (ignored); did you mean `default-entry`?"
+        );
+        assert!(
+            manifest_items
+                .iter()
+                .any(|item| !item.warning && item.message.contains("shapes")),
+            "the dependency failure is still published beside it: {:?}",
+            manifest_items
+                .iter()
+                .map(|item| &item.message)
+                .collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17387,6 +17505,146 @@ pub(crate) mod tests {
         );
     }
 
+    // ── E374: a TYPED element paints as markup, like a web element ──
+    //
+    // A tag whose name resolves to an `[element]` function lowers to a call of
+    // it, and each head item to a method of what it returns (native-ui.md
+    // section 12), so the analyzed stream holds a reference on exactly the
+    // tag's name and each item's name. Those tied with the markup's own tokens
+    // and won: the owner's `<column style(..)>` showed `column` as a function
+    // and `style` as a method over a `</column>` that was a tag.
+
+    /// A small builder with its own `[element]` function, so these pins do not
+    /// move with `std::ui`.
+    const TYPED_ROW: &str = "struct Row {\n\tlog: str,\n}\n\nimpl Row {\n\tfun gap(self, value: i32): Row {\n\t\tRow { log = self.log + i\" gap={value}\" }\n\t}\n\n\tfun wrap(self): Row {\n\t\tRow { log = self.log + \" wrap\" }\n\t}\n\n\tfun child(self, value: str): Row {\n\t\tRow { log = self.log + \" child=\" + value }\n\t}\n}\n\n[element]\nfun row(): Row {\n\tRow { log = \"row\" }\n}\n\nfun double(value: i32): i32 {\n\tvalue * 2\n}\n\n";
+
+    /// What is painted inside `fun main`, as (the text covered, its kind): the
+    /// builder above it has tokens of its own that are not the subject.
+    fn painted_in_main(main: &str) -> Vec<(String, TokenKind)> {
+        let text = format!("{TYPED_ROW}{main}");
+        let from = text.find("fun main").expect("the fixture has a `main`");
+        let document = Document::analyze(&text, &std_root(), Path::new("test.vl"));
+        document
+            .semantic_tokens()
+            .into_iter()
+            .filter(|(span, _, _)| span.start >= from)
+            .map(|(span, kind, _)| (text[span.into_range()].to_string(), kind))
+            .collect()
+    }
+
+    /// Every kind `snippet` is painted with, in source order.
+    fn kinds_of(painted: &[(String, TokenKind)], snippet: &str) -> Vec<TokenKind> {
+        painted
+            .iter()
+            .filter(|(text, _)| text == snippet)
+            .map(|(_, kind)| *kind)
+            .collect()
+    }
+
+    #[test]
+    fn a_typed_elements_tag_paints_as_a_tag_in_both_halves() {
+        let painted = painted_in_main("fun main() {\n\tprint(<row gap(8)>\"a\"</row>.log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "row"),
+            [TokenKind::Tag, TokenKind::Tag],
+            "the open and the close tag's name: {painted:?}"
+        );
+        for bracket in ["<", ">", "</"] {
+            assert!(
+                kinds_of(&painted, bracket).contains(&TokenKind::Tag),
+                "`{bracket}` paints as its tag: {painted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_typed_elements_head_items_paint_as_attributes() {
+        // One with a value and one bare, as a web head's `class(..)` and
+        // `hidden` paint.
+        let painted =
+            painted_in_main("fun main() {\n\tprint(<row gap(8) wrap>\"a\"</row>.log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "gap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+    }
+
+    #[test]
+    fn a_self_closing_typed_element_paints_as_a_tag() {
+        let painted = painted_in_main("fun main() {\n\tprint(<row wrap />.log);\n}\n");
+        assert_eq!(kinds_of(&painted, "row"), [TokenKind::Tag], "{painted:?}");
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Property],
+            "{painted:?}"
+        );
+        assert_eq!(kinds_of(&painted, "/>"), [TokenKind::Tag], "{painted:?}");
+    }
+
+    #[test]
+    fn a_typed_head_items_value_keeps_its_own_tokens() {
+        // Only the item's NAME is markup. The expression in its parentheses
+        // and an expression child are ordinary code and paint as such.
+        let painted = painted_in_main(
+            "fun main() {\n\tlet b = \"bee\";\n\tprint(<row gap(double(4))>{b}</row>.log);\n}\n",
+        );
+        assert_eq!(
+            kinds_of(&painted, "double"),
+            [TokenKind::Function],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "b"),
+            [TokenKind::Variable, TokenKind::Variable],
+            "the binding and its use as a child: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn the_call_spelling_of_a_typed_element_still_paints_as_calls() {
+        // The same chain written by hand is a function and its methods: the
+        // markup claims the spans of markup, never the names.
+        let painted = painted_in_main("fun main() {\n\tprint(row().gap(8).wrap().log);\n}\n");
+        assert_eq!(
+            kinds_of(&painted, "row"),
+            [TokenKind::Function],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "gap"),
+            [TokenKind::Method],
+            "{painted:?}"
+        );
+        assert_eq!(
+            kinds_of(&painted, "wrap"),
+            [TokenKind::Method],
+            "{painted:?}"
+        );
+    }
+
+    #[test]
+    fn a_multi_line_typed_head_paints_what_a_one_line_head_paints() {
+        // E115's rule, for the typed kind: the head's shape cannot change the
+        // tokens.
+        let one_line =
+            painted_in_main("fun main() {\n\tprint(<row gap(8) wrap>\"a\"</row>.log);\n}\n");
+        let multi_line = painted_in_main(
+            "fun main() {\n\tprint(<row\n\t\tgap(8)\n\t\twrap\n\t>\"a\"</row>.log);\n}\n",
+        );
+        assert_eq!(one_line, multi_line);
+        assert_eq!(
+            kinds_of(&multi_line, "row"),
+            [TokenKind::Tag, TokenKind::Tag],
+            "{multi_line:?}"
+        );
+    }
+
     #[test]
     fn semantic_tokens_paint_a_css_block() {
         // css-block S5: a property name paints as Property and a condition
@@ -18211,6 +18469,115 @@ pub(crate) mod tests {
                     .is_none_or(|hover| !hover.starts_with(&format!("**`{word}`**"))),
                 "`{word}` as a NAME at {needle:?} must not hover as the keyword: {:?}",
                 hover_at(needle, nth)
+            );
+        }
+    }
+
+    // --- E373: hovering `auto` explains it ------------------------------
+    //
+    // `auto` is contextual (B570, by `dyn`'s rule): the toolchain-kept marker
+    // at a type's head, a NAME everywhere else. It had no `KEYWORD_DOCS` row,
+    // so a hover on the marker fell through to the enclosing declaration's
+    // (`fun f(): i32`), which never says what the word means.
+
+    /// One file holding the marker in every position the parser reads it —
+    /// a filled and a bare return, a `let` and a `mut`, an ascription, and a
+    /// parameter (where the analyzer refuses it by name, and the word still
+    /// means the same thing) — and `auto` as the NAME of a binding and of a
+    /// function.
+    const E373_AUTO_SOURCE: &str = concat!(
+        "fun filled(): auto i32 { 1 }\n",
+        "fun unfilled(): auto { 1 }\n",
+        "fun refused(x: auto i32): i32 { x }\n",
+        "fun auto(): i32 { 2 }\n",
+        "fun main() {\n",
+        "\tlet a: auto i32 = filled();\n",
+        "\tmut b: auto = unfilled();\n",
+        "\tlet c = [a, b] as auto List<i32>;\n",
+        "\tlet _e = auto();\n",
+        "\tlet auto = c.len();\n",
+        "\tlet _d = auto + 1usize;\n",
+        "}\n",
+    );
+
+    /// The hover at the first byte of the `nth` occurrence of `needle` in
+    /// [`E373_AUTO_SOURCE`], one byte in so the caret is on the word.
+    fn e373_hover_at(document: &Document, needle: &str, nth: usize) -> Option<String> {
+        let offset = E373_AUTO_SOURCE
+            .match_indices(needle)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("{needle:?} #{nth}"))
+            .0;
+        document.hover(offset + 1)
+    }
+
+    fn e373_document() -> Document {
+        Document::analyze(E373_AUTO_SOURCE, &std_root(), Path::new("test.vl"))
+    }
+
+    /// The marker's hover: the keyword's own heading, what the toolchain does
+    /// with it, and the deep link into the book's section.
+    fn assert_is_the_auto_hover(hover: Option<String>, shape: &str) {
+        let hover = hover.unwrap_or_else(|| panic!("{shape}: no hover"));
+        assert!(
+            hover.starts_with("**`auto`**: "),
+            "{shape}: the keyword's hover, not the declaration's: {hover}"
+        );
+        assert!(
+            hover.contains("keeps current") && hover.contains("vilan check --fix"),
+            "{shape}: says what the toolchain does with it: {hover}"
+        );
+        assert!(
+            hover.contains(&format!(
+                "({BOOK_BASE}spec/types.html#auto-types-the-toolchain-keeps)"
+            )),
+            "{shape}: links the book's `auto` section: {hover}"
+        );
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_a_filled_return_type() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32 {", 0), "filled return");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_an_unfilled_return_type() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto { 1 }", 0), "unfilled return");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_a_let_and_a_mut() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32 = filled", 0), "`let`");
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto = unfilled", 0), "bare `mut`");
+    }
+
+    #[test]
+    fn e373_auto_hovers_in_an_ascription_and_a_parameter() {
+        let document = e373_document();
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto List", 0), "`as auto T`");
+        assert_is_the_auto_hover(e373_hover_at(&document, "auto i32)", 0), "a parameter");
+    }
+
+    // E373: where `auto` is a NAME — a binding and a function — its hover is
+    // that name's, at the declaration and at every use.
+    #[test]
+    fn e373_a_binding_or_function_named_auto_keeps_its_own_hover() {
+        let document = e373_document();
+        for (needle, nth, expected) in [
+            ("auto = c.len()", 0, "let auto"),
+            ("auto + 1usize", 0, "let auto"),
+            ("auto(): i32", 0, "fun auto"),
+            ("auto();", 0, "fun auto"),
+        ] {
+            let hover = e373_hover_at(&document, needle, nth);
+            assert!(
+                hover
+                    .as_deref()
+                    .is_some_and(|hover| hover.contains(expected) && !hover.contains("**`auto`**")),
+                "`auto` as a NAME at {needle:?} hovers as {expected:?}: {hover:?}"
             );
         }
     }
@@ -20467,6 +20834,297 @@ pub(crate) mod tests {
             assert!(labels.contains(&"x".to_string()), "fields: {labels:?}");
             assert!(labels.contains(&"twin".to_string()), "methods: {labels:?}");
         }
+    }
+
+    // --- E372: a `.` after a trait member that returns `Self` -------------
+    //
+    // The owner's report: in a `std::ui` builder chain, a `.` typed after
+    // `.padding(dp(4))` — mid-chain, the `.child(..)` continuation on the next
+    // line — offered none of `Row`'s members. Not a mid-chain fault: the dot
+    // at the END of the chain (`….child(page()).`) was as silent, and so was
+    // every `.` after a call to a TRAIT member declaring `Self` as its result
+    // (`Attributes::padding`, `Parent::child`). Completion typed such a call
+    // from the declaration alone, which reads the trait's abstract self type
+    // and names no struct; the analyzer's own call typing specializes `Self`
+    // to the receiver, and completion now asks the signature the same
+    // question (`vilan_ide::analysis::returns_trait_self`).
+
+    /// The `std::ui` imports the E372 pins share — the owner's own set, less
+    /// what his program extended `Color` and `Border` with.
+    const E372_UI_PRELUDE: &str = "import std::gfx::{ Color, dp };\n\
+         import std::ui::kit::buttons::button;\n\
+         import std::ui::{ Row, hovered, row, style, text };\n";
+
+    fn e372_ui_completions(items: &str) -> Vec<String> {
+        completions_at_marker(&format!("{E372_UI_PRELUDE}{items}"), '~')
+    }
+
+    /// `Row`'s members: `padding` (`Attributes`), `child` (`Parent`) and
+    /// `gap` (`Flex`, which only rows and columns have — the receiver is the
+    /// ROW, not some other element).
+    fn assert_offers_row_members(labels: &[String], shape: &str) {
+        for member in ["padding", "child", "gap"] {
+            assert!(
+                labels.iter().any(|label| label == member),
+                "{shape}: `{member}` must be offered: {labels:?}"
+            );
+        }
+    }
+
+    /// The owner's `toolbar`, its `Border` and `Color::hex` extensions
+    /// replaced by std's own calls, with the cursor after `.padding(dp(4)).`
+    /// and the `.child(..)` continuation on the next line. `head` is the
+    /// function's signature line.
+    fn e372_owner_toolbar(head: &str) -> String {
+        format!(
+            "{head} {{\n\
+             \trow()\n\
+             \t\t.style(style().background(Color::white()))\n\
+             \t\t.padding(dp(4)).~\n\
+             \t\t.child(button(\"Search\", || {{\n\
+             \t\t\tlet _pressed = 1;\n\
+             \t\t}}).padding(dp(4)).style(style().radius(dp(4)).when(hovered(), |x| x.background(Color::white().faded(0.1)))))\n\
+             }}\n"
+        )
+    }
+
+    // E372, the owner's shape verbatim: mid-chain, the chain continuing on the
+    // next line, inside a `fun` whose return type is `auto`.
+    #[test]
+    fn e372_member_completion_mid_chain_continuing_on_the_next_line_in_an_auto_fun() {
+        let labels = e372_ui_completions(&e372_owner_toolbar("fun toolbar(): auto Row"));
+        assert_offers_row_members(&labels, "mid-chain, `auto Row`");
+    }
+
+    // E372: the same chain under a WRITTEN return type.
+    #[test]
+    fn e372_member_completion_mid_chain_in_a_fun_with_a_written_return_type() {
+        let labels = e372_ui_completions(&e372_owner_toolbar("fun toolbar(): Row"));
+        assert_offers_row_members(&labels, "mid-chain, written `Row`");
+    }
+
+    // E372: the continuation on the SAME line (`a.m().|.n()`).
+    #[test]
+    fn e372_member_completion_mid_chain_continuing_on_the_same_line() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\trow().padding(dp(4)).~.child(text())\n}\n",
+        );
+        assert_offers_row_members(&labels, "mid-chain, same line");
+    }
+
+    // E372: the receiver is a call whose ARGUMENT holds a closure — the
+    // owner's `.child(button("Search", || { … }))`.
+    #[test]
+    fn e372_member_completion_after_a_call_whose_argument_holds_a_closure() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \trow()\n\
+             \t\t.child(button(\"Search\", || {\n\
+             \t\t\tlet _pressed = 1;\n\
+             \t\t})).~\n\
+             \t\t.padding(dp(4))\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "after `.child(button(.., || {..}))`");
+    }
+
+    // E372: the receiver's method is GENERIC over a trait bound —
+    // `Parent::child<C: ChildSlot>(self, own content: C): Self`.
+    #[test]
+    fn e372_member_completion_after_a_method_generic_over_a_trait_bound() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \trow()\n\
+             \t\t.child(text()).~\n\
+             \t\t.child(text())\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "after `.child(text())`");
+    }
+
+    // E372's comparison case: the dot at the END of the chain, nothing after
+    // it — as silent as the mid-chain one before the fix.
+    #[test]
+    fn e372_member_completion_at_the_end_of_the_chain() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): auto Row {\n\
+             \trow()\n\
+             \t\t.padding(dp(4))\n\
+             \t\t.child(text()).~\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "end of the chain");
+    }
+
+    // E372: mid-chain inside a CLOSURE body.
+    #[test]
+    fn e372_member_completion_mid_chain_inside_a_closure_body() {
+        let labels = e372_ui_completions(
+            "fun toolbar(): Row {\n\
+             \tlet build = || {\n\
+             \t\trow()\n\
+             \t\t\t.padding(dp(4)).~\n\
+             \t\t\t.child(text())\n\
+             \t};\n\
+             \tbuild()\n\
+             }\n",
+        );
+        assert_offers_row_members(&labels, "inside a closure body");
+    }
+
+    /// E372 reduced to user types: a trait whose defaults return `Self` — one
+    /// plain, one generic over a bound, one with its result left to inference
+    /// — inherited by a struct with a field and an inherent method of its own.
+    const E372_USER_PRELUDE: &str = "trait Slot {}\n\
+         impl i32 with Slot {}\n\
+         trait Builder {\n\
+         \tfun pad(self): Self { self }\n\
+         \tfun add<C: Slot>(self, own content: C): Self { self }\n\
+         \tfun again(self) { self }\n\
+         }\n\
+         struct Panel { width: i32 }\n\
+         impl Panel { fun panel_only(self): i32 { self.width } }\n\
+         impl Panel with Builder {}\n";
+
+    /// The `Panel` members missing from `labels` — empty when the receiver's
+    /// own field, its inherent method and both trait defaults are offered.
+    fn missing_panel_members(labels: &[String]) -> Vec<&'static str> {
+        ["width", "panel_only", "pad", "add"]
+            .into_iter()
+            .filter(|member| !labels.iter().any(|label| label == member))
+            .collect()
+    }
+
+    fn assert_offers_panel_members(labels: &[String], shape: &str) {
+        let missing = missing_panel_members(labels);
+        assert!(
+            missing.is_empty(),
+            "{shape}: misses {missing:?}: {labels:?}"
+        );
+    }
+
+    /// Every case of a looped pin is checked before the pin fails, so a red
+    /// run names each case that is red rather than the first.
+    fn assert_each_offers_panel_members(cases: &[(&str, Vec<String>)]) {
+        let failures: Vec<String> = cases
+            .iter()
+            .filter_map(|(shape, labels)| {
+                let missing = missing_panel_members(labels);
+                (!missing.is_empty()).then(|| format!("{shape:?} misses {missing:?}: {labels:?}"))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // E372 without `std::ui`: mid-chain after a plain `Self` default, and
+    // after one generic over a trait bound (the `.child(..)` shape).
+    #[test]
+    fn e372_member_completion_after_a_user_traits_self_returning_default() {
+        let cases: Vec<(&str, Vec<String>)> = [
+            "\tPanel { width = 1 }\n\t\t.pad().~\n\t\t.add(1)\n",
+            "\tPanel { width = 1 }\n\t\t.add(1).~\n\t\t.pad()\n",
+            "\tPanel { width = 1 }.pad().add(1).~\n",
+        ]
+        .into_iter()
+        .map(|chain| {
+            let source = format!("{E372_USER_PRELUDE}fun build(): Panel {{\n{chain}}}\n");
+            (chain, completions_at_marker(&source, '~'))
+        })
+        .collect();
+        assert_each_offers_panel_members(&cases);
+    }
+
+    // E372: a default whose `Self` result is INFERRED (no annotation, body
+    // `self`) — the declaration carries no return, the analyzer's memo does.
+    // Both arms: a named receiver is typed by the live token walk, a struct
+    // literal by the analyzed tree's call record.
+    #[test]
+    fn e372_member_completion_after_a_default_with_an_inferred_self_result() {
+        let cases: Vec<(&str, Vec<String>)> = [
+            "\tlet panel = Panel { width = 1 };\n\tpanel.again().~\n",
+            "\tPanel { width = 1 }.again().~\n",
+        ]
+        .into_iter()
+        .map(|body| {
+            let source = format!("{E372_USER_PRELUDE}fun build() {{\n{body}}}\n");
+            (body, completions_at_marker(&source, '~'))
+        })
+        .collect();
+        assert_each_offers_panel_members(&cases);
+    }
+
+    // E372, the LIVE arm: the chain typed SINCE the last analysis landed, so
+    // the analyzed tree has no call to read (E131's gate) and the answer is
+    // the live token walk's alone. Both a `std::ui` builder and the user-type
+    // reduction, each with a declared and an inferred `Self` result.
+    #[test]
+    fn e372_member_completion_after_a_self_default_typed_since_the_landing() {
+        let mut failures = Vec::new();
+        // The receiver's binding is in the landed analysis; the chain on it is
+        // what was typed since.
+        for (prelude, binding, live_body, members) in [
+            (
+                E372_UI_PRELUDE,
+                "\tlet built = row();\n",
+                "\tbuilt.padding(dp(4)).~\n",
+                &["padding", "child", "gap"][..],
+            ),
+            (
+                E372_UI_PRELUDE,
+                "\tlet built = row();\n",
+                "\tbuilt\n\t\t.child(text()).~\n\t\t.padding(dp(4));\n",
+                &["padding", "child", "gap"][..],
+            ),
+            (
+                E372_USER_PRELUDE,
+                "\tlet panel = Panel { width = 1 };\n",
+                "\tpanel.add(1).~\n",
+                &["width", "panel_only", "pad", "add"][..],
+            ),
+            (
+                E372_USER_PRELUDE,
+                "\tlet panel = Panel { width = 1 };\n",
+                "\tpanel.again().~\n",
+                &["width", "panel_only", "pad", "add"][..],
+            ),
+        ] {
+            let base = format!("{prelude}fun build() {{\n{binding}\tlet _n = 1;\n}}\n");
+            let live = format!("{prelude}fun build() {{\n{binding}{live_body}}}\n");
+            let offset = live.find('~').expect("the live body needs a `~` cursor");
+            let mut document = Document::analyze(&base, &std_root(), Path::new("test.vl"));
+            document.set_text(&live.replace('~', ""));
+            let labels: Vec<String> = document
+                .completion(offset)
+                .into_iter()
+                .map(|completion| completion.label)
+                .collect();
+            let missing: Vec<&str> = members
+                .iter()
+                .copied()
+                .filter(|member| !labels.iter().any(|label| label == member))
+                .collect();
+            if !missing.is_empty() {
+                failures.push(format!(
+                    "{live_body:?} (stale) misses {missing:?}: {labels:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    // E372, the ANALYZED arm: a block receiver is a shape the live token walk
+    // does not type, so the call inside it is typed through the analyzed
+    // tree's call record — the same `Self` question, its receiver the call's
+    // first argument.
+    #[test]
+    fn e372_member_completion_on_a_block_ending_in_a_self_returning_default() {
+        let labels = completions_at_marker(
+            &format!(
+                "{E372_USER_PRELUDE}fun build() {{\n\tlet panel = Panel {{ width = 1 }};\n\t{{ panel.pad() }}.~\n}}\n"
+            ),
+            '~',
+        );
+        assert_offers_panel_members(&labels, "after `{ panel.pad() }`");
     }
 
     // (c) The same classifier failing the other way: inside a string body there
@@ -33672,6 +34330,10 @@ mod field_syntax_tests;
 #[cfg(test)]
 #[path = "partial_door_tests.rs"]
 mod partial_door_tests;
+
+#[cfg(test)]
+#[path = "auto_import_tests.rs"]
+mod auto_import_tests;
 
 /// B711 S3c: a key literal's steps as source writes them, its root struct
 /// first (`Profile.presence::Online`) — what a partial door's read hovers as

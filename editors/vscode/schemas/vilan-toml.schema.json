@@ -50,6 +50,12 @@
           "description": "Which `[entry.<name>]` `vilan run` executes when several are runnable. `--entry` overrides it.",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         },
+        "backend": {
+          "type": "string",
+          "description": "Which backend `vilan build` and `vilan run` use: `js` (JavaScript) or `rust` (the native backend, for `std::gfx`, `std::ui` and `std::window`). `--backend` overrides it.",
+          "enum": ["js", "rust"],
+          "default": "js"
+        },
         "prelude": {
           "description": "The module whose exports are in scope in every file of this package with no `import`. Omit for std's base set (`print`, `Option`/`Some`/`None`, `Result`/`Ok`/`Err`); `\"std::web::prelude\"` adds `Signal`, `view`/`View` and the ambient `style` and `ui` modules; any module path (`pkg::…`, `std::…`, a dependency) names a custom one; `false` is no prelude at all. Per package, never inherited — a dependency resolves under its own.",
           "oneOf": [

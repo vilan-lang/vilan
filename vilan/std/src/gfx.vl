@@ -97,9 +97,44 @@ external fun gfx_on_frame(window: u32, callback: || void): void;
 external fun gfx_on_event(window: u32, callback: || void): void;
 
 /// The window's width (0) and height (1) in dp, its scale factor (2), whether it
-/// has the keyboard focus (3: 1 or 0).
+/// has the keyboard focus (3: 1 or 0), whether the platform can say where it is (4:
+/// 1 or 0), its outer top-left corner in dp (5: x, 6: y), whether it is maximised
+/// (7: 1 or 0).
 [extern("__gfx_window_number")]
 external fun gfx_window_number(window: u32, which: i32): f64;
+
+// A window's options (F198) cross through two calls sharing one table of `which`
+// indices, kept by `crates/vilan-rt-gfx/src/host/options.rs` too; `a` and `b` are
+// the numbers, a flag is 1 or 0:
+//
+//   which  option                       open   window   a, b
+//   0      decorations                  yes    yes      flag
+//   1      resizable                    yes    yes      flag
+//   2      minimum size                 yes    yes      width, height (dp)
+//   3      maximum size                 yes    yes      width, height (dp)
+//   4      position                     yes    yes      x, y (dp)
+//   5      centred                      yes
+//   6      skip the taskbar             yes             flag
+//   7      undecorated shadow           yes             flag
+//   8      no minimum size                     yes
+//   9      no maximum size                     yes
+//   10     minimise                            yes
+//   11     maximised                           yes      flag
+//   12     start a move by the pointer         yes
+//   13     start a resize by the pointer       yes      edge (`WindowEdge`'s order)
+//
+// `gfx_open_option` sets one for the NEXT `gfx_open`, which takes every option set
+// since the last open at the moment it is called; `gfx_window_set` changes an open
+// window and answers "" or why the request is impossible.
+
+[extern("__gfx_open_option")]
+external fun gfx_open_option(which: i32, a: f64, b: f64): void;
+
+[extern("__gfx_window_set")]
+external fun gfx_window_set(window: u32, which: i32, a: f64, b: f64): str;
+
+[extern("__gfx_set_title")]
+external fun gfx_set_title(window: u32, title: str): void;
 
 [extern("__gfx_event_next")]
 external fun gfx_event_next(window: u32): i32;
@@ -1477,20 +1512,70 @@ export struct Window {
 	id: u32,
 }
 
-/// What `open` makes: the title bar's text, the size in dp, and the colour every
-/// frame starts from.
+/// What `open` makes: the title bar's text, the size in dp, the colour every frame
+/// starts from, and the window's options (F198).
 export struct WindowBuilder {
 	title: str,
 	width: Dp,
 	height: Dp,
 	background: Color,
+	decorations: bool,
+	resizable: bool,
+	min_size: Option<Size>,
+	max_size: Option<Size>,
+	position: Option<Point>,
+	centered: bool,
+	skip_taskbar: bool,
+	shadow: Option<bool>,
+}
+
+/// An edge or a corner of a window, for `Window::start_resize`.
+export enum WindowEdge {
+	Top,
+	Bottom,
+	Left,
+	Right,
+	TopLeft,
+	TopRight,
+	BottomLeft,
+	BottomRight,
+}
+
+/// `Ok`, or `Err` with the host's reason: `gfx_window_set`'s answer.
+fun window_set_result(refusal: str): Result<void, str> {
+	if refusal == "" {
+		Ok({})
+	} else {
+		Err(refusal)
+	}
+}
+
+fun flag(value: bool): f64 {
+	if value {
+		1.0
+	} else {
+		0.0
+	}
 }
 
 export impl Window {
-	/// An untitled 800 x 600 dp window on white, until `title`, `size` and
-	/// `background` say otherwise.
+	/// An untitled 800 x 600 dp window on white, decorated, resizable, where the
+	/// system puts it, until the builder's calls say otherwise.
 	fun builder(): WindowBuilder {
-		WindowBuilder { title = "", width = dp(800), height = dp(600), background = Color::white() }
+		WindowBuilder {
+			title = "",
+			width = dp(800),
+			height = dp(600),
+			background = Color::white(),
+			decorations = true,
+			resizable = true,
+			min_size = None,
+			max_size = None,
+			position = None,
+			centered = false,
+			skip_taskbar = false,
+			shadow = None,
+		}
 	}
 
 	/// Sets the frame callback, replacing the one before, and asks for a frame so
@@ -1550,6 +1635,118 @@ export impl Window {
 	fun focused(self): bool {
 		gfx_window_number(self.id, 3) != 0.0
 	}
+
+	/// Where the window is: its outer top-left corner (the frame's, when it has
+	/// one) in the virtual desktop's coordinates, in dp at the window's scale
+	/// factor. `None` where the platform cannot say (Wayland), and once it is
+	/// closed.
+	fun position(self): Option<Point> {
+		if gfx_window_number(self.id, 4) == 0.0 {
+			None
+		} else {
+			Some(Point {
+				x = dp(gfx_window_number(self.id, 5)),
+				y = dp(gfx_window_number(self.id, 6)),
+			})
+		}
+	}
+
+	/// Moves the window's outer top-left corner to (`x`, `y`) in the virtual
+	/// desktop, in dp; a maximised window is restored first. Ignored on Wayland. An
+	/// `Err` for a coordinate that is not a finite number.
+	fun set_position(self, x: Dp, y: Dp): Result<void, str> {
+		window_set_result(gfx_window_set(self.id, 4, x.value, y.value))
+	}
+
+	/// The text in the window's title bar.
+	fun set_title(self, title: str) {
+		gfx_set_title(self.id, title);
+	}
+
+	/// Shows or removes the title bar and the border (see
+	/// `WindowBuilder::decorations`).
+	fun set_decorations(self, decorations: bool) {
+		gfx_window_set(self.id, 0, flag(decorations), 0.0);
+	}
+
+	/// Whether the person may resize the window (see `WindowBuilder::resizable`).
+	/// The size limits are kept while it is not, and apply again when it is.
+	fun set_resizable(self, resizable: bool) {
+		gfx_window_set(self.id, 1, flag(resizable), 0.0);
+	}
+
+	/// The smallest inner size the person may resize the window to. Windows and
+	/// macOS grow a window smaller than it at once; on X11 it is a hint the window
+	/// manager holds the next resize to. An `Err` for a side under 1 dp or not
+	/// finite, or one larger than the maximum's.
+	fun set_min_size(self, width: Dp, height: Dp): Result<void, str> {
+		window_set_result(gfx_window_set(self.id, 2, width.value, height.value))
+	}
+
+	/// The largest inner size the person may resize the window to; as
+	/// `set_min_size`, the other way.
+	fun set_max_size(self, width: Dp, height: Dp): Result<void, str> {
+		window_set_result(gfx_window_set(self.id, 3, width.value, height.value))
+	}
+
+	/// No smallest size any more.
+	fun clear_min_size(self) {
+		gfx_window_set(self.id, 8, 0.0, 0.0);
+	}
+
+	/// No largest size any more.
+	fun clear_max_size(self) {
+		gfx_window_set(self.id, 9, 0.0, 0.0);
+	}
+
+	/// Minimises the window (to the taskbar or the Dock). Wayland cannot bring it
+	/// back from the program's side.
+	fun minimize(self) {
+		gfx_window_set(self.id, 10, 0.0, 0.0);
+	}
+
+	/// Maximises the window; a maximised window stays so. `set_maximized(false)`
+	/// restores it.
+	fun maximize(self) {
+		gfx_window_set(self.id, 11, 1.0, 0.0);
+	}
+
+	/// Maximises the window, or restores it from maximised: what a custom title
+	/// bar's maximise button does with `maximized()`.
+	fun set_maximized(self, maximized: bool) {
+		gfx_window_set(self.id, 11, flag(maximized), 0.0);
+	}
+
+	/// Whether the window is maximised (`false` once it is closed).
+	fun maximized(self): bool {
+		gfx_window_number(self.id, 7) != 0.0
+	}
+
+	/// The person's held primary button moves the window, until it is released:
+	/// call it from a pointer press (`Event::PointerPressed`, or a `std::ui`
+	/// element's `on_press`), which is how an undecorated window is dragged by a
+	/// title bar of its own. Without a press held it does nothing; a refusal from
+	/// the window system is ignored. Every desktop platform; on X11 it asks the
+	/// window manager, so with none it does nothing.
+	fun start_drag(self) {
+		gfx_window_set(self.id, 12, 0.0, 0.0);
+	}
+
+	/// The held primary button resizes the window from `edge`, as `start_drag`
+	/// moves it. Windows, X11 and Wayland; ignored on macOS.
+	fun start_resize(self, edge: WindowEdge) {
+		let code = match edge {
+			WindowEdge::Top => 0.0,
+			WindowEdge::Bottom => 1.0,
+			WindowEdge::Left => 2.0,
+			WindowEdge::Right => 3.0,
+			WindowEdge::TopLeft => 4.0,
+			WindowEdge::TopRight => 5.0,
+			WindowEdge::BottomLeft => 6.0,
+			WindowEdge::BottomRight => 7.0,
+		};
+		gfx_window_set(self.id, 13, code, 0.0);
+	}
 }
 
 export impl WindowBuilder {
@@ -1559,8 +1756,8 @@ export impl WindowBuilder {
 		self
 	}
 
-	/// The window's inner size. Both sides must be at least 1 dp, or `open` answers
-	/// an `Err`.
+	/// The window's inner size. Both sides must be at least 1 dp, and inside
+	/// `min_size` and `max_size` when they are given, or `open` answers an `Err`.
 	fun size(own self, width: Dp, height: Dp): WindowBuilder {
 		self.width = width;
 		self.height = height;
@@ -1573,10 +1770,112 @@ export impl WindowBuilder {
 		self
 	}
 
+	/// `false`: no title bar and no border — the window is all frame callback. The
+	/// person can then move and resize it only where the program says, with
+	/// `Window::start_drag` and `Window::start_resize`. Every desktop platform.
+	fun decorations(own self, decorations: bool): WindowBuilder {
+		self.decorations = decorations;
+		self
+	}
+
+	/// `false`: the person cannot resize the window (the program still can, and the
+	/// scale factor still changes its size in device pixels). Every desktop
+	/// platform; X11's Xfwm window manager ignores it.
+	fun resizable(own self, resizable: bool): WindowBuilder {
+		self.resizable = resizable;
+		self
+	}
+
+	/// The smallest inner size the person may resize the window to. Each side at
+	/// least 1 dp, no larger than `max_size`'s, and no larger than the size, or
+	/// `open` answers an `Err`. Every desktop platform (on X11, a hint the window
+	/// manager applies).
+	fun min_size(own self, width: Dp, height: Dp): WindowBuilder {
+		self.min_size = Some(Size { width, height });
+		self
+	}
+
+	/// The largest inner size the person may resize the window to; as `min_size`,
+	/// the other way.
+	fun max_size(own self, width: Dp, height: Dp): WindowBuilder {
+		self.max_size = Some(Size { width, height });
+		self
+	}
+
+	/// Where the window opens: its outer top-left corner at (`x`, `y`) in the
+	/// virtual desktop, in dp. Replaces `centered`, and `centered` replaces it: the
+	/// later call wins. Windows, macOS (where it places the inside's corner, the
+	/// title bar above it) and X11; ignored on Wayland, where a program cannot
+	/// place its window. An `Err` from `open` for a coordinate that is not finite.
+	fun position(own self, x: Dp, y: Dp): WindowBuilder {
+		self.position = Some(Point { x, y });
+		self.centered = false;
+		self
+	}
+
+	/// The window opens centred on the monitor it opens on (the primary one when
+	/// that is not known). Replaces `position`, and `position` replaces it.
+	/// Windows, macOS and X11; ignored on Wayland.
+	fun centered(own self): WindowBuilder {
+		self.centered = true;
+		self.position = None;
+		self
+	}
+
+	/// `true`: the window has no button in the taskbar. Windows only: macOS has no
+	/// per-window switch (the Dock's entry is the application's), and X11 and
+	/// Wayland ignore it.
+	fun skip_taskbar(own self, skip: bool): WindowBuilder {
+		self.skip_taskbar = skip;
+		self
+	}
+
+	/// The drop shadow of an undecorated window. Windows (off unless asked; it
+	/// draws a 1 px line along the top) and macOS (on unless asked); ignored
+	/// elsewhere.
+	fun shadow(own self, shadow: bool): WindowBuilder {
+		self.shadow = Some(shadow);
+		self
+	}
+
 	/// Opens the window, and answers it once it exists (a frame for it follows). An
 	/// `Err` says why it could not: no window system (a machine with no display),
-	/// no GPU the renderer can use, a size under 1 dp.
+	/// no GPU the renderer can use, a size under 1 dp, an impossible option (a
+	/// limit under 1 dp or not finite, a minimum larger than the maximum, a size
+	/// outside them, a position that is not finite).
+	///
+	/// The options reach the host by calls of their own before the open, each taken
+	/// by the open that follows it at once: nothing runs between them, so two
+	/// builders opening in one turn each open with their own.
 	fun open(self): Result<Window, str> {
+		if !self.decorations {
+			gfx_open_option(0, 0.0, 0.0);
+		}
+		if !self.resizable {
+			gfx_open_option(1, 0.0, 0.0);
+		}
+		match self.min_size {
+			Some(let size) => gfx_open_option(2, size.width.value, size.height.value),
+			None => {},
+		}
+		match self.max_size {
+			Some(let size) => gfx_open_option(3, size.width.value, size.height.value),
+			None => {},
+		}
+		match self.position {
+			Some(let point) => gfx_open_option(4, point.x.value, point.y.value),
+			None => {},
+		}
+		if self.centered {
+			gfx_open_option(5, 0.0, 0.0);
+		}
+		if self.skip_taskbar {
+			gfx_open_option(6, 1.0, 0.0);
+		}
+		match self.shadow {
+			Some(let shadow) => gfx_open_option(7, flag(shadow), 0.0),
+			None => {},
+		}
 		let color = self.background;
 		match gfx_open(
 			self.title,

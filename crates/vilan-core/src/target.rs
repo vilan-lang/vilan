@@ -38,13 +38,18 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// Parses a `--backend` value (`js` / `rust`), or `None` if unrecognized.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "js" => Some(Backend::Js),
-            "rust" => Some(Backend::Rust),
-            _ => None,
-        }
+    /// Every backend, in the order a message lists them.
+    pub const ALL: [Backend; 2] = [Backend::Js, Backend::Rust];
+
+    /// Parses a backend name (`js` / `rust`) — the `--backend` flag's value and
+    /// `[package] backend`'s (F190) — or the refusal naming the two that exist.
+    /// One parser, so the flag and the manifest key cannot accept different
+    /// sets or say so in different words.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        Backend::ALL
+            .into_iter()
+            .find(|backend| backend.name() == name)
+            .ok_or_else(|| format!("unknown backend `{name}` (expected `js` or `rust`)"))
     }
 
     /// The backend's name, as accepted by `--backend`.

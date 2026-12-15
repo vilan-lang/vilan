@@ -267,8 +267,18 @@ const WINDOW_PROGRAM_MAIN: &str = "vilan_program_main";
 const HEAP_ARRAY_BYTES: usize = 1024;
 
 /// The prelude every emitted program carries.
+///
+/// `warnings` first (N216): the emitted Rust is not the developer's code, and
+/// since a native build passes cargo's output through as it runs, a rustc
+/// WARNING about it (an `unreachable_code` after a `ret;`, an
+/// `unused_assignments` of a `mut` written twice) would reach their terminal
+/// about a file they never wrote. `allow(warnings)` lowers only lints at the
+/// warn level: the deny-by-default ones stay errors, which is what keeps
+/// `arithmetic_overflow`'s refusal of a program's own constant overflow (N120)
+/// reaching `RustcRefusal`. The named lints after it predate it and say which
+/// shapes the emitter is known to produce.
 const PRELUDE: &str = "\
-#![allow(unused_imports, unused_parens, unused_variables, unused_mut, unused_braces)]
+#![allow(warnings, unused_imports, unused_parens, unused_variables, unused_mut, unused_braces)]
 #![allow(dead_code)]
 #![allow(unreachable_patterns, non_camel_case_types, non_snake_case, clippy::all)]
 use vilan_rt::Js as _;
@@ -21119,6 +21129,12 @@ fn gfx_host_function(symbol: &str) -> Option<(&'static str, &'static [usize])> {
         ("__gfx_on_frame", "on_frame", &[]),
         ("__gfx_on_event", "on_event", &[]),
         ("__gfx_window_number", "window_number", &[]),
+        // F198: a window's options. Set before the open (held by the host and
+        // taken by the next `__gfx_open` call), changed on an open window, and
+        // its title, a string, through a call of its own.
+        ("__gfx_open_option", "open_option", &[]),
+        ("__gfx_window_set", "window_set", &[]),
+        ("__gfx_set_title", "set_title", &[1]),
         ("__gfx_event_next", "event_next", &[]),
         ("__gfx_event_number", "event_number", &[]),
         ("__gfx_event_integer", "event_integer", &[]),

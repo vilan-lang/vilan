@@ -20,7 +20,7 @@
 use std::ops::Range;
 
 use vilan_core::options::Preset;
-use vilan_core::target::Platform;
+use vilan_core::target::{Backend, Platform};
 
 /// One table of the manifest schema. `path` is the header as written, with `*`
 /// standing for a user-chosen segment (`entry.*` matches `[entry.client]`).
@@ -61,6 +61,8 @@ pub enum ValueSet {
     AutoOptIn,
     /// A `[build] dbg` policy (debugging.md Q4, N172): `keep` or `strip`.
     DbgPolicy,
+    /// A `[package] backend` (F190): `js` or `rust`.
+    Backend,
 }
 
 impl ValueSet {
@@ -78,6 +80,10 @@ impl ValueSet {
             // The two a manifest may ask for; the release preset's refusal is
             // a default, not a value (`DbgPolicy::parse`).
             ValueSet::DbgPolicy => vec!["keep".to_string(), "strip".to_string()],
+            ValueSet::Backend => Backend::ALL
+                .iter()
+                .map(|backend| backend.name().to_string())
+                .collect(),
             ValueSet::Preset => Preset::all()
                 .iter()
                 .map(|preset| preset.name().to_string())
@@ -236,6 +242,13 @@ pub const TABLES: &[Table] = &[
                 documentation: "Which `[entry.<name>]` `vilan run` executes when several \
                                 are runnable. `--entry` overrides it.",
                 values: ValueSet::Open,
+            },
+            Key {
+                name: "backend",
+                documentation: "Which backend `vilan build` and `vilan run` use: `js` \
+                                (JavaScript) or `rust` (the native backend, for `std::gfx`, \
+                                `std::ui` and `std::window`). `--backend` overrides it.",
+                values: ValueSet::Backend,
             },
             Key {
                 name: "prelude",
@@ -1283,7 +1296,7 @@ mod tests {
         assert_eq!(top_level, listed_top, "the top-level tables differ");
         for section in &listed_top {
             assert!(
-                vilan_core::manifest::KNOWN_SECTIONS.contains(&section.as_str()),
+                vilan_core::manifest::known_sections().contains(&section.as_str()),
                 "`[{section}]` is not a section the manifest parses"
             );
         }
@@ -1303,6 +1316,18 @@ mod tests {
             sorted(ValueSet::Platform.values()),
             "`[entry.<name>] target`"
         );
+        assert_eq!(
+            enumerated(&root["package"]["properties"]["backend"]),
+            sorted(ValueSet::Backend.values()),
+            "`[package] backend`"
+        );
+        // F190: and every offered value is one the manifest reads.
+        for value in ValueSet::Backend.values() {
+            assert!(
+                Backend::parse(&value).is_ok(),
+                "`[package] backend = \"{value}\"` is offered but not read"
+            );
+        }
         assert_eq!(
             enumerated(&root["build"]["properties"]["preset"]),
             sorted(ValueSet::Preset.values()),
@@ -1340,43 +1365,44 @@ mod tests {
         );
     }
 
-    /// N172: every key the `[build]` deserializer reads is in the listing.
-    /// The sync test above compares the listing with the schema; neither was
-    /// compared with the struct, so both omitted `dbg`. The destructuring
-    /// names every field and has no `..`: a new `Build` field stops this
-    /// compiling until its key is written here, and then the listing must
-    /// carry it.
+    /// N172, generalized by N215: every key each table's deserializer reads
+    /// is in the listing, and the listing holds nothing it does not read. The
+    /// sync test above compares the listing with the schema; neither was
+    /// compared with the structs, so both once omitted `[build] dbg`. The
+    /// manifest's own table list is read off the structs' derives
+    /// (`vilan_core::manifest::known_tables`) — the same list its unknown-key
+    /// warning checks against — so a field added to a struct reds here until
+    /// the listing (and then, by the pin above, the schema) carries it.
     #[test]
-    fn every_build_field_the_manifest_reads_is_listed() {
-        let (manifest, _) =
-            vilan_core::manifest::Manifest::parse("[package]\nname = \"probe\"\n\n[build]\n")
-                .expect("a manifest");
-        let vilan_core::manifest::Build {
-            run: _,
-            hooks: _,
-            preset: _,
-            indent: _,
-            spaces: _,
-            readable_names: _,
-            debug_names: _,
-            infer_const: _,
-            dbg: _,
-            source_maps: _,
-        } = manifest.build.expect("the [build] table");
-        let read = [
-            "run",
-            "hook",
-            "preset",
-            "indent",
-            "spaces",
-            "readable-names",
-            "debug-names",
-            "infer-const",
-            "dbg",
-            "source-maps",
-        ];
-        let mut read: Vec<String> = read.iter().map(|key| key.to_string()).collect();
-        read.sort();
-        assert_eq!(listed("build"), read);
+    fn every_key_the_manifest_reads_is_listed() {
+        let tables = vilan_core::manifest::known_tables();
+        for (pattern, keys) in &tables {
+            let mut read: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+            read.sort();
+            // A dependency declaration's keys are one listing for all three
+            // dependency tables (`DEPENDENCY_KEYS`).
+            let listed = if pattern.ends_with(".dependencies.*") {
+                sorted(
+                    DEPENDENCY_KEYS
+                        .iter()
+                        .map(|key| key.name.to_string())
+                        .collect(),
+                )
+            } else {
+                listed(pattern)
+            };
+            assert_eq!(
+                listed, read,
+                "`[{pattern}]`: the listing and the struct differ"
+            );
+        }
+        // And the listing names no table the manifest does not read.
+        for table in TABLES {
+            assert!(
+                tables.iter().any(|(pattern, _)| pattern == table.path),
+                "the listing's `[{}]` is not a manifest table",
+                table.path
+            );
+        }
     }
 }

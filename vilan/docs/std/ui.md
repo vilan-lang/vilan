@@ -12,8 +12,10 @@ which draws the result (native-ui.md, parts P2 and P3). The
 [native guide](../guide/native.md#elements-and-layout) walks through a whole
 screen and a counter.
 
-**Native only**, as `std::gfx` is. The JavaScript build refuses a program that
-reaches this module, naming it; `vilan check` accepts one. What is plain vilan —
+**Native only**, as `std::gfx` is: build it with `--backend rust`, or set
+`backend = "rust"` under `[package]` in `vilan.toml` and a plain `vilan run .`
+does. The JavaScript build refuses a program that reaches this module, naming
+it; `vilan check` accepts one. What is plain vilan —
 a `Style` and its `+`, its conditions, the enums — runs anywhere; the refusal is
 by reach, at the first element made.
 
