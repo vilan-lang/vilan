@@ -601,10 +601,15 @@ impl<W: Write> CargoRelay<W> {
             }
             return;
         }
-        if let Some(opening) = self.opening.take() {
-            let _ = self.out.write_all(opening.as_bytes());
+        // Cargo WAITING is passed through (it is why nothing is happening) but
+        // is not work: another cargo holds a lock, and a build that then has
+        // nothing to do is still up to date.
+        if !is_cargo_waiting(&plain_line(text.trim_end_matches(['\n', '\r']))) {
+            if let Some(opening) = self.opening.take() {
+                let _ = self.out.write_all(opening.as_bytes());
+            }
+            self.worked = true;
         }
-        self.worked = true;
         let _ = self.out.write_all(&line[shown..]);
         let _ = self.out.flush();
     }
@@ -615,6 +620,15 @@ impl<W: Write> CargoRelay<W> {
 fn is_cargo_finished(plain: &str) -> bool {
     let plain = plain.trim_start();
     plain.starts_with("Finished ") && plain.contains(" target(s) in ")
+}
+
+/// Cargo waiting on another cargo, `Blocking waiting for file lock on package
+/// cache` (or `on build directory`, `on artifact directory`): two native
+/// builds at once, an editor task beside a terminal. Not work of this build.
+fn is_cargo_waiting(plain: &str) -> bool {
+    plain
+        .trim_start()
+        .starts_with("Blocking waiting for file lock")
 }
 
 /// One line of cargo's output as a person would read it: what is left after
@@ -1126,6 +1140,27 @@ error: could not compile `over` (bin "over") due to 1 previous error
         assert_eq!(
             relayed(true, &[FINISHED.as_bytes()]),
             (String::new(), false)
+        );
+    }
+
+    /// N216: cargo waiting on another cargo's lock is passed through, but it is
+    /// not work — a build that waited and then had nothing to do is still up
+    /// to date, with no opening line (the whole-set differential runs many
+    /// native builds at once and saw four such lines counted as a build).
+    #[test]
+    fn a_wait_on_another_cargos_lock_is_relayed_but_is_not_work() {
+        let waiting = "    Blocking waiting for file lock on package cache\n";
+        let whole = format!("{waiting}{waiting}{FINISHED}");
+        assert_eq!(
+            relayed(false, &[whole.as_bytes()]),
+            (format!("{waiting}{waiting}"), false)
+        );
+        // Followed by real work, the opening comes before the work, after the wait.
+        let compiling = "   Compiling main v0.0.0\n";
+        let whole = format!("{waiting}{compiling}{FINISHED}");
+        assert_eq!(
+            relayed(false, &[whole.as_bytes()]),
+            (format!("{waiting}{OPENING}{compiling}"), true)
         );
     }
 

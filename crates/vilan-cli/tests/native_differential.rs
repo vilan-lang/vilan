@@ -20245,7 +20245,16 @@ fn n216_cold_target(tag: &str) -> PathBuf {
 }
 
 fn lines_of(text: &str) -> Vec<&str> {
-    text.lines().collect()
+    // Less cargo waiting on another build's lock: the CLI passes those lines
+    // through, and they come and go with what else is building (the whole-set
+    // differential runs many native builds at once), so no pin counts them.
+    text.lines()
+        .filter(|line| {
+            !line
+                .trim_start()
+                .starts_with("Blocking waiting for file lock")
+        })
+        .collect()
 }
 
 /// N216: `vilan run --backend rust` says, on standard error and in order, who
