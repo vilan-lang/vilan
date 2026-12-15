@@ -311,7 +311,7 @@
     "test": "esbuild src/test/*.test.ts --bundle --outdir=out/test --format=cjs --platform=node && node --test \"out/test/*.test.js\""
   },
   "dependencies": {
-    "vscode-languageclient": "^10.1.0"
+    "vscode-languageclient": "^12.0.0"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
