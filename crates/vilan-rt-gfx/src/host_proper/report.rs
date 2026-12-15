@@ -72,7 +72,7 @@ pub(crate) fn wanted(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// Reads [`VARIABLE`] once: called by the host's `install`, on the main
+/// Reads [`VARIABLE`] once: called by the host's `start`, on the main
 /// thread. `unavailable` is why the window system did not start, if it did
 /// not (the report then says so and nothing else).
 pub(crate) fn install(unavailable: Option<&str>) {

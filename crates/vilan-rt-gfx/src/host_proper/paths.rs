@@ -11,9 +11,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use vilan_rt::{Js, Json, Str, panic_with, str_new};
-
-use super::{color, with_frame};
+use super::{color, fail, with_frame};
 use crate::geometry::Point;
 use crate::path::{Cap, FillRule, Join, Path, PathPaint, Stroke};
 
@@ -27,8 +25,8 @@ pub struct PathBuilder {
 
 /// `__gfx_path_parse(data)` — `Path::from_svg`: the path, or why the data
 /// is not one, naming the byte.
-pub fn path_parse(data: &Str) -> Result<Path, Str> {
-    Path::from_svg(data).map_err(|error| str_new(&error.to_string()))
+pub fn path_parse(data: &str) -> Result<Path, String> {
+    Path::from_svg(data).map_err(|error| error.to_string())
 }
 
 /// `__gfx_path_builder()` — `Path::builder`: an empty builder.
@@ -69,7 +67,7 @@ pub fn path_segment(
         3 => builder.cubic_to(a, b, c, d, e, f),
         4 => builder.arc_to(a, b, c, d != 0.0, e != 0.0, f, g),
         5 => builder.close(),
-        _ => panic_with(&format!("{verb} is not a `std::gfx` path segment code")),
+        _ => fail(&format!("{verb} is not a `std::gfx` path segment code")),
     };
 }
 
@@ -81,7 +79,7 @@ pub fn path_finish(builder: &PathBuilder) -> Path {
         .builder
         .borrow()
         .finish()
-        .unwrap_or_else(|error| panic_with(&format!("`PathBuilder::finish`: {error}")))
+        .unwrap_or_else(|error| fail(&format!("`PathBuilder::finish`: {error}")))
 }
 
 /// `__gfx_path_number(path, which)` — the path's bounds in its own units:
@@ -93,7 +91,7 @@ pub fn path_number(path: &Path, which: i32) -> f64 {
         1 => bounds.top(),
         2 => bounds.size.width,
         3 => bounds.size.height,
-        _ => panic_with(&format!("{which} is not a `std::gfx` path number")),
+        _ => fail(&format!("{which} is not a `std::gfx` path number")),
     })
 }
 
@@ -156,17 +154,17 @@ pub(super) fn path_paint(
                 0 => Join::Miter,
                 1 => Join::Round,
                 2 => Join::Bevel,
-                _ => panic_with(&format!("{join} is not a `std::gfx` join code")),
+                _ => fail(&format!("{join} is not a `std::gfx` join code")),
             },
             cap: match cap {
                 0 => Cap::Butt,
                 1 => Cap::Round,
                 2 => Cap::Square,
-                _ => panic_with(&format!("{cap} is not a `std::gfx` cap code")),
+                _ => fail(&format!("{cap} is not a `std::gfx` cap code")),
             },
             miter_limit: miter_limit as f32,
         }),
-        _ => panic_with(&format!("{paint} is not a `std::gfx` path paint code")),
+        _ => fail(&format!("{paint} is not a `std::gfx` path paint code")),
     }
 }
 
@@ -180,21 +178,6 @@ impl PartialEq for Path {
     }
 }
 
-impl Js for Path {
-    fn js(&self) -> String {
-        panic_with(
-            "printing a `Path` is a host object's own inspection, which has no text form (print \
-             its `bounds()`)",
-        )
-    }
-}
-
-impl Json for Path {
-    fn json(&self) -> String {
-        panic_with("a `Path` is a host object, which has no JSON form")
-    }
-}
-
 impl PartialEq for PathBuilder {
     fn eq(&self, other: &PathBuilder) -> bool {
         Rc::ptr_eq(&self.builder, &other.builder)
@@ -204,20 +187,5 @@ impl PartialEq for PathBuilder {
 impl std::fmt::Debug for PathBuilder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("PathBuilder")
-    }
-}
-
-impl Js for PathBuilder {
-    fn js(&self) -> String {
-        panic_with(
-            "printing a `PathBuilder` is a host object's own inspection, which has no text form \
-             (finish it and print the path's `bounds()`)",
-        )
-    }
-}
-
-impl Json for PathBuilder {
-    fn json(&self) -> String {
-        panic_with("a `PathBuilder` is a host object, which has no JSON form")
     }
 }

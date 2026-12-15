@@ -26,9 +26,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use vilan_rt::{Str, panic_with};
-
 use super::{Node, change, or_fail};
+use crate::host_proper::fail;
 use crate::path::Path;
 use crate::ui::IconShape;
 
@@ -50,7 +49,7 @@ fn parsed(data: &str) -> Path {
     }
     let path = match Path::from_svg(data) {
         Ok(path) => path,
-        Err(error) => panic_with(&format!("`std::ui`: an icon's path data: {error}")),
+        Err(error) => fail(&format!("`std::ui`: an icon's path data: {error}")),
     };
     PARSED.with(|parsed| {
         let mut parsed = parsed.borrow_mut();
@@ -74,7 +73,7 @@ fn parsed(data: &str) -> Path {
 )]
 pub fn set_icon(
     node: &Node,
-    data: &Str,
+    data: &str,
     view_box: f64,
     paint: i32,
     rule_or_width: f64,
@@ -91,8 +90,6 @@ pub fn set_icon(
 mod tests {
     use std::sync::Arc;
 
-    use vilan_rt::str_new;
-
     use super::super::{node, with_tree};
     use super::*;
 
@@ -105,9 +102,9 @@ mod tests {
         let first = node(7);
         let second = node(7);
         let other = node(7);
-        set_icon(&first, &str_new(CHECK), 24.0, 1, 2.0, 1, 1, 4.0);
-        set_icon(&second, &str_new(CHECK), 24.0, 1, 2.0, 1, 1, 4.0);
-        set_icon(&other, &str_new("m6 9 6 6 6-6"), 24.0, 1, 2.0, 1, 1, 4.0);
+        set_icon(&first, CHECK, 24.0, 1, 2.0, 1, 1, 4.0);
+        set_icon(&second, CHECK, 24.0, 1, 2.0, 1, 1, 4.0);
+        set_icon(&other, "m6 9 6 6 6-6", 24.0, 1, 2.0, 1, 1, 4.0);
         with_tree(|tree| {
             let path = |of: &Node| tree.icon_shape(of.id()).expect("a shape").path().clone();
             assert!(Arc::ptr_eq(&path(&first).data, &path(&second).data));
@@ -120,10 +117,9 @@ mod tests {
     #[test]
     fn malformed_data_fails_the_program_naming_the_byte() {
         let icon = node(7);
-        let failure = std::panic::catch_unwind(|| {
-            set_icon(&icon, &str_new("M10 10 L"), 24.0, 1, 2.0, 1, 1, 4.0)
-        })
-        .expect_err("malformed data fails");
+        let failure =
+            std::panic::catch_unwind(|| set_icon(&icon, "M10 10 L", 24.0, 1, 2.0, 1, 1, 4.0))
+                .expect_err("malformed data fails");
         let message = failure.downcast_ref::<String>().expect("a message");
         assert!(
             message.contains("an icon's path data: invalid path data at byte 8"),
@@ -136,9 +132,8 @@ mod tests {
     #[test]
     fn a_box_that_is_not_positive_fails_the_program() {
         let icon = node(7);
-        let failure =
-            std::panic::catch_unwind(|| set_icon(&icon, &str_new(CHECK), 0.0, 1, 2.0, 1, 1, 4.0))
-                .expect_err("a zero box fails");
+        let failure = std::panic::catch_unwind(|| set_icon(&icon, CHECK, 0.0, 1, 2.0, 1, 1, 4.0))
+            .expect_err("a zero box fails");
         let message = failure.downcast_ref::<String>().expect("a message");
         assert!(
             message.contains("an icon's box must be a positive number"),

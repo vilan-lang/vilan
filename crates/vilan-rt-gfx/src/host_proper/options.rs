@@ -43,7 +43,7 @@
 
 use std::cell::RefCell;
 
-use vilan_rt::panic_with;
+use super::fail;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::window::{ResizeDirection, Window, WindowAttributes};
 
@@ -151,7 +151,7 @@ pub fn open_option(which: i32, a: f64, b: f64) {
             which::CENTERED => options.placement = Placement::Centered,
             which::SKIP_TASKBAR => options.skip_taskbar = flag(a),
             which::SHADOW => options.shadow = Some(flag(a)),
-            _ => panic_with(&format!(
+            _ => fail(&format!(
                 "{which} is not a `std::gfx` window option to open with"
             )),
         }
@@ -374,7 +374,7 @@ pub(crate) fn resize_direction(edge: f64) -> ResizeDirection {
         5 => ResizeDirection::NorthEast,
         6 => ResizeDirection::SouthWest,
         7 => ResizeDirection::SouthEast,
-        _ => panic_with(&format!("{edge} is not a `std::gfx` window edge")),
+        _ => fail(&format!("{edge} is not a `std::gfx` window edge")),
     }
 }
 
@@ -481,7 +481,7 @@ pub(crate) fn apply(
                 let _ = window.drag_resize_window(direction);
             }
         }
-        _ => panic_with(&format!(
+        _ => fail(&format!(
             "{which} is not a `std::gfx` window option to change"
         )),
     }

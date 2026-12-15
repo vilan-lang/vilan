@@ -5,10 +5,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use std::collections::VecDeque;
+
+use vilan_rt::str_new;
 use winit::event::{ElementState, MouseButton};
 use winit::keyboard::ModifiersState;
 
 use super::*;
+use crate::Color;
+use crate::host_proper::{
+    RawEvent, STATE, WindowSlot, WindowSystem, build_frame, input, options, with_window,
+};
 
 /// A slot as `open` leaves it, for a window id the tests pick.
 fn insert_window(id: u32) {
@@ -82,7 +89,7 @@ fn a_window_source_answers_its_open_then_hands_over_its_events() {
     let listened = Rc::clone(&seen);
     with_window(3, |slot| {
         slot.answer = Some(Ok(3));
-        slot.resolve = Some(Rc::new(move |answer: Result<u32, Str>| {
+        slot.resolve = Some(Rc::new(move |answer: Result<u32, String>| {
             answered.borrow_mut().push(format!("answer {answer:?}"))
         }));
         slot.on_event = Some(Rc::new(move || {
@@ -105,15 +112,15 @@ fn a_window_source_answers_its_open_then_hands_over_its_events() {
 #[test]
 fn a_window_that_could_not_be_made_answers_and_its_source_ends() {
     insert_window(4);
-    let answer: Rc<RefCell<Option<Result<u32, Str>>>> = Rc::default();
+    let answer: Rc<RefCell<Option<Result<u32, String>>>> = Rc::default();
     let kept = Rc::clone(&answer);
     with_window(4, |slot| {
-        slot.answer = Some(Err(str_new("no adapter")));
+        slot.answer = Some(Err("no adapter".to_string()));
         slot.resolve = Some(Rc::new(move |given| *kept.borrow_mut() = Some(given)));
     });
     let source = WindowSource { id: 4 };
     assert!(source.poll());
-    assert_eq!(*answer.borrow(), Some(Err(str_new("no adapter"))));
+    assert_eq!(*answer.borrow(), Some(Err("no adapter".to_string())));
     assert!(!source.is_live(), "a window never made leaves no source");
 }
 
@@ -450,7 +457,7 @@ impl Drop for DropCount {
 #[test]
 fn a_removed_element_drops_its_handlers_and_a_handler_holding_it_lets_it_go() {
     let root = ui::node(1);
-    let alive = ui::element_count();
+    let alive = crate::host_proper::ui::element_count();
     let row = ui::node(0);
     let label = ui::node(3);
     ui::add_child(&row, &label);
@@ -470,17 +477,17 @@ fn a_removed_element_drops_its_handlers_and_a_handler_holding_it_lets_it_go() {
         );
     }
     drop(label);
-    assert_eq!(ui::element_count(), alive + 2);
+    assert_eq!(crate::host_proper::ui::element_count(), alive + 2);
     ui::remove(&row);
     assert_eq!(drops.get(), 2, "both handlers dropped");
     assert_eq!(
-        ui::element_count(),
+        crate::host_proper::ui::element_count(),
         alive + 2,
         "the program still holds the row"
     );
     drop(row);
     assert_eq!(
-        ui::element_count(),
+        crate::host_proper::ui::element_count(),
         alive,
         "the row and its child are freed"
     );
@@ -495,7 +502,7 @@ fn a_removed_element_drops_its_handlers_and_a_handler_holding_it_lets_it_go() {
 fn a_present_schedules_bounded_wakes_and_then_the_loop_sleeps() {
     use std::time::{Duration, Instant};
 
-    use super::shell::PresentDrain;
+    use crate::host_proper::shell::PresentDrain;
 
     let start = Instant::now();
     let mut drain = PresentDrain::default();
@@ -537,7 +544,7 @@ fn the_loop_waits_for_the_earlier_of_the_deadline_and_the_drain_wake() {
 
     use winit::event_loop::ControlFlow;
 
-    use super::shell::wait_for;
+    use crate::host_proper::shell::wait_for;
 
     let now = Instant::now();
     let soon = now + Duration::from_millis(16);

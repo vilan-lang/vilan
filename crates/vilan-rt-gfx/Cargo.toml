@@ -132,14 +132,26 @@ arboard = { version = "=3.7.0", default-features = false }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 # Blocks on the adapter and device requests (wgpu's are futures).
 pollster = { version = "=1.0.1" }
-# The vilan program's side (`src/host/`): the runtime the emitted program
-# links (its executor, which the window loop drives through the hosted turn,
-# R8), and the readiness wait whose helper thread watches the program's
-# sockets while the window loop owns the main thread. Path dependencies on
-# the compiler's own runtime crates, which a generated project materializes
-# beside this one.
-vilan-rt = { path = "../vilan-rt" }
-vilan-rt-poll = { path = "../vilan-rt-poll" }
+# The NATIVE program's side (`src/host/`, the feature `native` below): the
+# runtime the emitted program links (its executor, which the window loop
+# drives through the hosted turn, R8), and the readiness wait whose helper
+# thread watches the program's sockets while the window loop owns the main
+# thread. Path dependencies on the compiler's own runtime crates, which a
+# generated project materializes beside this one. The host proper
+# (`src/host_proper/`) names neither (gfx-dev-host.md S1).
+vilan-rt = { path = "../vilan-rt", optional = true }
+vilan-rt-poll = { path = "../vilan-rt-poll", optional = true }
+
+# `native` (ON by default): the native program's side, `vilan_rt_gfx::host`,
+# at the paths the Rust backend emits; a generated project names this crate
+# with its default features, so its build is as it was. A second host (the
+# node addon of gfx-dev-host.md) depends on this crate with
+# `default-features = false` and drives `vilan_rt_gfx::host_proper` itself,
+# with no runtime crate in its tree. `vilan-embedded`'s materialized manifest
+# keeps this block.
+[features]
+default = ["native"]
+native = ["dep:vilan-rt", "dep:vilan-rt-poll"]
 
 [dev-dependencies]
 # Golden images are PNG files.

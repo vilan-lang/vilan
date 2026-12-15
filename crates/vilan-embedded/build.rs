@@ -270,10 +270,19 @@ fn optional_manifest(root: &Path, optional: &OptionalCrate) -> String {
         }
         rest = &rest[header_end..];
     }
-    let generated = format!("{package}\n\n{dependencies}{platform_dependencies}\n\n[workspace]\n");
+    // gfx-dev-host.md S1: a crate's FEATURES say which of its optional
+    // dependencies are on (`vilan-rt-gfx`'s `native`, on by default, is what
+    // brings `vilan-rt` in), so its `[features]` block is kept too.
+    let features = if manifest.contains("\n[features]\n") {
+        format!("\n\n{}", block_of(&manifest, "\n[features]\n").trim_start())
+    } else {
+        String::new()
+    };
+    let generated =
+        format!("{package}\n\n{dependencies}{platform_dependencies}{features}\n\n[workspace]\n");
     format!(
         "/// The `Cargo.toml` `{}` is materialized with ({}):\n\
-         /// the real crate's `[package]` and `[dependencies]` blocks plus a\n\
+         /// the real crate's `[package]`, `[dependencies]` and `[features]` blocks plus a\n\
          /// `[workspace]` of its own. Unlike [`RT_MANIFEST`] the dependencies are\n\
          /// KEPT — having them is why this crate exists apart from the runtime.\n\
          pub static {}: &str = {generated:?};\n",
