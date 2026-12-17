@@ -301,7 +301,7 @@ fn premultiplied(pixels: &[u8]) -> Vec<u8> {
 
 /// A texture a frame is drawn into, and the size of the frame in device
 /// pixels: its top left corner, when the texture is larger (a window's
-/// buffers while it shrinks, `window.rs`). The background covers the whole
+/// buffers while it is resized, `window.rs`). The background covers the whole
 /// texture.
 pub(crate) struct Target<'a> {
     pub(crate) view: &'a wgpu::TextureView,

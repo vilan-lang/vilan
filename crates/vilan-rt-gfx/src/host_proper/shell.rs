@@ -71,7 +71,7 @@ use super::input::{RawEvent, enqueue};
 use super::options::{self, Placement, WindowOptions};
 use super::{HostWake, Program, STATE, TEXT_SCALE, Turn, Wake, fail, report, with_text};
 use crate::units::Units;
-use crate::window::{FrameOutcome, WindowRenderer};
+use crate::window::{FrameOutcome, Presentation, WindowRenderer};
 
 /// The native driver: runs the window system's loop until the program
 /// finishes (or fails), turning it with `program`. A failure raised out of a
@@ -184,7 +184,7 @@ impl PresentDrain {
 
 /// The control flow to wait with: until the earlier of the program's
 /// deadline and the host's own next wake (a drain wake, or buffers to fit to
-/// a window that shrank), or for an event when there is neither.
+/// a window that was resized), or for an event when there is neither.
 /// Never `Poll`: an idle loop sleeps.
 pub(crate) fn wait_for(deadline: Option<Instant>, host_wake: Option<Instant>) -> ControlFlow {
     match (deadline, host_wake) {
@@ -385,7 +385,7 @@ impl<'program> Shell<'program> {
         }
     }
 
-    /// Fits the buffers of each window that shrank and has been still since
+    /// Fits the buffers of each window that was resized and has been still since
     /// (`window.rs`), and owes it a frame in the new ones.
     fn fit_buffers(&mut self) {
         for (id, renderer) in &mut self.renderers {
@@ -471,13 +471,44 @@ impl<'program> Shell<'program> {
 /// it was made on, by its outer size as the window system knows it then.
 /// (On X11 a window manager adds its frame only when the window is shown, so
 /// there the frame is not counted; under xvfb there is no frame to count.)
+///
+/// On Windows how frames are presented decides how the window is made
+/// (`window.rs`), so a window that cannot be drawn in the first way is closed
+/// and made again for the next.
 fn make_window(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    size: (f64, f64),
+    window_options: &WindowOptions,
+    id: u32,
+    proxy: &EventLoopProxy<HostWake>,
+) -> Result<(WindowRenderer, WindowAccess), String> {
+    let mut refusal = String::new();
+    for presentation in Presentation::to_try() {
+        match make_window_presenting(
+            event_loop,
+            title,
+            size,
+            window_options,
+            id,
+            proxy,
+            presentation,
+        ) {
+            Ok(made) => return Ok(made),
+            Err(reason) => refusal = reason,
+        }
+    }
+    Err(refusal)
+}
+
+fn make_window_presenting(
     event_loop: &ActiveEventLoop,
     title: &str,
     (width, height): (f64, f64),
     window_options: &WindowOptions,
     id: u32,
     proxy: &EventLoopProxy<HostWake>,
+    presentation: Presentation,
 ) -> Result<(WindowRenderer, WindowAccess), String> {
     let attributes = window_options.attributes(
         Window::default_attributes()
@@ -485,6 +516,11 @@ fn make_window(
             .with_title(title)
             .with_inner_size(LogicalSize::new(width, height)),
     );
+    #[cfg(target_os = "windows")]
+    let attributes = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attributes.with_no_redirection_bitmap(presentation.composition)
+    };
     let window = event_loop
         .create_window(attributes)
         .map_err(|error| format!("cannot open a window: {error}"))?;
@@ -493,7 +529,7 @@ fn make_window(
     }
     let access = WindowAccess::new(event_loop, &window, id, proxy);
     window.set_visible(true);
-    let renderer = WindowRenderer::new(event_loop, Arc::new(window))
+    let renderer = WindowRenderer::presenting(event_loop, Arc::new(window), presentation)
         .map_err(|error| format!("cannot draw in a window: {error}"))?;
     Ok((renderer, access))
 }

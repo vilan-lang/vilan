@@ -197,7 +197,7 @@ mod tests {
     use crate::{Color, Rect, Rectangle, SceneBuilder, TextSystem, Units};
 
     /// F203: a frame drawn into a larger texture (a window's buffers while it
-    /// shrinks) is the frame of its own size, pixel for pixel, in the top left
+    /// is resized) is the frame of its own size, pixel for pixel, in the top left
     /// corner, with the background everywhere else — never scaled to the
     /// texture, and nothing of it past its own edges.
     #[test]

@@ -7,24 +7,26 @@
 //! a repaint) and calls [`WindowRenderer::render`] on `RedrawRequested`.
 //! Nothing here draws on a timer, so an idle window costs nothing.
 //!
-//! # A window that shrinks, on Windows
+//! # A window being resized, on Windows
 //!
-//! A resize is drawn in step: the frame at the new size is presented before
-//! the window system's resize handler returns. On Windows that frame can be on
-//! screen BEFORE the window is. Growing, the window clips the larger frame and
-//! nothing shows; shrinking, a frame as small as the new size leaves a strip
-//! of the still larger window uncovered, and the system shows black there, or
-//! the desktop (F203). So there the surface's buffers do not shrink with the
-//! window ([`Buffers`]): a frame is laid out and drawn at the window's size in
-//! their top left corner, the background fills the rest, and they are fitted
-//! once the size has been still for [`Buffers::FIT_AFTER`].
+//! The window's outline and the frame drawn in it reach the screen by two
+//! routes, and while an edge is dragged they can disagree for a moment. What
+//! shows between them is whatever lies behind the frame (F203):
 //!
-//! That needs a presentation that shows buffers at their own size whatever the
-//! window's: DirectX 12 through DirectComposition, so on Windows that is asked
-//! for first ([`backends_to_try`]). A Vulkan surface on Windows must have the
-//! window's size, and a DirectX 12 surface made on the window itself is
-//! stretched to it; there, and on every other system, the buffers follow the
-//! window.
+//! - Windows keeps a bitmap behind every window, black where nothing paints
+//!   it, and holds the outline back for it: shrinking showed a black bar, and
+//!   the edge trailed the pointer. A window made WITHOUT that bitmap has
+//!   neither, and its frames must then come through DirectComposition, which
+//!   here means DirectX 12 ([`Presentation::composition`]).
+//! - The outline is then ahead when the window GROWS, and past the last frame
+//!   the desktop shows. So from the first step of a resize the surface's
+//!   buffers have at least the monitor's size ([`Buffers`]): a frame is laid
+//!   out and drawn at the window's size in their top left corner, with the
+//!   background around it, and the system cuts them to the window. They are
+//!   fitted once the size has been still for [`Buffers::FIT_AFTER`].
+//!
+//! Where DirectX 12 has no GPU, and on every other system, the window is an
+//! ordinary one and its buffers have its size.
 //!
 //! How the window's loop meets the vilan program's executor is native-ui.md's
 //! Q8 (RULED: the main thread, after an executor slice); it is not this
@@ -59,11 +61,11 @@ pub struct WindowRenderer {
 }
 
 /// The size of a window's surface buffers, against the window's own (the
-/// module's "A window that shrinks, on Windows").
+/// module's "A window being resized, on Windows").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Buffers {
-    /// Whether they may stay larger than the window.
-    hold: bool,
+    /// Whether they may be larger than the window.
+    roomy: bool,
     window: (u32, u32),
     size: (u32, u32),
     /// When the window last changed size, while they are larger than it.
@@ -72,35 +74,40 @@ pub(crate) struct Buffers {
 
 impl Buffers {
     /// How long the window's size must be still before buffers larger than
-    /// it are fitted: longer than the pauses of a hand dragging an edge, and
-    /// short enough that the extra memory is soon given back.
-    pub(crate) const FIT_AFTER: Duration = Duration::from_millis(250);
+    /// it are fitted: longer than a hand rests in the middle of a drag, since
+    /// the next step after a fit has no room yet, and short enough that the
+    /// memory is soon given back.
+    pub(crate) const FIT_AFTER: Duration = Duration::from_secs(1);
 
-    pub(crate) fn new(hold: bool, window: (u32, u32)) -> Buffers {
+    pub(crate) fn new(roomy: bool, window: (u32, u32)) -> Buffers {
         let window = (window.0.max(1), window.1.max(1));
         Buffers {
-            hold,
+            roomy,
             window,
             size: window,
             larger_since: None,
         }
     }
 
-    /// The window has a new size. Each side of the buffers grows with it at
-    /// once and, where they are held, does not shrink. A minimised window
-    /// (0 x 0) shows nothing, so it holds nothing.
-    pub(crate) fn follow(&mut self, window: (u32, u32), now: Instant) {
+    /// The window has a new size, on a monitor of size `room`. Buffers with
+    /// room cover both, and each size they had since they were last fitted.
+    /// A minimised window (0 x 0) shows nothing, so it needs none.
+    pub(crate) fn follow(&mut self, window: (u32, u32), room: (u32, u32), now: Instant) {
         let minimised = window.0 == 0 || window.1 == 0;
-        self.window = (window.0.max(1), window.1.max(1));
-        self.size = if self.hold && !minimised {
+        let window = (window.0.max(1), window.1.max(1));
+        if window == self.window {
+            return;
+        }
+        self.window = window;
+        self.size = if self.roomy && !minimised {
             (
-                self.size.0.max(self.window.0),
-                self.size.1.max(self.window.1),
+                self.size.0.max(window.0).max(room.0),
+                self.size.1.max(window.1).max(room.1),
             )
         } else {
-            self.window
+            window
         };
-        self.larger_since = (self.size != self.window).then_some(now);
+        self.larger_since = (self.size != window).then_some(now);
     }
 
     /// When [`Buffers::fit`] will have something to do, if it will.
@@ -120,14 +127,60 @@ impl Buffers {
     }
 }
 
-/// The graphics APIs to look for an adapter in, in order, until one answers.
-/// On Windows DirectX 12 first (the module's "A window that shrinks, on
-/// Windows"), then whatever else there is; `asked` (`WGPU_BACKEND`) overrides.
-pub(crate) fn backends_to_try(windows: bool, asked: Option<wgpu::Backends>) -> Vec<wgpu::Backends> {
-    match asked {
-        Some(asked) => vec![asked],
-        None if windows => vec![wgpu::Backends::DX12, wgpu::Backends::all()],
-        None => vec![wgpu::Backends::all()],
+/// How a window's frames reach the screen: what decides how the window itself
+/// is made, so it is chosen before the window is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Presentation {
+    /// The graphics APIs an adapter may come from.
+    backends: wgpu::Backends,
+    /// Through DirectComposition, in a window made without the system's
+    /// bitmap (the module's "A window being resized, on Windows"). Nothing
+    /// else can draw in such a window.
+    pub(crate) composition: bool,
+    /// Whether a software adapter will do: only when nothing is left to try,
+    /// since every Windows has one for DirectX 12.
+    software: bool,
+}
+
+impl Presentation {
+    /// What to try, in order, until a window can be drawn in. `asked` is
+    /// `WGPU_BACKEND`, and `on_window` whether
+    /// `WGPU_DX12_PRESENTATION_SYSTEM` asks for frames presented to the
+    /// window itself.
+    fn choices(windows: bool, asked: Option<wgpu::Backends>, on_window: bool) -> Vec<Presentation> {
+        let ordinary = Presentation {
+            backends: asked.unwrap_or(wgpu::Backends::all()),
+            composition: false,
+            software: true,
+        };
+        let directx = ordinary.backends.contains(wgpu::Backends::DX12);
+        if !windows || !directx || on_window {
+            return vec![ordinary];
+        }
+        let composed = Presentation {
+            backends: wgpu::Backends::DX12,
+            composition: true,
+            software: false,
+        };
+        vec![composed, ordinary]
+    }
+
+    /// What to try on this system, with this environment.
+    pub(crate) fn to_try() -> Vec<Presentation> {
+        Presentation::choices(
+            cfg!(windows),
+            wgpu::Backends::from_env(),
+            wgpu::Dx12SwapchainKind::from_env() == Some(wgpu::Dx12SwapchainKind::DxgiFromHwnd),
+        )
+    }
+
+    /// The one for a window made elsewhere, which has the system's bitmap.
+    fn ordinary() -> Presentation {
+        Presentation {
+            backends: wgpu::Backends::all().with_env(),
+            composition: false,
+            software: true,
+        }
     }
 }
 
@@ -165,11 +218,16 @@ impl WindowRenderer {
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
     ) -> Result<WindowRenderer, GfxError> {
-        let Opened {
-            surface,
-            context,
-            hold,
-        } = open_surface(event_loop, &window)?;
+        WindowRenderer::presenting(event_loop, window, Presentation::ordinary())
+    }
+
+    /// The same, for a `window` made for `presentation`.
+    pub(crate) fn presenting(
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        presentation: Presentation,
+    ) -> Result<WindowRenderer, GfxError> {
+        let (surface, context) = open_surface(event_loop, &window, presentation)?;
         let capabilities = surface.get_capabilities(&context.adapter);
         // An sRGB format, so blending happens in linear light as it does
         // offscreen; the first format otherwise.
@@ -181,7 +239,7 @@ impl WindowRenderer {
             .or_else(|| capabilities.formats.first().copied())
             .ok_or_else(|| GfxError::Surface("the surface offers no texture format".to_string()))?;
         let size = window.inner_size();
-        let buffers = Buffers::new(hold, (size.width, size.height));
+        let buffers = Buffers::new(presentation.composition, (size.width, size.height));
         let configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -234,16 +292,16 @@ impl WindowRenderer {
 
     /// The size a frame is drawn at, in device pixels: the window's (at least
     /// 1 x 1). The surface's buffers can be larger for a moment
-    /// ([`WindowRenderer::holds_buffers`]).
+    /// ([`WindowRenderer::has_roomy_buffers`]).
     pub fn size(&self) -> PhysicalSize<u32> {
         PhysicalSize::new(self.buffers.window.0, self.buffers.window.1)
     }
 
-    /// Whether the surface's buffers keep their size while the window
-    /// shrinks, instead of following it (the module's "A window that shrinks,
-    /// on Windows").
-    pub(crate) fn holds_buffers(&self) -> bool {
-        self.buffers.hold
+    /// Whether the surface's buffers are larger than the window while it is
+    /// resized, instead of its size (the module's "A window being resized, on
+    /// Windows").
+    pub(crate) fn has_roomy_buffers(&self) -> bool {
+        self.buffers.roomy
     }
 
     /// When to call [`WindowRenderer::fit`], while the surface's buffers are
@@ -282,8 +340,15 @@ impl WindowRenderer {
     /// Follows the window to a new size in device pixels (`Resized`, and the
     /// new size a `ScaleFactorChanged` brings). Does not draw.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        let room = if self.buffers.roomy {
+            self.window
+                .current_monitor()
+                .map_or((0, 0), |monitor| monitor.size().into())
+        } else {
+            (0, 0)
+        };
         self.buffers
-            .follow((size.width, size.height), Instant::now());
+            .follow((size.width, size.height), room, Instant::now());
         self.configure();
     }
 
@@ -363,47 +428,22 @@ impl WindowRenderer {
     }
 }
 
-/// A surface on a window, a device that presents to it, and whether its
-/// buffers may be larger than the window.
-struct Opened {
-    surface: wgpu::Surface<'static>,
-    context: GpuContext,
-    hold: bool,
-}
-
-/// Opens `window`'s surface on the first graphics API that has an adapter
-/// for it ([`backends_to_try`]); the last one's refusal when none has.
-fn open_surface(event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Result<Opened, GfxError> {
-    let backends = backends_to_try(cfg!(windows), wgpu::Backends::from_env());
-    let last = backends.len() - 1;
-    let mut refusal = GfxError::NoAdapter;
-    for (index, backends) in backends.into_iter().enumerate() {
-        match open_surface_on(event_loop, window, backends) {
-            // A software adapter is the answer only when nothing is left to
-            // try: every Windows has one for DirectX 12.
-            Ok(opened)
-                if index < last
-                    && opened.context.adapter.get_info().device_type == wgpu::DeviceType::Cpu => {}
-            Ok(opened) => return Ok(opened),
-            Err(error) => refusal = error,
-        }
-    }
-    Err(refusal)
-}
-
-fn open_surface_on(
+/// `window`'s surface, as `presentation` says, and a device that presents to
+/// it.
+fn open_surface(
     event_loop: &ActiveEventLoop,
     window: &Arc<Window>,
-    backends: wgpu::Backends,
-) -> Result<Opened, GfxError> {
+    presentation: Presentation,
+) -> Result<(wgpu::Surface<'static>, GpuContext), GfxError> {
     let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
         event_loop.owned_display_handle(),
     ));
-    descriptor.backends = backends;
+    descriptor.backends = presentation.backends;
     descriptor.flags = crate::gpu::instance_flags();
-    let presentation =
-        wgpu::Dx12SwapchainKind::from_env().unwrap_or(wgpu::Dx12SwapchainKind::DxgiFromVisual);
-    descriptor.backend_options.dx12.presentation_system = presentation;
+    if presentation.composition {
+        descriptor.backend_options.dx12.presentation_system =
+            wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
     let instance = wgpu::Instance::new(descriptor);
     let surface = instance
         .create_surface(window.clone())
@@ -415,14 +455,10 @@ fn open_surface_on(
         apply_limit_buckets: false,
     }))
     .map_err(|_| GfxError::NoAdapter)?;
-    let context = GpuContext::with_adapter(instance, adapter)?;
-    let hold = context.adapter.get_info().backend == wgpu::Backend::Dx12
-        && presentation == wgpu::Dx12SwapchainKind::DxgiFromVisual;
-    Ok(Opened {
-        surface,
-        context,
-        hold,
-    })
+    if !presentation.software && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return Err(GfxError::NoAdapter);
+    }
+    Ok((surface, GpuContext::with_adapter(instance, adapter)?))
 }
 
 /// How the surface's alpha is read: not at all where that is offered (a
@@ -441,38 +477,56 @@ fn alpha_mode(offered: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode 
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Buffers, alpha_mode, backends_to_try};
+    use super::{Buffers, Presentation, alpha_mode};
 
     const MS: Duration = Duration::from_millis(1);
+    const MONITOR: (u32, u32) = (2560, 1440);
 
-    /// F203: while a held window shrinks, the buffers cover every size the
-    /// window has had, on each axis by itself — the owner's two screenshots,
-    /// one axis and both — so a frame on screen before the window is smaller
-    /// leaves nothing uncovered.
+    /// F203: from the first step of a resize the buffers cover the monitor,
+    /// so neither a window that grows past its last frame nor one that
+    /// shrinks shows anything behind them — and they do not change size again
+    /// in the whole drag.
     #[test]
-    fn f203_held_buffers_do_not_shrink_with_the_window() {
+    fn f203_a_resize_gives_the_buffers_the_monitors_size() {
         let start = Instant::now();
-        let mut buffers = Buffers::new(true, (1204, 731));
-        buffers.follow((1204, 674), start);
-        assert_eq!((buffers.window, buffers.size), ((1204, 674), (1204, 731)));
-        buffers.follow((1081, 655), start + MS);
-        assert_eq!((buffers.window, buffers.size), ((1081, 655), (1204, 731)));
-        // One side grows past them while the other shrinks.
-        buffers.follow((1300, 500), start + MS * 2);
-        assert_eq!((buffers.window, buffers.size), ((1300, 500), (1300, 731)));
+        let mut buffers = Buffers::new(true, (500, 300));
+        assert_eq!(buffers.size, (500, 300));
+        for (step, window) in [(501, 300), (1276, 742), (285, 557), (2560, 8)]
+            .into_iter()
+            .enumerate()
+        {
+            buffers.follow(window, MONITOR, start + MS * step as u32);
+            assert_eq!((buffers.window, buffers.size), (window, MONITOR));
+        }
+    }
+
+    /// A window larger than its monitor, on one side or both, or on a monitor
+    /// the system does not name, still has buffers that cover every size it
+    /// had.
+    #[test]
+    fn f203_buffers_cover_a_window_larger_than_its_monitor() {
+        let start = Instant::now();
+        let mut buffers = Buffers::new(true, (500, 300));
+        buffers.follow((3000, 700), MONITOR, start);
+        assert_eq!(buffers.size, (3000, 1440));
+        buffers.follow((2000, 1500), MONITOR, start + MS);
+        assert_eq!(buffers.size, (3000, 1500));
+        let mut unnamed = Buffers::new(true, (500, 300));
+        unnamed.follow((400, 350), (0, 0), start);
+        assert_eq!(unnamed.size, (500, 350));
     }
 
     /// They are fitted once the size has been still long enough — counted
     /// from the LAST change, so not in the middle of a drag — and once.
     #[test]
-    fn f203_held_buffers_are_fitted_when_the_size_is_still() {
+    fn f203_buffers_are_fitted_when_the_size_is_still() {
         let start = Instant::now();
         let mut buffers = Buffers::new(true, (800, 600));
         assert_eq!(buffers.fit_at(), None);
-        buffers.follow((700, 500), start);
+        buffers.follow((700, 500), MONITOR, start);
         let later = start + Buffers::FIT_AFTER - MS;
         assert!(!buffers.fit(later));
-        buffers.follow((600, 400), later);
+        buffers.follow((600, 400), MONITOR, later);
         assert!(!buffers.fit(start + Buffers::FIT_AFTER));
         assert_eq!(buffers.fit_at(), Some(later + Buffers::FIT_AFTER));
         assert!(buffers.fit(later + Buffers::FIT_AFTER));
@@ -481,52 +535,59 @@ mod tests {
         assert!(!buffers.fit(later + Buffers::FIT_AFTER * 2));
     }
 
-    /// Growing waits for nothing: a window back at its buffers' size, or past
-    /// it, has none to fit.
+    /// The same size told again (the system does, when a window is shown) is
+    /// no resize, and a minimised window (0 x 0 on Windows) keeps 1 x 1.
     #[test]
-    fn f203_growing_is_followed_at_once() {
-        let start = Instant::now();
+    fn f203_no_room_without_a_resize_or_for_a_minimised_window() {
+        let now = Instant::now();
         let mut buffers = Buffers::new(true, (800, 600));
-        buffers.follow((900, 700), start);
-        assert_eq!((buffers.size, buffers.fit_at()), ((900, 700), None));
-        buffers.follow((850, 700), start);
-        assert!(buffers.fit_at().is_some());
-        buffers.follow((900, 700), start + MS);
-        assert_eq!((buffers.size, buffers.fit_at()), ((900, 700), None));
-    }
-
-    /// A minimised window (0 x 0 on Windows) keeps 1 x 1 and holds nothing.
-    #[test]
-    fn f203_a_minimised_window_holds_nothing() {
-        let mut buffers = Buffers::new(true, (800, 600));
-        buffers.follow((0, 0), Instant::now());
+        buffers.follow((800, 600), MONITOR, now);
+        assert_eq!((buffers.size, buffers.fit_at()), ((800, 600), None));
+        buffers.follow((0, 0), MONITOR, now);
         assert_eq!((buffers.window, buffers.size), ((1, 1), (1, 1)));
         assert_eq!(buffers.fit_at(), None);
     }
 
-    /// Where the buffers must have the window's size, they follow it.
+    /// Where the buffers must have the window's size, they do.
     #[test]
-    fn f203_buffers_not_held_follow_the_window() {
+    fn f203_buffers_without_room_follow_the_window() {
         let mut buffers = Buffers::new(false, (800, 600));
-        buffers.follow((700, 650), Instant::now());
+        buffers.follow((700, 650), MONITOR, Instant::now());
         assert_eq!((buffers.window, buffers.size), ((700, 650), (700, 650)));
         assert_eq!(buffers.fit_at(), None);
     }
 
+    /// F203: on Windows a window without the system's bitmap comes first, on
+    /// DirectX 12 with a GPU, and an ordinary window second; asking for
+    /// another API, or for frames on the window itself, leaves only that.
     #[test]
-    fn windows_tries_directx_12_first_and_wgpu_backend_overrides() {
+    fn f203_windows_tries_composition_first() {
         use wgpu::Backends;
+        let composed = Presentation {
+            backends: Backends::DX12,
+            composition: true,
+            software: false,
+        };
+        let ordinary = |backends| Presentation {
+            backends,
+            composition: false,
+            software: true,
+        };
+        let choices = Presentation::choices;
         assert_eq!(
-            backends_to_try(true, None),
-            vec![Backends::DX12, Backends::all()]
+            choices(true, None, false),
+            vec![composed, ordinary(Backends::all())]
         );
-        assert_eq!(backends_to_try(false, None), vec![Backends::all()]);
-        for windows in [true, false] {
-            assert_eq!(
-                backends_to_try(windows, Some(Backends::VULKAN)),
-                vec![Backends::VULKAN]
-            );
-        }
+        assert_eq!(
+            choices(true, Some(Backends::DX12), false),
+            vec![composed, ordinary(Backends::DX12)]
+        );
+        assert_eq!(choices(true, None, true), vec![ordinary(Backends::all())]);
+        assert_eq!(
+            choices(true, Some(Backends::VULKAN), false),
+            vec![ordinary(Backends::VULKAN)]
+        );
+        assert_eq!(choices(false, None, false), vec![ordinary(Backends::all())]);
     }
 
     #[test]

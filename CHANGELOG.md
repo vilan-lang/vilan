@@ -26,7 +26,7 @@ written down.
 ## Unreleased
 
 <!-- family: fix -->
-**Shrinking a `std::gfx` or `std::ui` window on Windows uncovers its own background, not a black bar or the desktop (F203).** The frame at the new size could be on screen before the window was: growing, the window clipped it and nothing showed; shrinking, it left a strip nothing had drawn. On Windows the drawing buffers now keep their size while the window shrinks, with the window's background around the frame, and are fitted a quarter of a second after the size was last changed. For that a window on Windows uses DirectX 12 (through DirectComposition) where it used Vulkan; Vulkan is the fallback, and `WGPU_BACKEND` still chooses. `VILAN_GFX_REPORT=1` says which of the two the buffers do.
+**Resizing a `std::gfx` or `std::ui` window on Windows shows no black bar and no desktop, and the edge keeps up with the pointer (F203).** Shrinking showed a bitmap the system keeps behind every window, black because nothing paints it, and the system held the window's outline back for it. The window is now made without that bitmap, and while it is resized its drawing buffers are as large as the monitor, with the window's background around the frame, so a window that grows past its last frame shows its own background. They are fitted a second after the size was last changed. For that a window on Windows uses DirectX 12 (through DirectComposition) where it used Vulkan; without a GPU for it the window is made as before, and `WGPU_BACKEND` still chooses. `VILAN_GFX_REPORT=1` says which of the two a window has.
 
 ---
 
