@@ -170,6 +170,7 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "std",
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
 ] }
 
 # The window example closes ITSELF through the X server, with the same

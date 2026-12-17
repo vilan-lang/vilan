@@ -27,6 +27,12 @@
 //!   out and drawn at the window's size in their top left corner, with the
 //!   background around it, and the system cuts them to the window. They are
 //!   fitted once the size has been still for [`Buffers::FIT_AFTER`].
+//! - Until a step's frame is on the screen the next step must not begin: the
+//!   system can otherwise show the window at its new place with nothing in it
+//!   at all, the backdrop included, which was seen as the desktop flashing
+//!   through a window dragged by its top left corner. So a step ends by
+//!   waiting for the screen ([`WindowRenderer::wait_for_the_screen`]), which
+//!   also leaves fewer steps with a late frame.
 //! - A frame in such a window stays until the next one, so when the system
 //!   asks for a repaint (it does after each change of size) there is nothing
 //!   to draw ([`WindowRenderer::keeps_its_frame`], F191).
@@ -410,6 +416,17 @@ impl WindowRenderer {
     /// system's request for a repaint is taken at its word.
     pub(crate) fn keeps_its_frame(&self) -> bool {
         self.buffers.roomy && self.frame_is_current
+    }
+
+    /// Waits until the last frame is on the screen, at most one refresh of
+    /// the display: what ends each step of a resize (the module's "A window
+    /// being resized, on Windows"). Returns at once for every other window,
+    /// and when that frame is not the window's as it is now.
+    pub(crate) fn wait_for_the_screen(&self) {
+        #[cfg(windows)]
+        if self.keeps_its_frame() {
+            crate::composition::wait_for_the_screen();
+        }
     }
 
     /// Gives the surface buffers of [`Buffers`]' size, when they differ;

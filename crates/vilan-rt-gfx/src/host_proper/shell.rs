@@ -637,6 +637,9 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
                     ),
                 );
                 self.turn_now(event_loop);
+                if let Some(renderer) = self.renderers.get(&id) {
+                    renderer.wait_for_the_screen();
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(renderer) = self.renderers.get(&id) {

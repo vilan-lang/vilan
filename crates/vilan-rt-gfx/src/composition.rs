@@ -20,6 +20,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD,
     DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::core::{IUnknown, Interface};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -149,6 +150,14 @@ impl Composition {
         // SAFETY: a call without arguments on the device this tree holds.
         unsafe { self.device.Commit() }.map_err(failed("showing the tree"))
     }
+}
+
+/// Returns when the system has next put the screen together, with the frames
+/// presented by now: at most one refresh of the display.
+pub(crate) fn wait_for_the_screen() {
+    // SAFETY: a call without arguments. It fails only where the system does
+    // not compose the screen, and then there is nothing to wait for.
+    let _ = unsafe { DwmFlush() };
 }
 
 fn surface_on(
