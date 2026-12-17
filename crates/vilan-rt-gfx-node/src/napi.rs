@@ -41,6 +41,17 @@
 //! nobody handles, a throw in a `nextTick`) goes to node's uncaught path,
 //! which the loader points here for the duration ([`enter_episode`]).
 //!
+//! # Safety of the calls
+//!
+//! Every `unsafe { (api().napi_*)(..) }` here rests on one invariant, stated
+//! once rather than at each of some seventy calls: the pointer is node's own
+//! function of that name, resolved at load with the signature N-API's header
+//! gives it ([`Api`]); it is called on the main thread, with the environment
+//! node handed [`register`], on values made in a handle scope still open, and
+//! with out-pointers to locals of the declared type. A call with more to it
+//! (memory node hands over, a value cast back from an external, a finalizer)
+//! carries its own `SAFETY:` comment.
+//!
 //! # References are released later
 //!
 //! A [`Function`]'s reference is released by the NEXT call into this module

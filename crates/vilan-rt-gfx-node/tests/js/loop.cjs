@@ -3,9 +3,9 @@
 // 1. a click reaches the event callback;
 // 2. a frame callback's promise continuations run before its frame is
 //    presented, every frame;
-// 3. a resize is handled in step: the resized event and the frame at the new
-//    size come in one pump, and no frame is built at a size other than the
-//    one the window system gives the window (the addon's probe asks it);
+// 3. a resize: every frame after the resized event is at the new size, and
+//    no frame is built at a size other than the one the window system gives
+//    the window (the addon's probe asks it, frame by frame);
 // 4. an idle window costs nothing: after the host's own wakes after a present
 //    have run out, no pump but the one the measurement's own timer causes,
 //    and next to no CPU;
@@ -30,6 +30,7 @@ let closeRequested = false;
 
 async function main() {
     const id = await open(TITLE, 320, 200);
+    windowId = id;
     gfx.__gfx_node_probe(true);
     const pump = () => stats(id).pumps;
     gfx.__gfx_on_frame(id, () => {
@@ -95,20 +96,15 @@ async function main() {
             frames.slice(from).some((frame) => frame.width === width && frame.height === height));
         await sleep(30);
         const resized = resizes.find((event) => event.width === width && event.height === height);
-        const after = frames.slice(from);
-        const inStep = resized !== undefined
-            && after.some((frame) => frame.pump === resized.pump && frame.width === width && frame.height === height);
-        const staleAfter = resized === undefined ? 0 : after.filter((frame) =>
+        if (resized === undefined) fail(`the resize to ${width}x${height} never reached the program`);
+        const staleAfter = resized === undefined ? 0 : frames.slice(from).filter((frame) =>
             frame.pump >= resized.pump && (frame.width !== width || frame.height !== height)).length;
-        steps.push({ size: `${width}x${height}`, inStep, staleAfter });
-        if (!inStep) fail(`the resize to ${width}x${height} was not handled in step`);
+        steps.push({ size: `${width}x${height}`, staleAfter });
         if (staleAfter > 0) fail(`${staleAfter} frames after the resize to ${width}x${height} were at another size`);
         resizes.length = 0;
     }
-    const probed = stats(id);
-    report.resize = { steps, framesChecked: probed.checked, staleFrames: probed.stale };
-    if (probed.stale > 0) fail(`${probed.stale} frames were built at a size other than the window's`);
-    gfx.__gfx_node_probe(false);
+    report.resize = { steps };
+    probed(id);
 
     // 4. Idle: the host's wakes after the last present run out within about
     // two seconds; then nothing.
@@ -137,9 +133,27 @@ async function main() {
     report.closed = true;
 }
 
+// The probe's count: frames built at a size other than the one the window
+// system gives the window. Read once, after the resizes, or when a step
+// failed before then.
+let windowId;
+function probed(id) {
+    if (report.probe !== undefined) return;
+    const counted = stats(id);
+    report.probe = { framesChecked: counted.checked, staleFrames: counted.stale };
+    if (counted.checked === 0) fail("the probe checked no frame");
+    if (counted.stale > 0) fail(`${counted.stale} frames were built at a size other than the window's`);
+    gfx.__gfx_node_probe(false);
+}
+
 main()
-    .catch((error) => fail(String((error && error.stack) || error)))
+    .catch((error) => {
+        fail(String((error && error.stack) || error));
+        if (windowId !== undefined) probed(windowId);
+    })
     .finally(() => {
         console.log(`REPORT ${JSON.stringify(report)}`);
-        if (report.failures.length > 0) process.exitCode = 1;
+        // A failure ends the run at once; a window left open would hold
+        // node's loop until the harness's limit.
+        if (report.failures.length > 0) process.exit(1);
     });

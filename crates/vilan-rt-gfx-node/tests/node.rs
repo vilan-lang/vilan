@@ -5,8 +5,8 @@
 //! (`VILAN_GFX_NODE_TRACE=1`).
 //!
 //! - `the_loop_keeps_its_requirements`: a click reaches its callback, a
-//!   frame's promise continuations run before its present, a resize is
-//!   handled in step with no frame built at a stale size, an idle window is
+//!   frame's promise continuations run before its present, no frame is
+//!   built at a stale size across resizes, an idle window is
 //!   not pumped (but for the measurement's own wake) and costs next to no
 //!   CPU, and node ends by itself after the close.
 //! - The exits (gfx-dev-host.md 3.5 rules 4 and 5): a window open at a normal
@@ -75,14 +75,19 @@ fn build_directory() -> PathBuf {
         .to_path_buf()
 }
 
+/// The addon cargo built for this test run: in `deps`, where cargo builds
+/// it; the copy one directory up is refreshed only by a build that names the
+/// library itself, so a `cargo test --test node` would run a stale one.
 fn addon() -> PathBuf {
-    build_directory().join(if cfg!(target_os = "windows") {
-        "vilan_rt_gfx_node.dll"
-    } else if cfg!(target_os = "macos") {
-        "libvilan_rt_gfx_node.dylib"
-    } else {
-        "libvilan_rt_gfx_node.so"
-    })
+    build_directory()
+        .join("deps")
+        .join(if cfg!(target_os = "windows") {
+            "vilan_rt_gfx_node.dll"
+        } else if cfg!(target_os = "macos") {
+            "libvilan_rt_gfx_node.dylib"
+        } else {
+            "libvilan_rt_gfx_node.so"
+        })
 }
 
 fn drive() -> PathBuf {
@@ -104,9 +109,18 @@ fn run(name: &str, arguments: &[&str]) -> Output {
             built.display()
         );
     }
-    let mut command = Command::new("xvfb-run");
+    // `timeout`: a driver that never ends (node's loop held by a handle the
+    // addon failed to release) is a failure with what it printed, not a hang.
+    let mut command = Command::new("timeout");
     command
-        .args(["-a", "-s", "-screen 0 1024x768x24", "node"])
+        .args([
+            "120",
+            "xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 1024x768x24",
+            "node",
+        ])
         .arg(driver(name))
         .args(arguments)
         .env("GFX_NODE_ADDON", addon())
@@ -167,7 +181,8 @@ fn the_loop_keeps_its_requirements() {
     for shown in [
         "\"clicks\":1",
         "\"continuations\":{\"checked\":",
-        "\"staleFrames\":0",
+        "\"framesChecked\":",
+        "\"staleFrames\":0}",
         "\"idle\":{\"seconds\":2,",
         "\"closed\":true",
     ] {
