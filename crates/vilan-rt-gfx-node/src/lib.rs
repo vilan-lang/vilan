@@ -2,10 +2,12 @@
 //! the GPU crate's host proper (`vilan_rt_gfx::host_proper`) as a node addon.
 //!
 //! - `exports.rs`: one export per `__gfx_*` extern of `vilan/std/src/gfx.vl`,
-//!   under its own name, and the few the loader uses.
+//!   under its own name, and the few the loader uses; `ui.rs`: the bodies of
+//!   the exports of `std::ui`'s `__ui_*` externs (slice S3).
 //! - `driver.rs`: the program's side of the host proper's contract, supplied
 //!   by node, and the driver that pumps the window system from node's loop
 //!   (design B, and the five rules of the paper's section 3.5).
+//! - `pacing.rs`: when an animation's next frame is begun (rule 1).
 //! - `napi.rs` and `uv.rs`: the binding to node, the only two modules that
 //!   allow `unsafe`.
 //! - `loader.cjs` (beside this crate's manifest): what a program loads the
@@ -16,6 +18,8 @@
 mod driver;
 mod exports;
 mod napi;
+mod pacing;
+mod ui;
 mod uv;
 
 /// What node calls when it loads the addon.

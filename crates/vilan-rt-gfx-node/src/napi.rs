@@ -198,6 +198,7 @@ node_functions! {
     fn uv_prepare_init(event_loop: RawLoop, handle: RawHandle) -> i32;
     fn uv_prepare_start(handle: RawHandle, callback: HandleCallback) -> i32;
     fn uv_prepare_stop(handle: RawHandle) -> i32;
+    fn uv_update_time(event_loop: RawLoop) -> ();
     fn uv_timer_init(event_loop: RawLoop, handle: RawHandle) -> i32;
     fn uv_timer_start(handle: RawHandle, callback: HandleCallback, timeout: u64, repeat: u64) -> i32;
     fn uv_timer_stop(handle: RawHandle) -> i32;
@@ -320,6 +321,8 @@ thread_local! {
     static FAILURE: Cell<RawRef> = const { Cell::new(null_mut()) };
     /// `process.exit(code)` asked for inside an episode: the code, kept.
     static EXIT: Cell<Option<Option<f64>>> = const { Cell::new(None) };
+    /// An export was called since [`take_called`] last answered.
+    static CALLED: Cell<bool> = const { Cell::new(false) };
     /// The exports, as the table (`exports.rs`) gave them at load.
     static EXPORTS: Cell<&'static [Export]> = const { Cell::new(&[]) };
 }
@@ -345,6 +348,11 @@ fn env() -> RawEnv {
 /// Whether node can be called: loaded, and not torn down.
 pub(crate) fn alive() -> bool {
     ALIVE.with(Cell::get)
+}
+
+/// Whether an export was called since the last time this answered.
+pub(crate) fn take_called() -> bool {
+    CALLED.with(|called| called.replace(false))
 }
 
 /// node is going: nothing calls it again. References still held are leaked.
@@ -580,6 +588,7 @@ fn scoped<R>(body: impl FnOnce() -> R) -> R {
 /// The one C function behind every export: reads its index, runs it, and
 /// turns what it answered (or how it failed) into JavaScript's terms.
 unsafe extern "C" fn trampoline(raw_env: RawEnv, info: RawInfo) -> RawValue {
+    CALLED.with(|called| called.set(true));
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         release_dropped();
         let mut count = MAXIMUM_ARGUMENTS;

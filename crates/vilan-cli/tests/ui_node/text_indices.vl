@@ -1,0 +1,147 @@
+// Text indices across the dev host's boundary (gfx-dev-host.md S3): a text area
+// holding text outside the Basic Multilingual Plane, combining marks and
+// right-to-left text, driven with `deliver` and no window. Every caret and
+// selection index the kit reads from the tree (a press, a double click, the
+// arrow keys by grapheme and by word, Home and End, Up and Down) is printed with
+// the text it selects, so `ui_node.rs` holds the dev host's answers to the
+// native host's, line for line.
+//
+//   --font <ttf>   the font every line is shaped with
+
+import std::fs::read_bytes;
+import std::gfx::{
+	Button,
+	Event,
+	FontFamily,
+	KeyName,
+	KeyPress,
+	Modifiers,
+	Point,
+	Pointer,
+	Size,
+	dp,
+	register_font,
+};
+import std::io::print;
+import std::process::{ args, exit };
+import std::range::Range;
+import std::reactive::{ Signal, SignalCell };
+import std::ui::kit::text_area;
+import std::ui::{ column, deliver, layout, style };
+
+fun main() {
+	let arguments = args();
+	mut font = "";
+	for index in Range::new(1, arguments.len().as_i32()) {
+		if arguments[(index - 1).as_usize()] == "--font" {
+			font = match register_font(read_bytes(arguments[index.as_usize()])) {
+				Ok(let families) => families[0],
+				Err(let reason) => {
+					print(i"font: {reason}");
+					exit(2);
+					""
+				},
+			};
+		}
+	}
+	// Three lines: a character of two UTF-16 units between two of one; an "e"
+	// with a combining acute and Hebrew words between Latin ones; mathematical
+	// letters outside the plane beside Hebrew and digits.
+	let value: SignalCell<str> = Signal::new("a\u{1F600}b c\ne\u{301}x \u{5E9}\u{5DC}\u{5D5}\u{5DD} \u{5E2}\u{5D5}\u{5DC}\u{5DD} y\n\u{1D4B3}\u{1D4B4} \u{5D0}\u{5D1}12 z");
+	let area = text_area(value).width(dp(300)).height(dp(120));
+	let root = <column style(style().font(FontFamily::Named(font))) padding(dp(10))>{area}</column>;
+	let size = Size::new(dp(400), dp(200));
+	layout(root, size, 1.0);
+	let none = Modifiers { shift = false, control = false, alt = false, meta = false };
+	let shift = Modifiers { shift = true, control = false, alt = false, meta = false };
+	let control = Modifiers { shift = false, control = true, alt = false, meta = false };
+	let report = |what: str| {
+		layout(root, size, 1.0);
+		let now = area.selection();
+		let (from, to) = if now.anchor < now.caret {
+			(now.anchor, now.caret)
+		} else {
+			(now.caret, now.anchor)
+		};
+		print(i"{what}: caret={now.caret} anchor={now.anchor} selected=\"{value.get().substring(from, to)}\"");
+	};
+	let bounds = area.element().bounds();
+	// A point `across` dp into the area's text and on visual line `line` (the
+	// test font's lines are 21 dp apart, the area's padding about 4).
+	let at = |across: f64, line: f64| Point::new(
+		bounds.x + dp(4.0 + across),
+		bounds.y + dp(14.0 + 21.0 * line),
+	);
+	let press = |point: Point| {
+		deliver(root, Event::PointerMoved(point));
+		deliver(root, Event::PointerPressed(Pointer {
+			position = point,
+			button = Button::Left,
+			modifiers = none,
+		}));
+		deliver(root, Event::PointerReleased(Pointer {
+			position = point,
+			button = Button::Left,
+			modifiers = none,
+		}));
+	};
+	let key = |name: KeyName, modifiers: Modifiers| {
+		deliver(root, Event::KeyPressed(KeyPress { key = name, repeat = false, modifiers }));
+	};
+
+	// 1. Presses along each line: the index under the point.
+	for line in Range::new(0, 3) {
+		for step in Range::new(0, 14) {
+			press(at(step.as_f64() * 10.0, line.as_f64()));
+			report(i"press line {line} at {step}");
+		}
+	}
+
+	// 2. From the start, by grapheme and by word, extending with Shift.
+	key(KeyName::Home, control);
+	report("start");
+	for step in Range::new(0, 4) {
+		key(KeyName::Right, none);
+		report(i"right {step}");
+	}
+	for step in Range::new(0, 4) {
+		key(KeyName::Right, shift);
+		report(i"shift right {step}");
+	}
+	for step in Range::new(0, 6) {
+		key(KeyName::Right, control);
+		report(i"word right {step}");
+	}
+	for step in Range::new(0, 3) {
+		key(KeyName::Left, control);
+		report(i"word left {step}");
+	}
+
+	// 3. Lines: Home and End, then Down and Up keeping the goal column.
+	key(KeyName::End, none);
+	report("end");
+	key(KeyName::Home, none);
+	report("home");
+	key(KeyName::Down, none);
+	report("down");
+	key(KeyName::Right, none);
+	key(KeyName::Right, none);
+	report("two right");
+	key(KeyName::Up, none);
+	report("up");
+	key(KeyName::Down, shift);
+	key(KeyName::Down, shift);
+	report("shift down twice");
+	key(KeyName::End, shift);
+	report("shift end");
+
+	// 4. A double click selects the word under the point, on each line.
+	for line in Range::new(0, 3) {
+		let point = at(50.0, line.as_f64());
+		press(point);
+		press(point);
+		report(i"double click line {line}");
+	}
+}
+
+main();

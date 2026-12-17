@@ -1363,12 +1363,13 @@ pub(crate) fn native_only_extern(symbol: &str) -> Option<NativeOnly> {
         .map(|(_, native_only)| *native_only)
 }
 
-/// gfx-dev-host.md S2: the module a JavaScript build imports `std::gfx`'s
-/// `__gfx_*` externs from, when `VILAN_INTERNAL_GFX_ADDON` names one (a URL
-/// or path an ES module `import` accepts) — in place of the native-only
-/// refusal. INTERNAL and undocumented: only the dev host's own end-to-end
-/// test (`crates/vilan-cli/tests/gfx_node.rs`) sets it, to run the gfx
-/// example under node through the addon before the compiler emits for it
+/// gfx-dev-host.md S2 and S3: the module a JavaScript build imports
+/// `std::gfx`'s `__gfx_*` and `std::ui`'s `__ui_*` externs from, when
+/// `VILAN_INTERNAL_GFX_ADDON` names one (a URL or path an ES module `import`
+/// accepts) — in place of the native-only refusal. INTERNAL and
+/// undocumented: only the dev host's own end-to-end tests
+/// (`crates/vilan-cli/tests/gfx_node.rs`, `ui_node.rs`) set it, to run the
+/// examples under node through the addon before the compiler emits for it
 /// (slice S4, which replaces this). Unset, nothing changes: every message
 /// and every byte of output is as before.
 fn gfx_addon_module() -> Option<&'static str> {
@@ -12750,7 +12751,7 @@ impl<'src> Transformer<'src> {
                 // lives in the helper table (glue for shapes the extern binding
                 // forms can't express — option-object arguments, `??`
                 // flattening, global property reads).
-                if symbol.starts_with("__gfx_")
+                if (symbol.starts_with("__gfx_") || symbol.starts_with("__ui_"))
                     && let Some(addon) = gfx_addon_module()
                 {
                     self.used_imports

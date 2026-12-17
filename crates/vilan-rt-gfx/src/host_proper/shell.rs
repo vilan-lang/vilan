@@ -117,6 +117,9 @@ pub struct Shell<'program> {
     /// Each open window's accessibility adapter, by the program's id.
     access: HashMap<u32, WindowAccess>,
     started: bool,
+    /// The loop is asked to exit when the handler is done; not a
+    /// [`Shell::pumped`]'s.
+    exits: bool,
     /// Something was queued for the program, or it was woken, since its last
     /// turn.
     owes_a_turn: bool,
@@ -203,6 +206,22 @@ pub(crate) fn deadline_reached(deadline: Option<Instant>, now: Instant) -> bool 
 }
 
 impl<'program> Shell<'program> {
+    /// The handler for a driver that pumps `event_loop` itself, and may give
+    /// it another handler after this one (a second host, whose process lives
+    /// on when its last window closes). The loop is never asked to exit:
+    /// `winit`'s X11 and Wayland loops, once asked, end every later pump at
+    /// once. The driver reads [`Shell::finished`] instead. The first turn is
+    /// owed from the start, since a loop says `resumed` to its first handler
+    /// only.
+    pub fn pumped(event_loop: &EventLoop<HostWake>, program: &'program dyn Program) -> Self {
+        Shell {
+            exits: false,
+            started: true,
+            owes_a_turn: true,
+            ..Shell::new(event_loop, program)
+        }
+    }
+
     /// The handler for `event_loop`, turning `program`. Sets the loop to
     /// wait for events: an idle loop sleeps.
     pub fn new(event_loop: &EventLoop<HostWake>, program: &'program dyn Program) -> Self {
@@ -215,6 +234,7 @@ impl<'program> Shell<'program> {
             renderers: HashMap::new(),
             ids: HashMap::new(),
             started: false,
+            exits: true,
             owes_a_turn: false,
             deadline: None,
             drain: PresentDrain::default(),
@@ -225,7 +245,8 @@ impl<'program> Shell<'program> {
     }
 
     /// Whether the program finished, or failed: the loop has been asked to
-    /// exit, and a driver feeds it nothing more.
+    /// exit (but not a [`Shell::pumped`]'s), and a driver feeds the handler
+    /// nothing more.
     pub fn finished(&self) -> bool {
         self.finished
     }
@@ -264,8 +285,7 @@ impl<'program> Shell<'program> {
             match catch_unwind(AssertUnwindSafe(|| program.turn())) {
                 Err(payload) => return self.fail(event_loop, payload),
                 Ok(Turn::Finished) => {
-                    self.finished = true;
-                    event_loop.exit();
+                    self.finish_loop(event_loop);
                     return;
                 }
                 Ok(Turn::Idle { deadline }) => self.deadline = deadline,
@@ -295,8 +315,15 @@ impl<'program> Shell<'program> {
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, payload: Box<dyn Any + Send>) {
         self.failure = Some(payload);
+        self.finish_loop(event_loop);
+    }
+
+    /// The handler is done, and the loop with it unless a driver pumps it.
+    fn finish_loop(&mut self, event_loop: &ActiveEventLoop) {
         self.finished = true;
-        event_loop.exit();
+        if self.exits {
+            event_loop.exit();
+        }
     }
 
     /// The host's half of a turn: windows made, windows closed, frames

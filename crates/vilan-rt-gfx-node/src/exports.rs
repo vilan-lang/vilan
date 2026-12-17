@@ -1,6 +1,7 @@
 //! The exports: one per `__gfx_*` extern `vilan/std/src/gfx.vl` declares,
-//! under the extern's own name, each the marshalling and one call into the
-//! host proper (gfx-dev-host.md 3.3); then the few the loader uses
+//! and one per `__ui_*` extern of `std::ui` (their bodies in `ui.rs`), under
+//! the extern's own name, each the marshalling and one call into the host
+//! proper (gfx-dev-host.md 3.3); then the few the loader uses
 //! (`__gfx_node_*`).
 //!
 //! The values cross as a program built by the JavaScript backend holds them:
@@ -9,10 +10,10 @@
 //! (copied both ways), a list as an array, `Result` as `[0, value]` or
 //! `[1, error]`, `Option` as `[0, value]` or `[1]`, a closure as a function
 //! (kept by reference until the host drops it: when it is replaced, or its
-//! window closes), and the four host values std declares as
+//! window closes), and the five host values std declares as
 //! `external struct` as externals whose finalizer drops them. No `__gfx_*`
-//! extern carries a text index, so no index is converted here; `std::ui`'s
-//! text editing does (S3).
+//! extern carries a text index; `std::ui`'s text editing does, and `ui.rs`
+//! says why those cross unconverted.
 //!
 //! The two async externs answer a promise: `__gfx_open`'s is resolved by the
 //! window's answer in a later turn, `__gfx_clipboard_text`'s by the
@@ -25,6 +26,7 @@ use vilan_rt_gfx::{Image, Path, TextLayout};
 
 use crate::driver;
 use crate::napi::{self, Arguments, Export, HostValue, Out, TypeTag, tag};
+use crate::ui;
 
 impl HostValue for TextLayout {
     const NAME: &'static str = "TextLayout";
@@ -88,6 +90,67 @@ pub(crate) const EXPORTS: &[Export] = &[
     export("__gfx_clipboard_text", clipboard_text),
     export("__gfx_set_clipboard_text", set_clipboard_text),
     export("__gfx_use_memory_clipboard", use_memory_clipboard),
+    // `std::ui`'s, in `ui.vl`'s order and then its kit's (`ui.rs`).
+    export("__ui_node", ui::new_node),
+    export("__ui_set", ui::set),
+    export("__ui_set_length", ui::set_length),
+    export("__ui_style_group", ui::style_group),
+    export("__ui_style_layer", ui::style_layer),
+    export("__ui_style_end", ui::style_end),
+    export("__ui_style_number", ui::style_number),
+    export("__ui_style_color", ui::style_color),
+    export("__ui_style_corners", ui::style_corners),
+    export("__ui_style_border", ui::style_border),
+    export("__ui_style_shadow", ui::style_shadow),
+    export("__ui_style_font", ui::style_font),
+    export("__ui_append_text", ui::append_text),
+    export("__ui_set_run", ui::set_run),
+    export("__ui_set_label", ui::set_label),
+    export("__ui_set_texture", ui::set_texture),
+    export("__ui_set_icon", ui::set_icon),
+    export("__ui_add_child", ui::add_child),
+    export("__ui_insert_before", ui::insert_before),
+    export("__ui_remove", ui::remove),
+    export("__ui_set_items", ui::set_items),
+    export("__ui_accessibility", ui::accessibility),
+    export("__ui_scroll_into_view", ui::scroll_into_view),
+    export("__ui_set_focusable", ui::set_focusable),
+    export("__ui_on", ui::on),
+    export("__ui_stop", ui::stop),
+    export("__ui_focus", ui::focus),
+    export("__ui_interaction", ui::interaction),
+    export("__ui_click_count", ui::click_count),
+    export("__ui_release_pointer", ui::release_pointer),
+    export("__ui_timer", ui::timer),
+    export("__ui_cancel_timer", ui::cancel_timer),
+    export("__ui_window_focused", ui::window_focused),
+    export("__ui_advance_clock", ui::advance_clock),
+    export("__ui_timer_count", ui::timer_count),
+    export("__ui_resized", ui::resized),
+    export("__ui_set_offset", ui::set_offset),
+    export("__ui_offset", ui::offset),
+    export("__ui_on_offset", ui::on_offset),
+    export("__ui_layout", ui::layout),
+    export("__ui_paint", ui::paint),
+    export("__ui_mount", ui::mount),
+    export("__ui_frame_number", ui::frame_number),
+    export("__ui_deliver", ui::deliver),
+    export("__ui_node_number", ui::node_number),
+    export("__ui_outline", ui::outline),
+    export("__ui_outline_number", ui::outline_number),
+    export("__ui_outline_text", ui::outline_text),
+    export("__ui_text_edit", ui::text_edit),
+    export("__ui_text_edit_look", ui::text_edit_look),
+    export("__ui_text_multiline", ui::text_multiline),
+    export("__ui_text_index_at", ui::text_index_at),
+    export("__ui_text_word", ui::text_word),
+    export("__ui_text_step", ui::text_step),
+    export("__ui_text_line_end", ui::text_line_end),
+    export("__ui_text_vertical", ui::text_vertical),
+    export("__ui_text_caret_number", ui::text_caret_number),
+    export("__ui_text_caret_shown", ui::text_caret_shown),
+    export("__ui_text_past_edge", ui::text_past_edge),
+    export("__ui_removed", ui::removed),
     // The loader's (`loader.cjs`), not std's.
     export("__gfx_node_attach", node_attach),
     export("__gfx_node_fail", node_fail),
@@ -574,28 +637,62 @@ fn node_stats(arguments: &Arguments) -> Out {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::EXPORTS;
 
-    /// Every `__gfx_*` extern std declares is exported under its name, and
-    /// nothing else of that prefix is.
+    /// The `__gfx_*` and `__ui_*` externs declared anywhere in std's source.
+    fn declared_by_std() -> Vec<String> {
+        fn walk(directory: &Path, names: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory)
+                .expect("std's source")
+                .flatten()
+            {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, names);
+                } else if path.extension().is_some_and(|extension| extension == "vl") {
+                    let source = std::fs::read_to_string(&path).expect("a std module");
+                    names.extend(
+                        source
+                            .split("[extern(\"")
+                            .skip(1)
+                            .filter_map(|rest| rest.split('"').next())
+                            .filter(|name| name.starts_with("__gfx_") || name.starts_with("__ui_"))
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        let mut names = Vec::new();
+        walk(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vilan/std/src"),
+            &mut names,
+        );
+        names.sort_unstable();
+        names
+    }
+
+    /// Every `__gfx_*` and `__ui_*` extern std declares is exported under its
+    /// name, and nothing else of those prefixes is: both ways, so an extern
+    /// added to std without its export, or an export left behind by an
+    /// extern's removal, is red here.
     #[test]
-    fn every_gfx_extern_of_std_is_exported_and_no_other() {
-        let source = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../vilan/std/src/gfx.vl"
-        ))
-        .expect("std's gfx.vl");
-        let mut declared: Vec<&str> = source
-            .split("[extern(\"")
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .filter(|name| name.starts_with("__gfx_"))
-            .collect();
-        declared.sort_unstable();
-        let mut exported: Vec<&str> = EXPORTS
+    fn every_gfx_and_ui_extern_of_std_is_exported_and_no_other() {
+        let declared = declared_by_std();
+        assert!(
+            declared
+                .iter()
+                .filter(|name| name.starts_with("__ui_"))
+                .count()
+                >= 60,
+            "std's `__ui_*` externs were not found: {declared:?}"
+        );
+        let mut exported: Vec<String> = EXPORTS
             .iter()
             .map(|export| export.name)
             .filter(|name| !name.starts_with("__gfx_node_"))
+            .map(str::to_string)
             .collect();
         exported.sort_unstable();
         assert_eq!(exported, declared);

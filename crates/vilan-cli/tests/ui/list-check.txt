@@ -1,0 +1,10 @@
+first layout: offset=0 range=28901.5 rows=1000 clicked=-1:0 action=none first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+box viewport 0 42 480 598
+wheel 1: offset=48 range=28901.5 rows=1000 clicked=-1:0 action=none first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+wheel 2: offset=96 range=28901.5 rows=1000 clicked=-1:0 action=none first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+wheel 3: offset=144 range=28901.5 rows=1000 clicked=-1:0 action=none first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+click: offset=144 range=28901.5 rows=1000 clicked=15:1 action=none first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+key a: offset=144 range=28930.5 rows=1001 clicked=15:1 action=add first=[1000:0 0:0 1:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+key d: offset=144 range=28901.5 rows=1000 clicked=15:1 action=remove first=[0:0 1:0 2:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+key m: offset=144 range=28901.5 rows=1000 clicked=15:1 action=move first=[999:0 0:0 1:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]
+scrolled to the top: offset=0 range=28901.5 rows=1000 clicked=15:1 action=move first=[999:0 0:0 1:0] boxes=[0,42 480x29 0,71 480x30 0,101 480x29]

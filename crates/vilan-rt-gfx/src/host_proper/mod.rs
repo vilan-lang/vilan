@@ -587,6 +587,24 @@ pub fn window_presented(id: u32) -> u64 {
     with_window(id, |slot| slot.presented).unwrap_or(0)
 }
 
+/// Whether window `id`'s program has asked for a frame that has not begun
+/// yet: after a frame is presented, that the program asked for the next one
+/// while building it (an animation). No extern reads it: the node addon
+/// paces such frames by the display (gfx-dev-host.md 3.5, rule 1).
+pub fn window_frame_asked(id: u32) -> bool {
+    with_window(id, |slot| slot.redraw_asked).unwrap_or(false)
+}
+
+/// The refresh rate of the monitor window `id` is on, in millihertz, where
+/// the window system knows it; `None` before the window exists and once it
+/// is closed. No extern reads it: the node addon paces an animation's frames
+/// by it.
+pub fn window_refresh_millihertz(id: u32) -> Option<u32> {
+    // Asked of the window system with the state not borrowed.
+    let window = with_window(id, |slot| slot.window.clone()).flatten()?;
+    window.current_monitor()?.refresh_rate_millihertz()
+}
+
 /// `__gfx_window_set(id, which, a, b)` — changes an open window: its
 /// decorations (0), resizability (1), minimum (2) and maximum (3) size in dp,
 /// position in dp (4), no minimum (8) or maximum (9), minimised (10),
