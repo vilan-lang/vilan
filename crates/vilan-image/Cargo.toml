@@ -21,6 +21,13 @@ publish = false
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Named only to hold its VERSION. A native program's cargo project resolves this
+# crate's dependencies afresh, with no lockfile of ours, while a node program
+# carries the decoder compiled into the committed wasm blob. `zune-jpeg` 0.5.17
+# decodes one test picture a level apart from 0.5.15, so the two backends
+# disagreed from the day it was published (2026-12-17). Both must move together:
+# change this pin and rebuild the blob in one commit.
+zune-jpeg = { version = "=0.5.15", default-features = false }
 
 # The workspace clippy exception list (root Cargo.toml, backlog N21).
 [lints]
