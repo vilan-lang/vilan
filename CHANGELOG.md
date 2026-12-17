@@ -31,7 +31,7 @@ written down.
 ---
 
 <!-- family: fix -->
-**A native program decodes a JPEG to the same pixels as a node program again (B791).** The two use one decoder, but a native program's build took its newest version, and `zune-jpeg` 0.5.17 (2026-12-17) rounds some pixels one level differently. The version is now held to the one the node side carries.
+**A native program decodes a JPEG to the same pixels as a node program again (B791).** The two use one decoder, but a native program's build took its newest version, and `zune-jpeg` 0.5.17 (2026-12-17) decodes some pixels one or two levels apart. The version is now held to the one the node side carries.
 
 ---
 
