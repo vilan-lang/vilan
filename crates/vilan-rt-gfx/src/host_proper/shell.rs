@@ -183,10 +183,11 @@ impl PresentDrain {
 }
 
 /// The control flow to wait with: until the earlier of the program's
-/// deadline and the next drain wake, or for an event when there is neither.
+/// deadline and the host's own next wake (a drain wake, or buffers to fit to
+/// a window that shrank), or for an event when there is neither.
 /// Never `Poll`: an idle loop sleeps.
-pub(crate) fn wait_for(deadline: Option<Instant>, drain_wake: Option<Instant>) -> ControlFlow {
-    match (deadline, drain_wake) {
+pub(crate) fn wait_for(deadline: Option<Instant>, host_wake: Option<Instant>) -> ControlFlow {
+    match (deadline, host_wake) {
         (Some(deadline), Some(wake)) => ControlFlow::WaitUntil(deadline.min(wake)),
         (Some(at), None) | (None, Some(at)) => ControlFlow::WaitUntil(at),
         (None, None) => ControlFlow::Wait,
@@ -381,6 +382,18 @@ impl<'program> Shell<'program> {
         if none_left {
             self.program.last_window_closed();
             self.owes_a_turn = true;
+        }
+    }
+
+    /// Fits the buffers of each window that shrank and has been still since
+    /// (`window.rs`), and owes it a frame in the new ones.
+    fn fit_buffers(&mut self) {
+        for (id, renderer) in &mut self.renderers {
+            if renderer.fit() {
+                report::requested(*id);
+                super::with_window(*id, |slot| slot.frame_due = true);
+                self.owes_a_turn = true;
+            }
         }
     }
 
@@ -654,12 +667,15 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.fit_buffers();
         if self.owes_a_turn {
             self.turn_now(event_loop);
         }
         if !self.finished {
             let drain_wake = self.drain.next_wake(Instant::now());
-            self.control_flow = wait_for(self.deadline, drain_wake);
+            let fit_wake = self.renderers.values().filter_map(WindowRenderer::fit_at);
+            let host_wake = drain_wake.into_iter().chain(fit_wake).min();
+            self.control_flow = wait_for(self.deadline, host_wake);
             event_loop.set_control_flow(self.control_flow);
         }
     }

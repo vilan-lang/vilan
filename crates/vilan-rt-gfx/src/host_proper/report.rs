@@ -602,6 +602,9 @@ pub(crate) struct StartFacts {
     pub(crate) alpha_mode: wgpu::CompositeAlphaMode,
     pub(crate) alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     pub(crate) frame_latency: u32,
+    /// Whether the surface's buffers keep their size while the window
+    /// shrinks (F203).
+    pub(crate) holds_buffers: bool,
     pub(crate) surface_size: (u32, u32),
     pub(crate) inner_size: (u32, u32),
     pub(crate) scale_factor: f64,
@@ -646,6 +649,7 @@ impl StartFacts {
             alpha_mode: configuration.alpha_mode,
             alpha_modes: capabilities.alpha_modes,
             frame_latency: configuration.desired_maximum_frame_latency,
+            holds_buffers: renderer.holds_buffers(),
             surface_size: (configuration.width, configuration.height),
             inner_size: (inner.width, inner.height),
             scale_factor: handle.scale_factor(),
@@ -767,6 +771,15 @@ impl StartFacts {
         line(
             "frame latency",
             format!("{} frames at most", self.frame_latency),
+        );
+        line(
+            "buffers while shrinking",
+            if self.holds_buffers {
+                "held at the largest size, fitted when the window is still"
+            } else {
+                "follow the window"
+            }
+            .to_string(),
         );
         line(
             "surface size",
@@ -1026,6 +1039,7 @@ instance buffers: 96.0 KiB at most
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
             frame_latency: 2,
+            holds_buffers: true,
             surface_size: (720, 600),
             inner_size: (720, 600),
             scale_factor: 1.5,
@@ -1068,6 +1082,7 @@ surface format: Bgra8UnormSrgb (supported: Bgra8UnormSrgb, Bgra8Unorm)
 present mode: AutoVsync (supported: Fifo, Mailbox)
 alpha mode: Opaque (supported: Opaque)
 frame latency: 2 frames at most
+buffers while shrinking: held at the largest size, fitted when the window is still
 surface size: 720x600 px
 window inner size: 720x600 px
 scale factor: 1.5
