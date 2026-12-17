@@ -199,6 +199,11 @@ pub(crate) fn surface(id: u32, before: SurfaceCounts, after: SurfaceCounts, size
     });
 }
 
+/// A window's surface was given buffers of another size.
+pub(crate) fn buffers_made() {
+    with_report(|report| report.buffers_made += 1);
+}
+
 /// Window `id`'s surface follows a new size, in device pixels.
 pub(crate) fn resized(id: u32, width: u32, height: u32) {
     with_report(|report| {
@@ -341,6 +346,7 @@ pub(crate) struct Report {
     /// there were, back to back or not.
     intervals_seen: u64,
     resizes: u64,
+    buffers_made: u64,
     resize_line_at: Option<Instant>,
     scale_changes: u64,
     atlas: Option<AtlasStats>,
@@ -370,6 +376,7 @@ impl Report {
             interval: Samples::default(),
             intervals_seen: 0,
             resizes: 0,
+            buffers_made: 0,
             resize_line_at: None,
             scale_changes: 0,
             atlas: None,
@@ -437,6 +444,7 @@ impl Report {
             ),
         );
         line("surface resizes", self.resizes.to_string());
+        line("surface buffers made again", self.buffers_made.to_string());
         line("scale factor changes", self.scale_changes.to_string());
         line(
             "times",
@@ -602,6 +610,9 @@ pub(crate) struct StartFacts {
     pub(crate) alpha_mode: wgpu::CompositeAlphaMode,
     pub(crate) alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     pub(crate) frame_latency: u32,
+    /// Whether the surface's buffers are larger than the window while it is
+    /// resized, in a window without the system's bitmap (F203).
+    pub(crate) roomy_buffers: bool,
     pub(crate) surface_size: (u32, u32),
     pub(crate) inner_size: (u32, u32),
     pub(crate) scale_factor: f64,
@@ -646,6 +657,7 @@ impl StartFacts {
             alpha_mode: configuration.alpha_mode,
             alpha_modes: capabilities.alpha_modes,
             frame_latency: configuration.desired_maximum_frame_latency,
+            roomy_buffers: renderer.has_roomy_buffers(),
             surface_size: (configuration.width, configuration.height),
             inner_size: (inner.width, inner.height),
             scale_factor: handle.scale_factor(),
@@ -767,6 +779,15 @@ impl StartFacts {
         line(
             "frame latency",
             format!("{} frames at most", self.frame_latency),
+        );
+        line(
+            "buffers while resizing",
+            if self.roomy_buffers {
+                "the monitor's size, fitted when the window is still (DirectComposition)"
+            } else {
+                "the window's size"
+            }
+            .to_string(),
         );
         line(
             "surface size",
@@ -940,6 +961,7 @@ mod tests {
         report.presented(1, &frame(90, 250, 12, 25), at(2_030_000));
         report.frames_skipped = 1;
         report.resizes = 4;
+        report.buffers_made = 2;
         assert_eq!(
             report.exit_text(Duration::from_millis(2_500)),
             "\
@@ -948,6 +970,7 @@ run time: 2.5 s
 frames presented: 3
 frames skipped: 1 (minimised, covered, timed out, or the surface had to be made again)
 surface resizes: 4
+surface buffers made again: 2
 scale factor changes: 0
 times: microseconds elapsed on the main thread (wall time, not CPU time), per frame: count, median, 95th percentile, max
 layout: count 2, median 80 us, p95 120 us, max 120 us (std::ui layout)
@@ -1026,6 +1049,7 @@ instance buffers: 96.0 KiB at most
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
             alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
             frame_latency: 2,
+            roomy_buffers: true,
             surface_size: (720, 600),
             inner_size: (720, 600),
             scale_factor: 1.5,
@@ -1068,6 +1092,7 @@ surface format: Bgra8UnormSrgb (supported: Bgra8UnormSrgb, Bgra8Unorm)
 present mode: AutoVsync (supported: Fifo, Mailbox)
 alpha mode: Opaque (supported: Opaque)
 frame latency: 2 frames at most
+buffers while resizing: the monitor's size, fitted when the window is still (DirectComposition)
 surface size: 720x600 px
 window inner size: 720x600 px
 scale factor: 1.5

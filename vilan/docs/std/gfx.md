@@ -605,7 +605,7 @@ median, 95th percentile and maximum of each part of a frame in microseconds
 (layout, paint, the frame callback, encode, submit, waiting for the surface,
 present, and the interval between frames that were asked for back to back).
 `WGPU_BACKEND` picks the graphics API (`vulkan`, `dx12`, `metal` or `gl`) instead
-of the system's default, and `WGPU_DEBUG=1` names every GPU object for a frame
+of the system's default, which on Windows is DirectX 12, and `WGPU_DEBUG=1` names every GPU object for a frame
 debugger.
 
 ```sh

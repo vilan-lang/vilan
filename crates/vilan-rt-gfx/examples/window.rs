@@ -314,7 +314,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size);
+                    let _ = renderer.resize(size);
                     renderer.window().request_redraw();
                 }
             }

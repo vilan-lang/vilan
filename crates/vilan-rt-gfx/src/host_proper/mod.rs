@@ -275,6 +275,8 @@ pub(crate) struct WindowSlot {
     /// Frames asked for (`request_redraw`) since the window was asked for:
     /// what the pins of "a change asks for a frame" read.
     pub(crate) redraw_requests: u64,
+    /// The program asked for a frame, and none was begun since.
+    pub(crate) redraw_asked: bool,
     pub(crate) events: VecDeque<RawEvent>,
     /// A frame is due: the source builds it in the next turn.
     pub(crate) frame_due: bool,
@@ -293,6 +295,13 @@ impl WindowSlot {
     /// scale every frame of this window is drawn at.
     pub(crate) fn content_scale(&self) -> f64 {
         self.scale_factor * TEXT_SCALE
+    }
+
+    /// Whether the window system's request for a repaint owes a frame, when
+    /// the screen still shows the last one (`frame_kept`). The program's own
+    /// requests come the same way, and they always do.
+    pub(crate) fn repaint_owes_a_frame(&self, frame_kept: bool) -> bool {
+        self.redraw_asked || !frame_kept
     }
 
     /// The window's size in dp.
@@ -460,6 +469,7 @@ pub fn open(
                 ui_root: None,
                 last_draw_us: 0.0,
                 redraw_requests: 0,
+                redraw_asked: false,
                 events: VecDeque::new(),
                 frame_due: false,
                 scene: None,
@@ -497,6 +507,7 @@ pub fn request_redraw(id: u32) {
     report::requested(id);
     with_window(id, |slot| {
         slot.redraw_requests += 1;
+        slot.redraw_asked = true;
         if let Some(window) = &slot.window {
             window.request_redraw();
         }
@@ -724,6 +735,8 @@ pub fn window_work(id: u32) -> bool {
         }
         if slot.frame_due && slot.window.is_some() {
             slot.frame_due = false;
+            // Before the callback runs: what it asks for is the next frame.
+            slot.redraw_asked = false;
             return Work::Frame(slot.on_frame.clone(), slot.size(), slot.scale_factor);
         }
         Work::Nothing

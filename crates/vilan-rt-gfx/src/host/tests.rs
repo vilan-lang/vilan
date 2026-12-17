@@ -40,6 +40,7 @@ fn insert_window(id: u32) {
                 ui_root: None,
                 last_draw_us: 0.0,
                 redraw_requests: 0,
+                redraw_asked: false,
                 events: VecDeque::new(),
                 frame_due: false,
                 scene: None,
@@ -52,6 +53,18 @@ fn insert_window(id: u32) {
 
 fn queue(id: u32, event: RawEvent) {
     with_window(id, |slot| input::enqueue(&mut slot.events, event));
+}
+
+/// F191: a repaint the system asks for draws nothing where the last frame is
+/// still on the screen, unless the program asked for a frame too.
+#[test]
+fn f191_a_repaint_of_a_kept_frame_owes_none() {
+    insert_window(71);
+    let owes = |kept| with_window(71, |slot| slot.repaint_owes_a_frame(kept)).unwrap();
+    assert!(owes(false));
+    assert!(!owes(true));
+    request_redraw(71);
+    assert!(owes(true));
 }
 
 #[test]
