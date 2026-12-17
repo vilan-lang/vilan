@@ -362,24 +362,34 @@ fn a_failing_test_names_vl_lines_in_its_stack() {
     );
 }
 
-/// `--inspect` starts node's inspector, so `--backend rust` (no node) refuses
-/// it. Under `--watch` it is accepted since E257 S6 — every round's server
-/// starts under the inspector again (`watch_lifecycle`'s
-/// `inspect_under_watch_reopens_the_inspector_each_round`).
+/// `--inspect` starts node's inspector, so it runs on the JavaScript backend
+/// whatever backend was named (gfx-dev-host.md R3), and says so in one info
+/// line: `--backend rust` with it is information, not a refusal. Under
+/// `--watch` every round's server starts under the inspector again
+/// (`watch_lifecycle`'s `inspect_under_watch_reopens_the_inspector_each_round`).
 #[test]
-fn inspect_is_refused_with_the_native_backend() {
+fn inspect_with_the_native_backend_runs_on_node_and_says_so() {
     let directory = project("refusals");
     write(&directory, "main.vl", PROGRAM);
     let native = vilan()
-        .args(["run", "--backend", "rust", "--inspect", "main.vl"])
+        .args([
+            "run",
+            "--backend",
+            "rust",
+            "--inspect=127.0.0.1:0",
+            "main.vl",
+        ])
         .current_dir(&directory)
         .output()
         .expect("run vilan");
-    assert!(!native.status.success());
+    let stderr = String::from_utf8_lossy(&native.stderr);
+    assert!(native.status.success(), "{stderr}");
     assert!(
-        String::from_utf8_lossy(&native.stderr).contains("`--backend rust` runs no node"),
-        "{}",
-        String::from_utf8_lossy(&native.stderr)
+        stderr.starts_with(
+            "info: `--inspect` runs on the JavaScript dev host; `--backend rust` is for \
+             `vilan run` and `vilan build` without them"
+        ),
+        "{stderr}"
     );
 }
 

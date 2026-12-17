@@ -1,14 +1,12 @@
-//! gfx-dev-host.md S2's end-to-end proof: `vilan/examples/gfx` built with the
-//! JavaScript backend and RUN under node, its `std::gfx` drawn through the
-//! dev host's node addon (`crates/vilan-rt-gfx-node`), in a real X window
-//! under `xvfb-run -a` on Mesa's software Vulkan.
+//! gfx-dev-host.md S2's end-to-end proof: `vilan/examples/gfx` run on the
+//! JavaScript dev host, its `std::gfx` drawn through the node addon
+//! (`crates/vilan-rt-gfx-node`), in a real X window under `xvfb-run -a` on
+//! Mesa's software Vulkan.
 //!
-//! The compiler does not emit for `std::gfx` under the JavaScript backend yet
-//! (slice S4): it refuses the program as native-only. This test alone sets
-//! the INTERNAL switch `VILAN_INTERNAL_GFX_ADDON` (`transformer.rs`'s
-//! `gfx_addon_module`), which makes the build import the `__gfx_*` externs
-//! from a module instead; the module is written here, and does what S4's
-//! output will: loads the addon through its loader.
+//! The program runs as a person runs it: `vilan run --backend js`, which
+//! builds it for the dev host (S4: the bundle loads the addon through its
+//! loader). The addon is the one this test builds, named by
+//! `VILAN_GFX_NODE_ADDON`, the override `dev_host.rs` documents.
 //!
 //! What it proves:
 //!
@@ -118,58 +116,15 @@ fn stage_example(entry: &str) -> PathBuf {
     staged
 }
 
-/// The module the build imports the externs from: the addon, loaded through
-/// its loader, one named export per `__gfx_*` extern std declares.
-fn write_addon_module(directory: &Path, addon: &Path) -> PathBuf {
-    let source = std::fs::read_to_string(repository_root().join("vilan/std/src/gfx.vl"))
-        .expect("std's gfx.vl");
-    let externs: Vec<&str> = source
-        .split("[extern(\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-        .filter(|name| name.starts_with("__gfx_"))
-        .collect();
-    assert!(externs.len() > 30, "std's `__gfx_*` externs: {externs:?}");
-    let loader = repository_root().join("crates/vilan-rt-gfx-node/loader.cjs");
-    let mut module = format!(
-        "import {{ createRequire }} from \"node:module\";\n\
-         const gfx = createRequire(import.meta.url)({loader:?}).load({{ addon: {addon:?} }});\n",
-        loader = loader
-            .canonicalize()
-            .expect("the loader")
-            .display()
-            .to_string(),
-        addon = addon.display().to_string(),
-    );
-    for name in externs {
-        module.push_str(&format!("export const {name} = gfx.{name};\n"));
-    }
-    let path = directory.join("std_gfx.mjs");
-    std::fs::write(&path, module).expect("write the addon's module");
-    path
-}
-
-/// Builds the staged example with the JavaScript backend, its `__gfx_*`
-/// externs imported from `module`; answers the bundle.
-fn build_javascript(staged: &Path, module: &Path) -> PathBuf {
-    let built = Command::new(env!("CARGO_BIN_EXE_vilan"))
-        .args(["build", "--backend", "js", "gfx_node.vl"])
+/// `vilan run --backend js` of the staged example: the dev host, with the
+/// addon this test built. Program arguments go after it.
+fn dev_host(staged: &Path, addon: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vilan"));
+    command
+        .args(["run", "--backend", "js", "gfx_node.vl"])
         .current_dir(staged)
-        .env(
-            "VILAN_INTERNAL_GFX_ADDON",
-            format!("file://{}", module.display()),
-        )
-        .output()
-        .expect("run vilan");
-    assert!(
-        built.status.success(),
-        "the example did not build for node:\n{}{}",
-        String::from_utf8_lossy(&built.stdout),
-        String::from_utf8_lossy(&built.stderr)
-    );
-    let bundle = staged.join("gfx_node.mjs");
-    assert!(bundle.is_file(), "no bundle at {}", bundle.display());
-    bundle
+        .env("VILAN_GFX_NODE_ADDON", addon);
+    command
 }
 
 /// Builds the staged example natively, as `gfx_window.rs` does; answers the
@@ -237,22 +192,19 @@ fn the_gfx_example_runs_under_node_through_the_addon_as_it_does_natively() {
     if !may_run(tools_missing()) {
         return;
     }
-    let node = found("node").expect("node");
     cargo_build("crates/vilan-rt-gfx-node", &["--lib"]);
     cargo_build("crates/vilan-rt-gfx", &["--example", "x11_input"]);
     let addon = shared_target().join("debug/libvilan_rt_gfx_node.so");
     let injector = shared_target().join("debug/examples/x11_input");
 
     let staged = stage_example("gfx_node");
-    let module = write_addon_module(&staged, &addon);
-    let bundle = build_javascript(&staged, &module);
 
     // 1. The goldens: the node build's bytes are the native build's.
     let native = build_native(&stage_example("gfx_node_native"));
     let pictures = scratch().join("pictures");
     let _ = std::fs::remove_dir_all(&pictures);
     std::fs::create_dir_all(&pictures).expect("a directory for the pictures");
-    let said = regenerate(Command::new(&node).arg(&bundle), &pictures.join("node"));
+    let said = regenerate(&mut dev_host(&staged, &addon), &pictures.join("node"));
     if said.contains("no GPU adapter is available")
         && !may_run(Some(format!("no software GPU adapter: {said}")))
     {
@@ -269,8 +221,7 @@ fn the_gfx_example_runs_under_node_through_the_addon_as_it_does_natively() {
             "the scene at {scale}% drawn through the addon is not the native build's, byte for byte"
         );
     }
-    let compared = Command::new(&node)
-        .arg(&bundle)
+    let compared = dev_host(&staged, &addon)
         .arg("--golden")
         .arg(repository_root().join("crates/vilan-cli/tests/gfx/counter"))
         .arg("--font")
@@ -287,8 +238,16 @@ fn the_gfx_example_runs_under_node_through_the_addon_as_it_does_natively() {
 
     // 2. The window, through the X server, as the native proof drives it.
     let started = Instant::now();
-    let bundle_argument = bundle.display().to_string();
-    let mut running = Running::start(&node, &[&bundle_argument, "--smoke"], TITLE);
+    let entry = staged.join("gfx_node.vl").display().to_string();
+    let mut running = Running::start_in(
+        Path::new(env!("CARGO_BIN_EXE_vilan")),
+        &["run", "--backend", "js", &entry, "--smoke"],
+        TITLE,
+        &[(
+            "VILAN_GFX_NODE_ADDON".to_string(),
+            addon.display().to_string(),
+        )],
+    );
     running.wait_for("frame 1 ", started);
     running.inject(&injector, &["move", "180", "164"]);
     running.wait_for("hover=true", started);

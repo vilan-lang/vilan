@@ -1,12 +1,11 @@
 //! gfx-dev-host.md S3's exit test: `std::ui` on the dev host. Every `std::ui`
-//! example is built with the JavaScript backend and RUN under node, its
+//! example is RUN on the JavaScript dev host (`vilan run --backend js`), its
 //! `__gfx_*` and `__ui_*` externs drawn and laid out through the node addon
 //! (`crates/vilan-rt-gfx-node`), and natively; the two must agree.
 //!
-//! As `gfx_node.rs`, this test alone (with that one) sets the INTERNAL switch
-//! `VILAN_INTERNAL_GFX_ADDON`, which makes the build import the externs from
-//! a module written here that loads the addon through its loader (slice S4
-//! emits that itself).
+//! As `gfx_node.rs`, it names the addon it built with `VILAN_GFX_NODE_ADDON`,
+//! the override `dev_host.rs` documents. That the addon exports every extern
+//! std declares is the addon's own unit test (`exports.rs`).
 //!
 //! 1. PARITY: each example's mode that drives the tree without a window and
 //!    prints what it measured — `ui`'s `--rects` (its two screens), the
@@ -117,67 +116,10 @@ fn cargo_build(crate_directory: &str, target: &[&str]) {
     );
 }
 
-/// The `__gfx_*` and `__ui_*` externs std declares, in any of its modules.
-fn host_externs() -> Vec<String> {
-    fn walk(directory: &Path, names: &mut Vec<String>) {
-        for entry in std::fs::read_dir(directory)
-            .expect("std's source")
-            .flatten()
-        {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, names);
-            } else if path.extension().is_some_and(|extension| extension == "vl") {
-                let source = std::fs::read_to_string(&path).expect("a std module");
-                names.extend(
-                    source
-                        .split("[extern(\"")
-                        .skip(1)
-                        .filter_map(|rest| rest.split('"').next())
-                        .filter(|name| name.starts_with("__gfx_") || name.starts_with("__ui_"))
-                        .map(str::to_string),
-                );
-            }
-        }
-    }
-    let mut names = Vec::new();
-    walk(&repository_root().join("vilan/std/src"), &mut names);
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
-/// Builds the addon and writes the module the build imports the externs
-/// from: the addon, loaded through its loader, one named export per extern.
-fn addon_module(directory: &Path) -> PathBuf {
+/// Builds the addon; answers its path.
+fn addon() -> PathBuf {
     cargo_build("crates/vilan-rt-gfx-node", &["--lib"]);
-    let addon = shared_target().join("debug/libvilan_rt_gfx_node.so");
-    let externs = host_externs();
-    assert!(
-        externs
-            .iter()
-            .filter(|name| name.starts_with("__ui_"))
-            .count()
-            >= 60,
-        "std's `__ui_*` externs: {externs:?}"
-    );
-    let loader = repository_root()
-        .join("crates/vilan-rt-gfx-node/loader.cjs")
-        .canonicalize()
-        .expect("the loader");
-    let mut module = format!(
-        "import {{ createRequire }} from \"node:module\";\n\
-         const gfx = createRequire(import.meta.url)({loader:?}).load({{ addon: {addon:?} }});\n",
-        loader = loader.display().to_string(),
-        addon = addon.display().to_string(),
-    );
-    for name in externs {
-        module.push_str(&format!("export const {name} = gfx.{name};\n"));
-    }
-    std::fs::create_dir_all(directory).expect("the scratch directory");
-    let path = directory.join("std_ui.mjs");
-    std::fs::write(&path, module).expect("write the addon's module");
-    path
+    shared_target().join("debug/libvilan_rt_gfx_node.so")
 }
 
 /// A program, staged: its source file `entry.vl` and manifest in a directory
@@ -260,22 +202,15 @@ fn built(what: &str, output: &Output) {
     );
 }
 
-/// The program built with the JavaScript backend, its externs imported from
-/// `module`; answers the bundle.
-fn build_javascript(staged: &Staged, module: &Path) -> PathBuf {
-    let output = Command::new(env!("CARGO_BIN_EXE_vilan"))
-        .args(["build", "--backend", "js", &format!("{}.vl", staged.entry)])
+/// `vilan run --backend js` of the program: the dev host, with `addon`.
+/// Program arguments go after it.
+fn dev_host(staged: &Staged, addon: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vilan"));
+    command
+        .args(["run", "--backend", "js", &format!("{}.vl", staged.entry)])
         .current_dir(&staged.directory)
-        .env(
-            "VILAN_INTERNAL_GFX_ADDON",
-            format!("file://{}", module.display()),
-        )
-        .output()
-        .expect("run vilan");
-    built(&format!("{} for node", staged.entry), &output);
-    let bundle = staged.directory.join(format!("{}.mjs", staged.entry));
-    assert!(bundle.is_file(), "no bundle at {}", bundle.display());
-    bundle
+        .env("VILAN_GFX_NODE_ADDON", addon);
+    command
 }
 
 /// The program built natively into the shared target, named `ui_node_<entry>`
@@ -300,20 +235,25 @@ fn build_native(staged: &Staged) -> PathBuf {
     binary
 }
 
-/// A program on both hosts: the native binary, and node with the bundle.
+/// A program on both hosts: the native binary, and `vilan run` on the dev
+/// host.
 struct BothHosts {
     native: PathBuf,
-    node: PathBuf,
-    bundle: PathBuf,
+    staged: Staged,
+    addon: PathBuf,
 }
 
 impl BothHosts {
-    fn build(staged: &Staged, module: &Path) -> BothHosts {
+    fn build(staged: Staged, addon: &Path) -> BothHosts {
         BothHosts {
-            native: build_native(staged),
-            node: found("node").expect("node"),
-            bundle: build_javascript(staged, module),
+            native: build_native(&staged),
+            staged,
+            addon: addon.to_path_buf(),
         }
+    }
+
+    fn dev_host(&self) -> Command {
+        dev_host(&self.staged, &self.addon)
     }
 
     /// Runs one mode on each host with no display; answers both outputs.
@@ -329,7 +269,7 @@ impl BothHosts {
                 .expect("run a windowless mode")
         };
         let native = run(&mut Command::new(&self.native));
-        let node = run(Command::new(&self.node).arg(&self.bundle));
+        let node = run(&mut self.dev_host());
         (native, node)
     }
 
@@ -383,12 +323,12 @@ fn every_ui_examples_windowless_mode_prints_the_same_on_both_hosts() {
         return;
     }
     let root = scratch("parity");
-    let module = addon_module(&root);
+    let addon = addon();
     let font = font_argument();
     let check = ["--check", "--font", font.as_str()];
 
     // The counter: its check, and its element timers on the owned loop.
-    let counter = BothHosts::build(&stage_example(&root, "ui-counter", "counter", &[]), &module);
+    let counter = BothHosts::build(stage_example(&root, "ui-counter", "counter", &[]), &addon);
     let listed = counter.agree("ui-counter --check", &check);
     assert!(listed.starts_with("spellings agree=true"), "{listed}");
     let timers = counter.agree("ui-counter --timers", &["--timers"]);
@@ -406,7 +346,7 @@ fn every_ui_examples_windowless_mode_prints_the_same_on_both_hosts() {
             &[&[], &["--varied"]],
         ),
     ] {
-        let hosts = BothHosts::build(&stage_example(&root, example, entry, packages), &module);
+        let hosts = BothHosts::build(stage_example(&root, example, entry, packages), &addon);
         for form in forms {
             let arguments: Vec<&str> = form.iter().chain(check.iter()).copied().collect();
             hosts.agree(&format!("{example} {}", arguments.join(" ")), &arguments);
@@ -414,7 +354,7 @@ fn every_ui_examples_windowless_mode_prints_the_same_on_both_hosts() {
     }
 
     // The page: its boxes at two sizes and two scales, and the icon screen's.
-    let page = BothHosts::build(&stage_example(&root, "ui", "page", &[]), &module);
+    let page = BothHosts::build(stage_example(&root, "ui", "page", &[]), &addon);
     for (width, height, scale) in [
         ("960", "640", "1"),
         ("960", "640", "1.5"),
@@ -446,9 +386,7 @@ fn every_ui_examples_windowless_mode_prints_the_same_on_both_hosts() {
             let mut command = if host == "native" {
                 Command::new(&page.native)
             } else {
-                let mut command = Command::new(&page.node);
-                command.arg(&page.bundle);
-                command
+                page.dev_host()
             };
             let output = command
                 .args(&arguments)
@@ -492,8 +430,7 @@ fn text_indices_cross_the_boundary_as_the_native_host_answers_them() {
         return;
     }
     let root = scratch("text-indices");
-    let module = addon_module(&root);
-    let hosts = BothHosts::build(&stage_fixture(&root, "text_indices"), &module);
+    let hosts = BothHosts::build(stage_fixture(&root, "text_indices"), &addon());
     let font = font_argument();
     let listed = hosts.agree("text_indices", &["--font", &font]);
     // The listing reached every kind of index: past the astral characters
@@ -530,16 +467,26 @@ fn the_todo_list_runs_under_node_in_a_window() {
         return;
     }
     let root = scratch("window");
-    let module = addon_module(&root);
+    let addon = addon();
     cargo_build("crates/vilan-rt-gfx", &["--example", "x11_input"]);
     let injector = shared_target().join("debug/examples/x11_input");
     let staged = stage_example(&root, "ui-todo", "todo", &[]);
-    let bundle = build_javascript(&staged, &module);
-    let node = found("node").expect("node");
 
     let started = Instant::now();
-    let bundle_argument = bundle.display().to_string();
-    let mut running = Running::start(&node, &[&bundle_argument, "--smoke"], "vilan ui todo");
+    let entry = staged
+        .directory
+        .join(format!("{}.vl", staged.entry))
+        .display()
+        .to_string();
+    let mut running = Running::start_in(
+        Path::new(env!("CARGO_BIN_EXE_vilan")),
+        &["run", "--backend", "js", &entry, "--smoke"],
+        "vilan ui todo",
+        &[(
+            "VILAN_GFX_NODE_ADDON".to_string(),
+            addon.display().to_string(),
+        )],
+    );
     let first = running.wait_for("frame 1 ", started);
     if first.starts_with("no window: ") && !may_run(Some(first.clone())) {
         return;

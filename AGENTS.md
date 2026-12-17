@@ -268,10 +268,19 @@ Rust workspace, seventeen crates, plus the language's own tree:
   `process.exit` inside a callback are KEPT and handed to node only after the window system's
   callback has returned (`loader.cjs` captures node's uncaught path for the duration and defers
   the exit), and node's `exit` tears the windows down; nothing is left to a thread-local's
-  destructor (Windows crashed both ways). The compiler does not emit for it yet (S4):
-  `VILAN_INTERNAL_GFX_ADDON`, read in `transformer.rs`, is an internal switch only
-  `crates/vilan-cli/tests/gfx_node.rs` and `ui_node.rs` set (`ui_node.rs`: every `std::ui`
-  example's windowless mode prints the same on both hosts, and one runs in a window under node).
+  destructor (Windows crashed both ways). The compiler emits for it when the CLI asks
+  (S4): `vilan run` alone sets `BuildOptions::dev_host` (`vilan-core`'s `DevHost`), and a JS
+  build that reaches a `__gfx_*`/`__ui_*` extern then carries `loader.cjs` in its prelude and
+  calls the addon through it; any other JS build of a GPU program is refused (R4, R11).
+  `crates/vilan-cli/src/dev_host.rs` finds the addon (beside `vilan`, versioned or plain;
+  `VILAN_GFX_NODE_ADDON` overrides it for development and tests) and holds the watcher's
+  loopback link to the app: a save stops it gracefully, keeps its windows' places
+  (`src/places.rs`) and hands them to the next round. `run --watch` and `run --inspect` run
+  on the dev host whatever backend was named, with one info line (R3).
+  `crates/vilan-cli/tests/gfx_node.rs`, `ui_node.rs` (every `std::ui` example's windowless
+  mode prints the same on both hosts, and one runs in a window under node) and `dev_host.rs`
+  (the watch restart, the breakpoint, the info line and the refusals) drive it through
+  `vilan run`.
   Its own tests (`tests/node.rs`, drivers in `tests/js/`) run under node in a window under xvfb;
   `VILAN_GFX_NODE_TEST_VSYNC_HZ` and `VILAN_GFX_NODE_TEST_NO_DESCRIPTOR` are their test-only
   switches (a present that waits for a refresh; X11 driven as Windows is).
