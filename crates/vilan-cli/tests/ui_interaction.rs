@@ -26,6 +26,9 @@
 //!    inserted at the top: the solver measured the newcomer alone), `d` (the
 //!    top row removed: nothing measured) and `m` (the bottom row moved to the
 //!    top: nothing measured), each a frame with the row count it left.
+//!    Before the window, the list's `--check` (no window: the same wheel,
+//!    click and keys by `deliver`) is held to `tests/ui/list-check.txt` (the
+//!    same regeneration).
 //!
 //! 4. native-ui.md P4's exit test, "a todo app with the look supplied by the
 //!    app": `vilan/examples/ui-todo`, on `std::ui::kit`. Its `--check` drives
@@ -410,6 +413,10 @@ fn the_counter_and_the_ten_thousand_row_list_run_end_to_end() {
     assert!(listed.starts_with("spellings agree=true"), "{listed}");
 
     let list = build_example("ui-list", "list");
+    // The list driven with no window (gfx-dev-host.md S3 gave it the mode):
+    // the wheel, a click on a row and the three keys.
+    let listed = assert_check_listing(&list, "list-check.txt");
+    assert!(listed.contains("click: offset=144 "), "{listed}");
     let injector = build_injector();
 
     // 2. The counter, in a window, by pointer and keyboard.
