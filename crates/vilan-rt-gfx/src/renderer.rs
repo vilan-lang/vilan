@@ -345,6 +345,25 @@ fn instance_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buff
     })
 }
 
+/// `color` as a pass clears an sRGB target with it: premultiplied LINEAR
+/// values.
+pub(crate) fn clear_color(color: Color) -> wgpu::Color {
+    let [red, green, blue, alpha] = color.sanitized();
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    wgpu::Color {
+        r: f64::from(linear(red) * alpha),
+        g: f64::from(linear(green) * alpha),
+        b: f64::from(linear(blue) * alpha),
+        a: f64::from(alpha),
+    }
+}
+
 impl Renderer {
     pub(crate) fn new(
         context: &GpuContext,
@@ -671,21 +690,6 @@ impl Renderer {
             }),
         );
 
-        let [red, green, blue, alpha] = background.sanitized();
-        // The clear colour is written to an sRGB target as LINEAR values.
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let clear = wgpu::Color {
-            r: f64::from(linear(red) * alpha),
-            g: f64::from(linear(green) * alpha),
-            b: f64::from(linear(blue) * alpha),
-            a: f64::from(alpha),
-        };
         let mut command_encoder =
             context
                 .device
@@ -700,7 +704,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(clear_color(background)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

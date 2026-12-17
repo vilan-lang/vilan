@@ -137,6 +137,8 @@
 
 mod atlas;
 mod color;
+#[cfg(windows)]
+mod composition;
 mod encode;
 mod geometry;
 mod gpu;

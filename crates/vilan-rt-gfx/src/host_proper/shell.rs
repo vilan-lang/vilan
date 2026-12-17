@@ -390,6 +390,7 @@ impl<'program> Shell<'program> {
     fn fit_buffers(&mut self) {
         for (id, renderer) in &mut self.renderers {
             if renderer.fit() {
+                report::buffers_made();
                 report::requested(*id);
                 super::with_window(*id, |slot| slot.frame_due = true);
                 self.owes_a_turn = true;
@@ -595,6 +596,13 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
         });
         match event {
             WindowEvent::RedrawRequested => {
+                let kept = self
+                    .renderers
+                    .get(&id)
+                    .is_some_and(WindowRenderer::keeps_its_frame);
+                if super::with_window(id, |slot| slot.repaint_owes_a_frame(kept)) != Some(true) {
+                    return;
+                }
                 report::requested(id);
                 super::with_window(id, |slot| slot.frame_due = true);
                 self.turn_now(event_loop);
@@ -610,7 +618,9 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
                     if (renderer.size().width, renderer.size().height) != surface {
                         report::resized(id, size.width, size.height);
                     }
-                    renderer.resize(size);
+                    if renderer.resize(size) {
+                        report::buffers_made();
+                    }
                 }
                 report::requested(id);
                 let scale = super::with_window(id, |slot| {

@@ -199,6 +199,11 @@ pub(crate) fn surface(id: u32, before: SurfaceCounts, after: SurfaceCounts, size
     });
 }
 
+/// A window's surface was given buffers of another size.
+pub(crate) fn buffers_made() {
+    with_report(|report| report.buffers_made += 1);
+}
+
 /// Window `id`'s surface follows a new size, in device pixels.
 pub(crate) fn resized(id: u32, width: u32, height: u32) {
     with_report(|report| {
@@ -341,6 +346,7 @@ pub(crate) struct Report {
     /// there were, back to back or not.
     intervals_seen: u64,
     resizes: u64,
+    buffers_made: u64,
     resize_line_at: Option<Instant>,
     scale_changes: u64,
     atlas: Option<AtlasStats>,
@@ -370,6 +376,7 @@ impl Report {
             interval: Samples::default(),
             intervals_seen: 0,
             resizes: 0,
+            buffers_made: 0,
             resize_line_at: None,
             scale_changes: 0,
             atlas: None,
@@ -437,6 +444,7 @@ impl Report {
             ),
         );
         line("surface resizes", self.resizes.to_string());
+        line("surface buffers made again", self.buffers_made.to_string());
         line("scale factor changes", self.scale_changes.to_string());
         line(
             "times",
@@ -953,6 +961,7 @@ mod tests {
         report.presented(1, &frame(90, 250, 12, 25), at(2_030_000));
         report.frames_skipped = 1;
         report.resizes = 4;
+        report.buffers_made = 2;
         assert_eq!(
             report.exit_text(Duration::from_millis(2_500)),
             "\
@@ -961,6 +970,7 @@ run time: 2.5 s
 frames presented: 3
 frames skipped: 1 (minimised, covered, timed out, or the surface had to be made again)
 surface resizes: 4
+surface buffers made again: 2
 scale factor changes: 0
 times: microseconds elapsed on the main thread (wall time, not CPU time), per frame: count, median, 95th percentile, max
 layout: count 2, median 80 us, p95 120 us, max 120 us (std::ui layout)

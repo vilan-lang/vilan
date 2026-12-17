@@ -2786,6 +2786,7 @@ dependencies = [
  "vilan-rt",
  "vilan-rt-poll",
  "wgpu",
+ "windows",
  "winit",
  "x11rb",
  "zeno",
