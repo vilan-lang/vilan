@@ -18,11 +18,11 @@
 //! After a pump that presented a frame while the program had already asked
 //! for the next, the driver stops pumping on node's own turns (the window
 //! system's descriptor and the prepare handle) and sets the frame clock (a
-//! thread, below) for `end + period - lead`: `end` is when the pump returned, which, for a frame
-//! that waited for the refresh, IS the refresh, so the frames lock to the
-//! display's phase; `period` is the monitor's refresh period; `lead` is how
-//! long before the next refresh the frame is begun, the time it takes to
-//! build and draw one. Between frames node's loop turns freely, and the
+//! thread, below) for `end + period - lead`. `end` is when the pump returned,
+//! which, for a frame that waited for the refresh, IS the refresh, so the
+//! frames lock to the display's phase; `period` is the monitor's refresh
+//! period; `lead` is how long before the next refresh the frame is begun, the
+//! time it takes to build and draw one. Between frames node's loop turns freely, and the
 //! window's events wait for the next frame's pump: at most one period, the
 //! same wait natively where the loop is blocked in the present.
 //!
@@ -30,9 +30,10 @@
 //! each time a frame came later than a period and a twentieth after the one
 //! before (it was begun too late, or the frames do not block and come slower
 //! than the display), and shrinks by a thirty-second of a period after every
-//! 30 frames on time, down to half a millisecond. The first frames of an animation do not count (the first is
-//! begun by whatever asked for it, not by this timer). The lead stays half a
-//! millisecond under a period, which node's loop always has.
+//! 30 frames on time, down to half a millisecond. The first frames of an
+//! animation do not count (the first is begun by whatever asked for it, not by
+//! this timer). The lead stays half a millisecond under a period, which node's
+//! loop always has.
 //!
 //! Only the time between frames changes. Every frame is still drawn and
 //! presented inside the window system's handler, a resize still in step
@@ -279,7 +280,7 @@ mod tests {
         pumped(end, Some(period));
         let grown = FIRST_LEAD + period / 16;
         assert_eq!(next_frame(), Some(end + period - grown));
-        // A hundred and twenty on time: one step back.
+        // Then enough on time for one step back.
         for _ in 0..STEADY_FRAMES {
             end += period;
             pumped(end, Some(period));
