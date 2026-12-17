@@ -4,6 +4,7 @@
 /crates/vilan-rt-webview/target
 # native-ui.md P1: so is the GPU crate.
 /crates/vilan-rt-gfx/target
+/crates/vilan-rt-gfx-node/target
 .vscode
 .claude
 *.out

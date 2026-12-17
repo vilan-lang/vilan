@@ -1,0 +1,56 @@
+# The JavaScript dev host's half of `std::gfx` (gfx-dev-host.md, slice S2,
+# RULED): `vilan-rt-gfx` built a second time, as a node addon. node loads it
+# into its own process, and a program built with the JavaScript backend calls
+# its exports, one per `__gfx_*` host function under the same name, where a
+# native build calls the GPU crate directly. One renderer, one layout, one
+# element tree: the pixels are drawn by the same code in both builds.
+#
+# N-API and libuv WITHOUT a binding crate (R8): the functions this crate calls
+# are declared by hand in `src/napi.rs` and `src/uv.rs` and looked up in the
+# host process when node loads the addon, so it links against nothing of
+# node's on any platform and needs no import library on Windows. The N-API
+# version it needs is checked then too (R9), and a node that offers less is
+# refused with a message naming both.
+#
+# OUTSIDE the compiler's workspace, as `vilan-rt-gfx` is (R11 of
+# native-ui.md, for the same weight): the root `Cargo.toml` lists this
+# directory under `exclude`, and the crate carries its OWN `Cargo.lock`. It
+# adds no package to the GPU crate's tree: every package in it is one the GPU
+# crate's lockfile already holds, at the same version, which the `gfx` CI leg
+# (`scripts/ci-local.sh gfx`) checks along with this crate's fmt, clippy,
+# tests, audit and licence notices.
+[package]
+name = "vilan-rt-gfx-node"
+version = "0.58.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "The node addon that runs std::gfx programs on the JavaScript dev host."
+publish = false
+
+[lib]
+# A C-ABI library node opens (`process.dlopen`), and an rlib for this crate's
+# own tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The host proper, WITHOUT the native runtime (`default-features = false`
+# leaves out the cargo feature `native`, and with it `vilan-rt` and
+# `vilan-rt-poll`): this crate is the program's side instead.
+vilan-rt-gfx = { path = "../vilan-rt-gfx", default-features = false }
+
+# The tests drive a window through the X server (a click, a resize, the close
+# message), as `vilan-rt-gfx`'s own examples do. Already in the tree (winit's
+# X11 backend); `xtest` adds no package.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "=0.13.2", features = ["xtest"] }
+
+# A workspace of its own: the compiler's root manifest EXCLUDES this
+# directory, and without this table cargo would keep walking up past it.
+[workspace]
+
+# The compiler's bar, stated here. `unsafe` is denied everywhere but the two
+# modules that ARE the binding (`src/napi.rs`, `src/uv.rs`), each of which
+# allows it by name with its reason.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"

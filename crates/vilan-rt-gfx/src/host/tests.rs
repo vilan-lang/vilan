@@ -40,6 +40,7 @@ fn insert_window(id: u32) {
                 ui_root: None,
                 last_draw_us: 0.0,
                 redraw_requests: 0,
+                presented: 0,
                 redraw_asked: false,
                 events: VecDeque::new(),
                 frame_due: false,

@@ -1,0 +1,32 @@
+# cargo-about config for THIS crate's notices: the node addon of `std::gfx`'s
+# JavaScript dev host (gfx-dev-host.md S2) is outside the compiler's workspace
+# with a lockfile of its own, a subset of `vilan-rt-gfx`'s, so its notices are
+# its own file. The accepted list is the GPU crate's (`../vilan-rt-gfx/about.toml`,
+# where each licence beyond the compiler's list has its reason); a crate that
+# would add another turns the `gfx` CI leg (`scripts/ci-local.sh gfx`) red until
+# it is accepted the same way.
+#
+#   cd crates/vilan-rt-gfx-node
+#   cargo about generate --offline -c about.toml ../../about.hbs -o notices.txt
+#   tr -d '\r' <notices.txt >THIRD-PARTY-NOTICES.txt && rm notices.txt
+#
+# (Some licence texts arrive with Windows line endings; the leg compares with
+# carriage returns removed, so the committed file has none.)
+#
+# The addon itself ships these notices; the X11 crate its tests drive the
+# window with (`x11rb`, a dev-dependency) is never linked into it, though the
+# notices name it, as they cover the whole lockfile.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "CC0-1.0",
+    # As the GPU crate's: `clipboard-win` and its `error-code` (Windows only).
+    "BSL-1.0",
+]
+# No `targets` filter: the notices cover the WHOLE lockfile, every platform's
+# crates included.

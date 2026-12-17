@@ -275,6 +275,9 @@ pub(crate) struct WindowSlot {
     /// Frames asked for (`request_redraw`) since the window was asked for:
     /// what the pins of "a change asks for a frame" read.
     pub(crate) redraw_requests: u64,
+    /// Frames presented in the window: what a second host's checks read
+    /// ([`window_presented`]).
+    pub(crate) presented: u64,
     /// The program asked for a frame, and none was begun since.
     pub(crate) redraw_asked: bool,
     pub(crate) events: VecDeque<RawEvent>,
@@ -469,6 +472,7 @@ pub fn open(
                 ui_root: None,
                 last_draw_us: 0.0,
                 redraw_requests: 0,
+                presented: 0,
                 redraw_asked: false,
                 events: VecDeque::new(),
                 frame_due: false,
@@ -555,6 +559,32 @@ pub fn window_number(id: u32, which: i32) -> f64 {
         _ => fail(&format!("{which} is not a `std::gfx` window number")),
     })
     .unwrap_or(0.0)
+}
+
+/// The size the window system gives window `id`'s inside NOW, in device
+/// pixels, asked of the system rather than read from the last resize the
+/// host handled; `None` until the window exists, and once it is closed. No
+/// extern reads it: a second host's own checks do (the node addon counts the
+/// frames built at a size other than this one, gfx-dev-host.md S2).
+pub fn window_inner_size(id: u32) -> Option<(u32, u32)> {
+    // Asked of the window system with the state not borrowed.
+    let window = with_window(id, |slot| slot.window.clone()).flatten()?;
+    let size = window.inner_size();
+    Some((size.width, size.height))
+}
+
+/// The size window `id`'s frames are drawn at now, in device pixels: the
+/// last size the host handled. A second host compares it with
+/// [`window_inner_size`].
+pub fn window_device_size(id: u32) -> Option<(u32, u32)> {
+    with_window(id, |slot| slot.window.as_ref().map(|_| slot.device_size)).flatten()
+}
+
+/// How many frames window `id` has presented; 0 once it is closed. No extern
+/// reads it: a second host's own checks do (that a frame callback's promise
+/// continuations ran before its frame was presented, gfx-dev-host.md S2).
+pub fn window_presented(id: u32) -> u64 {
+    with_window(id, |slot| slot.presented).unwrap_or(0)
 }
 
 /// `__gfx_window_set(id, which, a, b)` — changes an open window: its
