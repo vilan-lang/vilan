@@ -12,7 +12,9 @@
 //! - The exits (gfx-dev-host.md 3.5 rules 4 and 5): a window open at a normal
 //!   exit, a throw in a frame callback, `process.exit(3)` in an event
 //!   callback, an unhandled rejection in a frame callback, and a throw in a
-//!   node timer with the window open.
+//!   node timer with the window open; and `std::ui`'s (slice S3): a throw and
+//!   `process.exit(3)` in an element's handler and in an element timer, and
+//!   a throw in an element timer with no window.
 //!
 //! What Linux CANNOT show: breaking rules 4 and 5 crashed only on Windows
 //! (0xC0000005 for a GPU device dropped in a thread-local's destructor,
@@ -102,6 +104,11 @@ fn driver(name: &str) -> PathBuf {
 
 /// Runs a driver under a virtual display of its own, to its end.
 fn run(name: &str, arguments: &[&str]) -> Output {
+    run_with(name, arguments, &[])
+}
+
+/// [`run`], with the addon's test-only switches in `environment`.
+fn run_with(name: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
     for built in [addon(), drive()] {
         assert!(
             built.exists(),
@@ -128,6 +135,7 @@ fn run(name: &str, arguments: &[&str]) -> Output {
         .env("VILAN_GFX_NODE_TRACE", "1")
         // One device pixel per dp, whatever the display claims.
         .env("WINIT_X11_SCALE_FACTOR", "1")
+        .envs(environment.iter().copied())
         .stdin(Stdio::null());
     let output = command.output().expect("start xvfb-run");
     eprintln!(
@@ -263,4 +271,163 @@ fn a_throw_in_a_node_timer_with_a_window_open_tears_it_down_at_exit() {
         &[TORN_DOWN, "Error: thrown in a timer"],
         &[OUTSIDE, INSIDE],
     );
+}
+
+// `std::ui`'s callbacks (slice S3): an element's handler and an element's
+// timer fail and exit outside the window system's callback, as a window's
+// own callbacks do.
+
+#[test]
+fn a_throw_in_an_element_handler_reaches_node_outside_the_window_system() {
+    exit_case(
+        "throw-in-handler",
+        1,
+        &[
+            "vilan gfx node: a failure reported outside",
+            "Error: thrown in an element handler",
+        ],
+        &[INSIDE],
+    );
+}
+
+#[test]
+fn process_exit_in_an_element_handler_is_carried_out_outside_the_window_system() {
+    exit_case(
+        "exit-in-handler",
+        3,
+        &["vilan gfx node: an exit reported outside"],
+        &[INSIDE, "this line must not print", "DeferredExit"],
+    );
+}
+
+#[test]
+fn a_throw_in_an_element_timer_reaches_node_outside_the_window_system() {
+    exit_case(
+        "throw-in-element-timer",
+        1,
+        &[
+            "vilan gfx node: a failure reported outside",
+            "Error: thrown in an element timer",
+        ],
+        &[INSIDE],
+    );
+}
+
+#[test]
+fn process_exit_in_an_element_timer_is_carried_out_outside_the_window_system() {
+    exit_case(
+        "exit-in-element-timer",
+        3,
+        &["vilan gfx node: an exit reported outside"],
+        &[INSIDE, "this line must not print", "DeferredExit"],
+    );
+}
+
+#[test]
+fn a_throw_in_an_element_timer_with_no_window_reaches_node() {
+    exit_case(
+        "throw-in-element-timer-no-window",
+        1,
+        &[
+            "vilan gfx node: a failure reported outside",
+            "Error: thrown in an element timer",
+        ],
+        &[INSIDE],
+    );
+}
+
+/// The pacing driver's report, run with `environment`; `None` when no window
+/// opened.
+fn pacing_report(environment: &[(&str, &str)]) -> Option<String> {
+    if !may_run(tools_missing()) {
+        return None;
+    }
+    let output = run_with("pacing.cjs", &[], environment);
+    if !opened(&output) {
+        return None;
+    }
+    let text = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let report = text
+        .lines()
+        .find_map(|line| line.strip_prefix("REPORT "))
+        .unwrap_or_else(|| panic!("the driver printed no report:\n{text}"))
+        .to_string();
+    Some(report)
+}
+
+/// A number in the report: the first `"key":` after `"within":`.
+fn reported(report: &str, within: &str, key: &str) -> f64 {
+    let from = report
+        .find(&format!("\"{within}\":"))
+        .unwrap_or_else(|| panic!("the report has no {within}: {report}"));
+    let rest = &report[from..];
+    let at = rest
+        .find(&format!("\"{key}\":"))
+        .unwrap_or_else(|| panic!("the report has no {within}.{key}: {report}"));
+    let value = &rest[at + key.len() + 3..];
+    let end = value
+        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .unwrap_or(value.len());
+    value[..end]
+        .parse()
+        .unwrap_or_else(|_| panic!("{within}.{key} is not a number: {report}"))
+}
+
+/// Rule 1 (gfx-dev-host.md 3.5): an animation whose present waits for the
+/// display leaves node's loop free. Unpaced, each frame was begun on node's
+/// next turn and every turn waited for a refresh: at 60 Hz a local round
+/// trip took 33 ms and a 10 ms timer fired 23 ms late. The bounds on the
+/// rate are loose, for a loaded machine; the report shows the rate measured.
+fn animation_leaves_the_loop_free(hertz: u32) {
+    let rate = hertz.to_string();
+    let Some(report) = pacing_report(&[("VILAN_GFX_NODE_TEST_VSYNC_HZ", &rate)]) else {
+        return;
+    };
+    let animating = &report[report.find("\"animating\":").expect("animating")..];
+    let round_trip = reported(animating, "roundTripMs", "median");
+    assert!(round_trip < 2.0, "round trip {round_trip} ms: {report}");
+    let lateness = reported(animating, "timerLatenessMs", "median");
+    assert!(lateness < 2.0, "a 10 ms timer {lateness} ms late: {report}");
+    let frames = reported(&report, "animating", "framesPerSecond");
+    assert!(
+        frames > f64::from(hertz) * 0.5 && frames < f64::from(hertz) * 1.1,
+        "{frames} frames a second at {hertz} Hz: {report}"
+    );
+    assert_eq!(reported(&report, "idle", "frames"), 0.0, "{report}");
+    let idle_pumps = reported(&report, "idle", "pumps");
+    assert!(
+        idle_pumps <= 3.0,
+        "idle, {idle_pumps} pumps in 2 s: {report}"
+    );
+}
+
+#[test]
+fn an_animation_at_60_hz_leaves_nodes_loop_free() {
+    animation_leaves_the_loop_free(60);
+}
+
+#[test]
+fn an_animation_at_280_hz_leaves_nodes_loop_free() {
+    animation_leaves_the_loop_free(280);
+}
+
+/// Where the window system has no descriptor (Windows, macOS; here X11
+/// driven the same way), an idle window costs one pump per wake of the
+/// short timer, every 4 ms. The prepare handle pumped again on each wake
+/// before it learnt to skip a pump with nothing asked: 940 pumps in 2 s.
+#[test]
+fn without_a_descriptor_an_idle_window_is_pumped_once_per_wake() {
+    let Some(report) = pacing_report(&[
+        ("VILAN_GFX_NODE_TEST_NO_DESCRIPTOR", "1"),
+        ("VILAN_GFX_NODE_TEST_VSYNC_HZ", "60"),
+    ]) else {
+        return;
+    };
+    let idle_pumps = reported(&report, "idle", "pumps");
+    assert!(
+        (250.0..=550.0).contains(&idle_pumps),
+        "idle, {idle_pumps} pumps in 2 s by a 4 ms timer: {report}"
+    );
+    assert_eq!(reported(&report, "idle", "frames"), 0.0, "{report}");
 }

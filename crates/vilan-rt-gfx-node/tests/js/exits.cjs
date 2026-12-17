@@ -13,14 +13,66 @@
 //                    1, reported outside the window system's callback
 //   throw-in-timer   a throw in a node timer, the window open: exit 1, the
 //                    window torn down at node's `exit`
+//
+// And `std::ui`'s callbacks (slice S3), on a tree mounted in the window:
+//
+//   throw-in-handler        a throw in an element's click handler: exit 1,
+//                           reported outside the window system's callback
+//   exit-in-handler         `process.exit(3)` in an element's click handler:
+//                           exit 3, outside, nothing after the call runs
+//   throw-in-element-timer  a throw in an element timer's handler, the window
+//                           open: exit 1, outside
+//   exit-in-element-timer   `process.exit(3)` in an element timer's handler,
+//                           the window open: exit 3, outside
+//   throw-in-element-timer-no-window
+//                           the same throw with no window at all (the timer
+//                           fired from node's loop): exit 1
 "use strict";
 
-const { gfx, drive, open, square } = require("./common.cjs");
+const { gfx, drive, open, square, stats, until } = require("./common.cjs");
 
 const TITLE = "vilan gfx node exits";
 const which = process.argv[2];
 
+// A tree that fills the window: one stack, which hears clicks.
+function mountTree(id) {
+    const root = gfx.__ui_node(2);
+    gfx.__ui_set_length(root, 0, 2, 1);
+    gfx.__ui_set_length(root, 1, 2, 1);
+    gfx.__ui_mount(id, root);
+    return root;
+}
+
+async function ui() {
+    if (which === "throw-in-element-timer-no-window") {
+        const root = gfx.__ui_node(2);
+        gfx.__ui_timer(root, 10, -1, () => { throw new Error("thrown in an element timer"); });
+        return;
+    }
+    const id = await open(TITLE, 200, 120);
+    const root = mountTree(id);
+    if (which === "throw-in-handler" || which === "exit-in-handler") {
+        gfx.__ui_on(root, 5, () => {
+            if (which === "throw-in-handler") throw new Error("thrown in an element handler");
+            process.exit(3);
+            console.log("after process.exit: this line must not print");
+        });
+    }
+    await until("the first frame", () => stats(id).presented >= 1);
+    if (which === "throw-in-element-timer") {
+        gfx.__ui_timer(root, 10, -1, () => { throw new Error("thrown in an element timer"); });
+    } else if (which === "exit-in-element-timer") {
+        gfx.__ui_timer(root, 10, -1, () => {
+            process.exit(3);
+            console.log("after process.exit: this line must not print");
+        });
+    } else {
+        await drive("click", TITLE, "20", "20");
+    }
+}
+
 async function main() {
+    if (/handler|element-timer/.test(which)) return ui();
     const id = await open(TITLE, 200, 120);
     let frames = 0;
     gfx.__gfx_on_frame(id, () => {

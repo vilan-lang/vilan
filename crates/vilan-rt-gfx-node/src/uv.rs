@@ -8,14 +8,21 @@
 //!   the window system has something, and the driver pumps it.
 //! - A PREPARE, run before node's loop sleeps: the driver pumps once more,
 //!   for what a library read off the connection behind the descriptor's back
-//!   (the host proper's contract asks for this pump). Unreferenced: it never
-//!   keeps node alive.
+//!   (the host proper's contract asks for this pump), and, with no
+//!   descriptor, for what the program asked since the last pump.
+//!   Unreferenced: it never keeps node alive.
 //! - A TIMER for the time the host wants to be pumped at (a program's timer,
 //!   a wake after a present), and, where the window system has no descriptor
 //!   (Windows, macOS), a short repeating one while a window is open.
-//! - An ASYNC, which another thread signals: a clipboard read's answer.
+//! - A second TIMER for the element timers' alarm (`std::ui`'s, the
+//!   contract's third item), armed for the earliest due one. Referenced
+//!   while armed: an armed element timer keeps the program running, as it
+//!   does natively.
+//! - An ASYNC, which another thread signals: a clipboard read's answer, or
+//!   the frame clock's (`pacing.rs`) time for an animation's next frame.
 //!
-//! The poll and the prepare run only while a window is open or opening, and
+//! The poll and the prepare run only while a window is open or opening (and
+//! not while an animation is paced: its frames are the frame clock's), and
 //! the async holds node's loop only while an answer is awaited, so a program
 //! whose windows are all closed ends as any node program does. The handles
 //! are made once, the first time a window is asked for, and never closed:
@@ -46,11 +53,16 @@ const READABLE: i32 = 1;
 
 /// What each handle runs: the driver's, set once.
 pub(crate) struct Callbacks {
-    /// The descriptor is readable, node's loop is about to sleep, or the
-    /// timer fired: the window system is pumped, whichever it was.
+    /// The descriptor is readable, or the timer fired: the window system is
+    /// pumped.
     pub(crate) pump: fn(),
+    /// node's loop is about to sleep: the window system is pumped when it
+    /// may have something.
+    pub(crate) prepare: fn(),
     /// Another thread signalled.
     pub(crate) signalled: fn(),
+    /// The alarm's time came.
+    pub(crate) alarm: fn(),
 }
 
 static CALLBACKS: OnceLock<Callbacks> = OnceLock::new();
@@ -63,6 +75,7 @@ struct Handles {
     poll: RawHandle,
     prepare: RawHandle,
     timer: RawHandle,
+    alarm: RawHandle,
     signal: RawHandle,
 }
 
@@ -94,6 +107,7 @@ pub(crate) fn install(descriptor: Option<i32>, callbacks: Callbacks) {
     let api = napi::api();
     let prepare = allocate(PREPARE);
     let timer = allocate(TIMER);
+    let alarm = allocate(TIMER);
     let signal = allocate(ASYNC);
     // SAFETY: each handle is fresh memory of its kind's size, initialized
     // once on the loop node runs this thread on, and never freed.
@@ -101,6 +115,7 @@ pub(crate) fn install(descriptor: Option<i32>, callbacks: Callbacks) {
         status((api.uv_prepare_init)(event_loop, prepare));
         (api.uv_unref)(prepare);
         status((api.uv_timer_init)(event_loop, timer));
+        status((api.uv_timer_init)(event_loop, alarm));
         status((api.uv_async_init)(event_loop, signal, on_signal));
         (api.uv_unref)(signal);
     }
@@ -111,6 +126,7 @@ pub(crate) fn install(descriptor: Option<i32>, callbacks: Callbacks) {
             poll,
             prepare,
             timer,
+            alarm,
             signal,
         }))
     });
@@ -193,6 +209,9 @@ pub(crate) fn wake_in(milliseconds: Option<u64>, repeat: Option<u64>) {
     let api = napi::api();
     // SAFETY: as `watch`'s.
     unsafe {
+        if milliseconds.is_some() {
+            now();
+        }
         match milliseconds {
             Some(milliseconds) => status((api.uv_timer_start)(
                 handles.timer,
@@ -201,6 +220,40 @@ pub(crate) fn wake_in(milliseconds: Option<u64>, repeat: Option<u64>) {
                 repeat.unwrap_or(0),
             )),
             None => status((api.uv_timer_stop)(handles.timer)),
+        }
+    }
+}
+
+/// Brings the loop's clock to now. libuv times a timer from the time its
+/// loop read at the start of its turn, and a pump inside that turn may have
+/// taken a frame's time since (a present that waits for the display): a timer
+/// started after it, unread, would fire that much early, at once for a wait
+/// shorter than the pump.
+fn now() {
+    // SAFETY: node's loop, on its own thread; it only reads the clock.
+    unsafe { (napi::api().uv_update_time)(napi::uv_loop()) };
+}
+
+/// Arms the alarm's timer to fire in `milliseconds`, or stops it with
+/// `None`.
+pub(crate) fn alarm_in(milliseconds: Option<u64>) {
+    let Some(handles) = HANDLES.with(Cell::get) else {
+        return;
+    };
+    let api = napi::api();
+    // SAFETY: as `watch`'s.
+    unsafe {
+        if milliseconds.is_some() {
+            now();
+        }
+        match milliseconds {
+            Some(milliseconds) => status((api.uv_timer_start)(
+                handles.alarm,
+                on_alarm,
+                milliseconds,
+                0,
+            )),
+            None => status((api.uv_timer_stop)(handles.alarm)),
         }
     }
 }
@@ -245,11 +298,15 @@ fn run(pick: fn(&Callbacks) -> fn()) {
 }
 
 unsafe extern "C" fn on_prepare(_handle: RawHandle) {
-    run(|callbacks| callbacks.pump);
+    run(|callbacks| callbacks.prepare);
 }
 
 unsafe extern "C" fn on_timer(_handle: RawHandle) {
     run(|callbacks| callbacks.pump);
+}
+
+unsafe extern "C" fn on_alarm(_handle: RawHandle) {
+    run(|callbacks| callbacks.alarm);
 }
 
 unsafe extern "C" fn on_signal(_handle: RawHandle) {

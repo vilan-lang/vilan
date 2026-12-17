@@ -64,6 +64,7 @@ use vilan_rt_gfx::winit::event_loop::{ControlFlow, EventLoop};
 use vilan_rt_gfx::winit::platform::pump_events::EventLoopExtPumpEvents;
 
 use crate::napi::{self, Deferred, Out};
+use crate::pacing;
 use crate::uv;
 
 /// How often the window system is pumped while a window is open, where it
@@ -261,15 +262,23 @@ pub(crate) fn loaded() {
         descriptor,
         uv::Callbacks {
             pump,
-            signalled: answer_reads,
+            prepare,
+            signalled,
+            alarm: fire_alarms,
         },
     );
 }
 
 /// The window system loop's descriptor, where it has one: X11 and Wayland.
+/// `VILAN_GFX_NODE_TEST_NO_DESCRIPTOR` (the addon's own tests only) drives
+/// X11 as Windows and macOS are driven, by the short timer alone, so their
+/// path is measured where it can be run.
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 fn descriptor(event_loop: &EventLoop<HostWake>) -> Option<i32> {
     use std::os::fd::{AsFd, AsRawFd};
+    if std::env::var_os("VILAN_GFX_NODE_TEST_NO_DESCRIPTOR").is_some() {
+        return None;
+    }
     Some(event_loop.as_fd().as_raw_fd())
 }
 
@@ -329,12 +338,22 @@ fn pump() {
         return;
     };
     stats(|stats| stats.pumps += 1);
+    let presented_before = presented();
     PUMPING.with(|pumping| pumping.set(true));
     napi::start_episode();
     let pumped = catch_unwind(AssertUnwindSafe(|| {
         event_loop.pump_app_events(Some(Duration::ZERO), &mut shell)
     }));
+    let presented_now = presented();
+    if let Some(rate) = pacing::test_vsync()
+        && presented_now != presented_before
+    {
+        pacing::wait_for_test_vsync(rate);
+    }
     napi::end_episode();
+    // What the program asked of the window system during the pump, the
+    // pump's own turn settled.
+    napi::take_called();
     PUMPING.with(|pumping| pumping.set(false));
     DRIVER.with(|driver| driver.borrow_mut().event_loop = Some(event_loop));
     let ended = match pumped {
@@ -346,6 +365,7 @@ fn pump() {
         }
         Ok(_) if !shell.finished() => {
             DRIVER.with(|driver| driver.borrow_mut().shell = Some(shell));
+            pacing::pumped(Instant::now(), animating(&presented_before, &presented_now));
             None
         }
         // The handler is done: its windows and surfaces go now, here, on
@@ -358,13 +378,62 @@ fn pump() {
         ),
     };
     napi::release_dropped();
+    alarms_changed();
     match ended {
         None => schedule(),
         Some(message) => {
+            pacing::pumped(Instant::now(), None);
             uv::watch(false);
             uv::wake_in(None, None);
             report(message);
         }
+    }
+}
+
+/// The frames each window has presented, by window.
+fn presented() -> Vec<(u32, u64)> {
+    program()
+        .windows
+        .borrow()
+        .iter()
+        .map(|id| (*id, host::window_presented(*id)))
+        .collect()
+}
+
+/// Whether a pump ran an animation (`pacing.rs`): a window presented a frame
+/// in it and its program has asked for the next. Answers the display's
+/// refresh period, the shortest of such windows'.
+fn animating(before: &[(u32, u64)], after: &[(u32, u64)]) -> Option<Duration> {
+    after
+        .iter()
+        .filter(|(id, count)| {
+            before
+                .iter()
+                .any(|(was, earlier)| was == id && earlier != count)
+                && host::window_frame_asked(*id)
+        })
+        .map(|(id, _)| {
+            pacing::period_of(
+                pacing::test_vsync()
+                    .or_else(|| host::window_refresh_millihertz(*id))
+                    .unwrap_or(pacing::FALLBACK_MILLIHERTZ),
+            )
+        })
+        .min()
+}
+
+/// The prepare handle's pump, before node's loop sleeps. Where the window
+/// system has a descriptor, always: a library may have read its connection
+/// behind the descriptor's back. Where it has none, a 4 ms timer pumps anyway
+/// while a window is open, and this pump earns its cost only when the program
+/// asked something of the window system since the last pump (a frame, from
+/// one of node's timers): without that check each of the timer's wakes was
+/// two pumps, the timer's and this one (Windows measured 4573 pumps in 10 s
+/// of an idle window, from 2500 wakes).
+fn prepare() {
+    let has_descriptor = DRIVER.with(|driver| driver.borrow().has_descriptor);
+    if has_descriptor || napi::take_called() {
+        pump();
     }
 }
 
@@ -393,6 +462,22 @@ fn schedule() {
         uv::wake_in(None, None);
         return;
     };
+    // An animation runs: node's own turns do not pump, and the next frame's
+    // pump is the frame clock's (`pacing.rs`). The timer is its backstop, a
+    // millisecond after the frame's time, and what holds node's loop open
+    // meanwhile.
+    if let Some(at) = pacing::next_frame() {
+        uv::watch(false);
+        pacing::wake_at(Some(at));
+        let backstop = at
+            .saturating_duration_since(Instant::now())
+            .as_micros()
+            .div_ceil(1000) as u64
+            + 1;
+        uv::wake_in(Some(backstop), None);
+        return;
+    }
+    pacing::wake_at(None);
     uv::watch(true);
     let deadline = match control_flow {
         // Rounded up: a pump before the time reaches nothing.
@@ -481,8 +566,16 @@ pub(crate) fn read_clipboard() -> Out {
     Out::Promise(promise)
 }
 
-/// The async handle's callback: every answer in, each read's promise
-/// resolved (an `Option<str>`).
+/// The async handle's callback: another thread signalled. A clipboard read's
+/// answer came, or the frame clock says an animation's next frame is due.
+fn signalled() {
+    answer_reads();
+    if pacing::next_frame().is_some_and(|at| at <= Instant::now()) {
+        pump();
+    }
+}
+
+/// Every answer in, each read's promise resolved (an `Option<str>`).
 fn answer_reads() {
     if !napi::alive() {
         return;
@@ -511,20 +604,80 @@ fn answer_reads() {
     }
     napi::release_dropped();
     if napi::failed() {
-        end_for_failure();
+        end_for_failure(None);
     }
 }
 
 /// A failure outside a pump: the window system's side is finished first,
 /// then the failure is reported.
-fn end_for_failure() {
+fn end_for_failure(message: Option<String>) {
     let shell = DRIVER.with(|driver| driver.borrow_mut().shell.take());
     if let Some(shell) = shell {
         let _ = catch_unwind(AssertUnwindSafe(|| shell.finish()));
     }
     uv::watch(false);
     uv::wake_in(None, None);
-    report(None);
+    uv::alarm_in(None);
+    report(message);
+}
+
+// ---------------------------------------------------------- element timers ---
+
+/// The element timers' alarm changed (a timer set, cancelled or fired, the
+/// clock stopped): node's alarm timer is armed for the earliest due one, or
+/// stopped when none is left. Rounded up, so it never fires before the due
+/// time (the contract's "never sooner").
+pub(crate) fn alarms_changed() {
+    if PUMPING.with(Cell::get) || !napi::alive() {
+        return;
+    }
+    let due = program().alarms.earliest().map(|due| {
+        due.saturating_duration_since(Instant::now())
+            .as_micros()
+            .div_ceil(1000) as u64
+    });
+    uv::alarm_in(due);
+}
+
+/// The program changed its element timers from node's loop (`ui.rs`): with
+/// a window open the host's handler owes it a turn, whose deadline is then
+/// the new earliest timer's (a pump at a deadline turns the program only
+/// when that deadline is the turn's own); with none, the alarm's timer is
+/// armed again.
+pub(crate) fn timers_changed() {
+    changed();
+    alarms_changed();
+}
+
+/// The alarm's time came. With a window open the host's handler turns the
+/// program, which fires what is due inside the turn, as natively; with none
+/// (a program that drives its tree itself, natively the owned loop), the due
+/// alarms fire here, on node's loop, each call into the program in a
+/// callback scope of its own.
+fn fire_alarms() {
+    if !napi::alive() || PUMPING.with(Cell::get) {
+        return;
+    }
+    if DRIVER.with(|driver| driver.borrow().shell.is_some()) {
+        pump();
+        return;
+    }
+    napi::start_episode();
+    let fired = catch_unwind(AssertUnwindSafe(|| {
+        for fire in program().alarms.take_due(Instant::now()) {
+            fire();
+        }
+    }));
+    napi::end_episode();
+    napi::release_dropped();
+    let message = fired
+        .err()
+        .and_then(|payload| napi::host_failure_message(&*payload));
+    if napi::failed() || message.is_some() {
+        end_for_failure(message);
+        return;
+    }
+    alarms_changed();
 }
 
 // ------------------------------------------------------------------- end ---
@@ -557,6 +710,7 @@ pub(crate) fn teardown() {
     ));
     uv::watch(false);
     uv::wake_in(None, None);
+    uv::alarm_in(None);
     uv::hold_for_answers(false);
     host::clipboard::shut_down();
     napi::release_dropped();
