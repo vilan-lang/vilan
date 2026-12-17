@@ -1363,6 +1363,25 @@ pub(crate) fn native_only_extern(symbol: &str) -> Option<NativeOnly> {
         .map(|(_, native_only)| *native_only)
 }
 
+/// gfx-dev-host.md S2: the module a JavaScript build imports `std::gfx`'s
+/// `__gfx_*` externs from, when `VILAN_INTERNAL_GFX_ADDON` names one (a URL
+/// or path an ES module `import` accepts) — in place of the native-only
+/// refusal. INTERNAL and undocumented: only the dev host's own end-to-end
+/// test (`crates/vilan-cli/tests/gfx_node.rs`) sets it, to run the gfx
+/// example under node through the addon before the compiler emits for it
+/// (slice S4, which replaces this). Unset, nothing changes: every message
+/// and every byte of output is as before.
+fn gfx_addon_module() -> Option<&'static str> {
+    static MODULE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MODULE
+        .get_or_init(|| {
+            std::env::var("VILAN_INTERNAL_GFX_ADDON")
+                .ok()
+                .filter(|module| !module.is_empty())
+        })
+        .as_deref()
+}
+
 /// The JavaScript backend's refusal of a program that reaches a native-only
 /// module (F1 M2) — never a bundle that calls a helper it does not define.
 fn native_only_refusal(symbol: &str, native_only: NativeOnly) -> Error {
@@ -12731,6 +12750,15 @@ impl<'src> Transformer<'src> {
                 // lives in the helper table (glue for shapes the extern binding
                 // forms can't express — option-object arguments, `??`
                 // flattening, global property reads).
+                if symbol.starts_with("__gfx_")
+                    && let Some(addon) = gfx_addon_module()
+                {
+                    self.used_imports
+                        .entry(addon.to_string())
+                        .or_default()
+                        .insert(symbol.to_string());
+                    return js::Node::Call(Box::new(js::Node::Local(symbol.to_string())), args);
+                }
                 if let Some(native_only) = native_only_extern(symbol) {
                     self.native_only_reached
                         .get_or_insert((symbol, native_only));

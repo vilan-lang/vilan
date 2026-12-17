@@ -429,7 +429,10 @@ impl<'program> Shell<'program> {
             }
             match rendered {
                 Ok(FrameOutcome::Presented(stats)) => {
-                    super::with_window(id, |slot| slot.last_draw_us = took);
+                    super::with_window(id, |slot| {
+                        slot.last_draw_us = took;
+                        slot.presented += 1;
+                    });
                     report::presented(id, &stats, finished);
                     if self.shares_x_connection {
                         self.drain.presented(Instant::now());

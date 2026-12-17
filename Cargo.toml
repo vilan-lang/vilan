@@ -68,7 +68,7 @@ members = [
 # and on `about.toml`'s licence list. It keeps its own `Cargo.lock`, notices and
 # CI job (`scripts/ci-local.sh gfx`), and is not yet embedded or linked by
 # anything (no `std::gfx` surface exists yet).
-exclude = ["crates/vilan-rt-webview", "crates/vilan-rt-gfx"]
+exclude = ["crates/vilan-rt-webview", "crates/vilan-rt-gfx", "crates/vilan-rt-gfx-node"]
 
 # The clippy gate's exception list (backlog N21). `cargo clippy --workspace
 # --all-targets -- -D warnings` is a CI leg, so every finding is an error and an
