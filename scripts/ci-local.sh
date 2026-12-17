@@ -305,6 +305,11 @@ leg_webview() {
 #   `vilan-rt` crate. Then `crates/vilan-cli/tests/gfx_node.rs`: the gfx
 #   example built for node and run through the addon, its offscreen scene the
 #   native build's byte for byte. Both need `node` on PATH.
+# - gfx-dev-host.md S3: `std::ui` through the addon,
+#   `crates/vilan-cli/tests/ui_node.rs`, the PARITY leg (R7: required on
+#   Linux): every `std::ui` example's windowless mode run natively and under
+#   node, the outputs equal; text indices across the boundary; and the todo
+#   list under node in a window.
 leg_gfx() {
     status=0
     (
@@ -352,7 +357,7 @@ leg_gfx() {
         rm -f "$notices"
     ) || status=$?
     VILAN_REQUIRE_GFX=1 cargo nextest run -p vilan-cli --test gfx_window --test ui_screen \
-        --test ui_interaction --test gfx_node ||
+        --test ui_interaction --test gfx_node --test ui_node ||
         status=$?
     return "$status"
 }

@@ -567,7 +567,9 @@ jobs:
   # node addon (gfx-dev-host.md S2, `crates/vilan-rt-gfx-node`, outside the
   # workspace too): its own gates, its tests under node in a window, and the
   # gfx example built for node and run through it
-  # (`crates/vilan-cli/tests/gfx_node.rs`); node is set up below.
+  # (`crates/vilan-cli/tests/gfx_node.rs`), and `std::ui` through it: every
+  # `std::ui` example's windowless mode equal on both hosts
+  # (`crates/vilan-cli/tests/ui_node.rs`, S3); node is set up below.
   # Its own cache entry: the compiler's `target/`, the GPU crate's and the
   # addon's.
   gfx:
