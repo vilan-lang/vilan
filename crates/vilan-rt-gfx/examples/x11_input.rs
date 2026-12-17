@@ -110,7 +110,10 @@ mod x11 {
                 "props" => commands.push(Command::Props),
                 "place" => {
                     let mut number = || -> Result<i32, Failure> {
-                        Ok(words.next().ok_or("place needs X Y WIDTH HEIGHT")?.parse()?)
+                        Ok(words
+                            .next()
+                            .ok_or("place needs X Y WIDTH HEIGHT")?
+                            .parse()?)
                     };
                     let (x, y, width, height) = (number()?, number()?, number()?, number()?);
                     commands.push(Command::Place(x, y, width as u32, height as u32));
