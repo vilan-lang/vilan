@@ -1324,43 +1324,32 @@ pub(crate) struct NativeOnly {
 
 /// The `__`-named free externs only the NATIVE backend implements, by the std
 /// module that declares them: `std::window`'s desktop window (F1 M2), which is
-/// the operating system's webview, `std::gfx`'s GPU window (native-ui.md P1),
-/// which is drawn by a renderer linked into the binary, and `std::ui`'s
-/// elements (P2), laid out and drawn by that same renderer — none has a
-/// JavaScript twin. Keyed by PREFIX: each module's externs share one, and only
-/// that module declares names with it. The interpreter refuses them as host
-/// capabilities too.
+/// the operating system's webview, linked into the binary. It has no
+/// JavaScript twin, and the dev host does not run it (gfx-dev-host.md R10).
+/// Keyed by PREFIX: the module's externs share one, and only that module
+/// declares names with it. The interpreter refuses them as host capabilities
+/// too, as it does [`gpu_extern`]'s.
 pub(crate) fn native_only_extern(symbol: &str) -> Option<NativeOnly> {
-    const NATIVE_ONLY: &[(&str, NativeOnly)] = &[
-        (
-            "__window_",
-            NativeOnly {
-                module: "std::window",
-                why: "a desktop window is the operating system's webview, linked into a native \
-                      binary, and a JavaScript build has none",
-            },
-        ),
-        (
-            "__gfx_",
-            NativeOnly {
-                module: "std::gfx",
-                why: "a GPU window is drawn by a renderer linked into a native binary, and a \
-                      JavaScript build has none",
-            },
-        ),
-        (
-            "__ui_",
-            NativeOnly {
-                module: "std::ui",
-                why: "its elements are laid out and drawn by the GPU renderer linked into a \
-                      native binary, and a JavaScript build has none",
-            },
-        ),
-    ];
-    NATIVE_ONLY
-        .iter()
-        .find(|(prefix, _)| symbol.starts_with(prefix))
-        .map(|(_, native_only)| *native_only)
+    symbol.starts_with("__window_").then_some(NativeOnly {
+        module: "std::window",
+        why: "a desktop window is the operating system's webview, linked into a native binary, \
+              and a JavaScript build has none",
+    })
+}
+
+/// The std module of a GPU extern: `std::gfx`'s GPU window (native-ui.md P1)
+/// and `std::ui`'s elements (P2), drawn and laid out by the renderer linked
+/// into a native binary, or by the same renderer in the dev host's node addon
+/// (gfx-dev-host.md S4), which is the only JavaScript build of them. Keyed by
+/// prefix, as [`native_only_extern`] is.
+pub(crate) fn gpu_extern(symbol: &str) -> Option<&'static str> {
+    if symbol.starts_with("__gfx_") {
+        Some("std::gfx")
+    } else if symbol.starts_with("__ui_") {
+        Some("std::ui")
+    } else {
+        None
+    }
 }
 
 /// The loader of the GPU dev host's node addon (gfx-dev-host.md 3.4), whose
@@ -1431,11 +1420,7 @@ fn gpu_refusal(
     platform: crate::target::Platform,
     dev_host: DevHost,
 ) -> Option<Error> {
-    let module = if symbol.starts_with("__ui_") {
-        "std::ui"
-    } else {
-        "std::gfx"
-    };
+    let module = gpu_extern(symbol).unwrap_or("std::gfx");
     let refused = |msg: String| Error {
         trace: Vec::new(),
         note: None,
@@ -12872,7 +12857,7 @@ impl<'src> Transformer<'src> {
                 // lives in the helper table (glue for shapes the extern binding
                 // forms can't express — option-object arguments, `??`
                 // flattening, global property reads).
-                if symbol.starts_with("__gfx_") || symbol.starts_with("__ui_") {
+                if gpu_extern(symbol).is_some() {
                     self.gpu_reached.get_or_insert(symbol);
                     return js::Node::Call(
                         Box::new(js::Node::Property(

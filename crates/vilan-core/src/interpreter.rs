@@ -1473,7 +1473,9 @@ impl<'a> Interpreter<'a> {
             // F1 M2, native-ui.md P1: a desktop window (`std::window`) and a
             // GPU window (`std::gfx`) are host capabilities the evaluator has
             // none of, BY DESIGN — a clean capability miss.
-            _ if crate::transformer::native_only_extern(name).is_some() => {
+            _ if crate::transformer::native_only_extern(name).is_some()
+                || crate::transformer::gpu_extern(name).is_some() =>
+            {
                 Failure::unsupported(format!("`{name}`"))
             }
             _ => Failure::internal(format!("`{name}` is not defined")),

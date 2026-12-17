@@ -167,7 +167,14 @@ impl Session {
     /// Whether `child` is a GPU app on the dev host: alive, and linked.
     pub fn linked(&mut self, child: &mut ManagedChild) -> bool {
         self.accept_waiting();
-        matches!(child.try_wait(), Ok(None)) && self.links.iter().any(|(pid, _)| *pid == child.id())
+        let pid = child.id();
+        if !matches!(child.try_wait(), Ok(None)) {
+            // It ended by itself (its last window closed by hand): its link
+            // has nothing more to say.
+            self.links.retain(|(linked, _)| *linked != pid);
+            return false;
+        }
+        self.links.iter().any(|(linked, _)| *linked == pid)
     }
 
     /// Takes every connection waiting, keeping those that say this
