@@ -536,6 +536,11 @@ fn end_for_failure() {
 /// not deferred), nothing is dropped: it is all left to the process's end,
 /// on purpose.
 pub(crate) fn teardown() {
+    // Twice at most: the loader's `exit` listener, then node's environment
+    // cleanup. The first ends it.
+    if !napi::alive() {
+        return;
+    }
     if PUMPING.with(Cell::get) || napi::depth() > 1 {
         napi::trace("left to the process's end: exiting from inside a callback");
         napi::shut();

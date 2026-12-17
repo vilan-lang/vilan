@@ -253,6 +253,20 @@ Rust workspace, seventeen crates, plus the language's own tree:
   (`tests/support/atspi.rs`), skipped without at-spi2-core. Never start AT-SPI's launcher
   without a private `XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`: it takes the user's
   `$XDG_RUNTIME_DIR/at-spi/bus` and writes the accessibility switch into their dconf.
+- `crates/vilan-rt-gfx-node` — the JavaScript dev host's node addon (gfx-dev-host.md, slice
+  S2): a `cdylib` over the GPU crate's host proper (`default-features = false`), outside the
+  workspace with its own lockfile (a subset of the GPU crate's), `about.toml` and notices, in
+  the `gfx` and `windows` legs. Every `__gfx_*` extern is exported under its own name; N-API
+  and libuv are declared in `src/napi.rs` and looked up in the running node at load (the only
+  two modules allowing `unsafe` are that and `src/uv.rs`). The loop is the paper's design B:
+  libuv handles on node's loop pump `winit` without blocking (Windows and macOS: a 4 ms timer
+  while a window is open). A program's throw and a `process.exit` inside a callback are KEPT and
+  handed to node only after the window system's callback has returned (`loader.cjs` captures
+  node's uncaught path for the duration and defers the exit), and node's `exit` tears the windows
+  down; nothing is left to a thread-local's destructor (Windows crashed both ways). The compiler
+  does not emit for it yet (S4): `VILAN_INTERNAL_GFX_ADDON`, read in `transformer.rs`, is an
+  internal switch only `crates/vilan-cli/tests/gfx_node.rs` sets. Its own tests
+  (`tests/node.rs`, drivers in `tests/js/`) run under node in a window under xvfb.
 - `crates/vilan-image` — `std::image`'s codec core (M185, proposal/image.md): decode with a
   header-checked pixel limit and EXIF orientation, a Lanczos3 resampler of its own (sines from
   additions and multiplications, so both backends get the same bits), crop, encode — over the

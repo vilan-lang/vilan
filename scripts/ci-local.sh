@@ -297,6 +297,14 @@ leg_webview() {
 #   tree is held to carry no `vilan-rt` crate. The second host's proof
 #   (`tests/second_host.rs`, run by the `cargo test` above) builds
 #   `examples/second_host.rs` that way and drives it under xvfb.
+# - gfx-dev-host.md S2: the dev host's node addon, `crates/vilan-rt-gfx-node`,
+#   outside the workspace too with its own lockfile (a subset of the GPU
+#   crate's), held to the same bars: fmt, clippy, its tests (the loop's
+#   requirements and the exit cases, under node in a window under xvfb,
+#   REQUIRED), audit and its own notices, and its tree held to carry no
+#   `vilan-rt` crate. Then `crates/vilan-cli/tests/gfx_node.rs`: the gfx
+#   example built for node and run through the addon, its offscreen scene the
+#   native build's byte for byte. Both need `node` on PATH.
 leg_gfx() {
     status=0
     (
@@ -326,14 +334,31 @@ leg_gfx() {
         tr -d '\r' <"$notices" | cmp - THIRD-PARTY-NOTICES.txt || exit 1
         rm -f "$notices"
     ) || status=$?
+    (
+        cd crates/vilan-rt-gfx-node
+        cargo fmt --check || exit 1
+        cargo clippy --all-targets -- -D warnings || exit 1
+        VILAN_REQUIRE_GFX=1 cargo test || exit 1
+        tree=$(cargo tree -e normal,build --prefix none) || exit 1
+        if printf '%s\n' "$tree" | grep -E '^vilan-rt(-poll)? v'; then
+            echo "the node addon's tree names a runtime crate" >&2
+            exit 1
+        fi
+        cargo audit --deny unsound || exit 1
+        cargo fetch --locked || exit 1
+        notices=$(mktemp)
+        cargo about generate --offline -c about.toml ../../about.hbs -o "$notices" || exit 1
+        tr -d '\r' <"$notices" | cmp - THIRD-PARTY-NOTICES.txt || exit 1
+        rm -f "$notices"
+    ) || status=$?
     VILAN_REQUIRE_GFX=1 cargo nextest run -p vilan-cli --test gfx_window --test ui_screen \
-        --test ui_interaction ||
+        --test ui_interaction --test gfx_node ||
         status=$?
     return "$status"
 }
 
 # LOCAL ONLY. Not the windows suite — the windows COMPILE. See the header.
-# The second and third commands are the webview and GPU crates' (outside the
+# The commands after the first are the webview, GPU and node addon crates' (outside the
 # workspace, so the first does not reach them): `wry`'s WebView2 half and
 # `tao`'s Win32 half, and `wgpu`'s DirectX 12 and `winit`'s Win32 halves,
 # cross-check from Linux, which nothing in CI does.
@@ -346,6 +371,8 @@ leg_windows() {
     (cd crates/vilan-rt-gfx && cargo clippy --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     (cd crates/vilan-rt-gfx && cargo clippy --no-default-features --all-targets \
+        --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
+    (cd crates/vilan-rt-gfx-node && cargo clippy --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     return "$status"
 }
