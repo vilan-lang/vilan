@@ -26,6 +26,7 @@ use vilan_rt_gfx::{Image, Path, TextLayout};
 
 use crate::driver;
 use crate::napi::{self, Arguments, Export, HostValue, Out, TypeTag, tag};
+use crate::places;
 use crate::ui;
 
 impl HostValue for TextLayout {
@@ -158,6 +159,8 @@ pub(crate) const EXPORTS: &[Export] = &[
     export("__gfx_node_teardown", node_teardown),
     export("__gfx_node_probe", node_probe),
     export("__gfx_node_stats", node_stats),
+    export("__gfx_node_places", node_places),
+    export("__gfx_node_restore", node_restore),
 ];
 
 /// The properties beside the functions: the addon's version, which the
@@ -192,22 +195,29 @@ fn colour(arguments: &Arguments, first: usize) -> [f64; 4] {
 
 fn open(arguments: &Arguments) -> Out {
     let [red, green, blue, alpha] = colour(arguments, 3);
+    let title = arguments.text(0);
+    let (mut width, mut height) = (arguments.number(1), arguments.number(2));
+    // A restart under `vilan run --watch` puts the window back where the last
+    // round's was (`places.rs`).
+    let (ordinal, restore) = places::before_open(&title, width, height);
+    if let Some((restored_width, restored_height)) =
+        restore.as_ref().and_then(|restore| restore.size)
+    {
+        (width, height) = (restored_width, restored_height);
+    }
+    let maximize = restore.is_some_and(|restore| restore.maximized);
     let (promise, deferred) = napi::promise();
-    match host::open(
-        &arguments.text(0),
-        arguments.number(1),
-        arguments.number(2),
-        red,
-        green,
-        blue,
-        alpha,
-    ) {
+    match host::open(&title, width, height, red, green, blue, alpha) {
         Err(reason) => deferred.resolve(err(reason)),
         Ok(id) => {
+            places::opened(ordinal, id, &title);
             let deferred = RefCell::new(Some(deferred));
             host::on_open(
                 id,
                 std::rc::Rc::new(move |answer: Result<u32, String>| {
+                    if maximize && let Ok(id) = answer {
+                        host::window_set(id, MAXIMIZED, 1.0, 0.0);
+                    }
                     if let Some(deferred) = deferred.borrow_mut().take() {
                         deferred.resolve(result(answer.map(|id| Out::Number(f64::from(id)))));
                     }
@@ -218,6 +228,9 @@ fn open(arguments: &Arguments) -> Out {
     }
     Out::Promise(promise)
 }
+
+/// `std::gfx`'s window option index for maximised (`options.rs`'s table).
+const MAXIMIZED: i32 = 11;
 
 fn close(arguments: &Arguments) -> Out {
     host::close(arguments.unsigned(0));
@@ -633,6 +646,19 @@ fn node_probe(arguments: &Arguments) -> Out {
 /// frames window id presented]`.
 fn node_stats(arguments: &Arguments) -> Out {
     driver::stats_list(arguments.unsigned(0))
+}
+
+/// `__gfx_node_places()`: the place of every open window, for the watcher
+/// to hand the next round (`places.rs`).
+fn node_places(_arguments: &Arguments) -> Out {
+    Out::Text(places::describe())
+}
+
+/// `__gfx_node_restore(text)`: the places the last round's windows had,
+/// which this program's opens take by order and title.
+fn node_restore(arguments: &Arguments) -> Out {
+    places::remember(&arguments.text(0));
+    Out::Undefined
 }
 
 #[cfg(test)]

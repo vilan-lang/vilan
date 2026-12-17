@@ -26,6 +26,13 @@
 //!     x11_input --title "vilan options" props
 //!     x11_input --title "vilan options" watch 4
 //!
+//!     x11_input --title "vilan ui counter" place 200 150 500 320
+//!
+//! `place X Y WIDTH HEIGHT` moves and resizes the window to that rectangle of
+//! the root window, as a window manager does when a person drags it (no
+//! window manager runs under xvfb, so the client's request is the whole of
+//! it).
+//!
 //! `props` prints what the X server holds for the window (F198): its
 //! geometry in the root window's coordinates, its `WM_NORMAL_HINTS` size
 //! limits, the decorations field of its `_MOTIF_WM_HINTS` and its title, one
@@ -101,6 +108,13 @@ mod x11 {
                 "release" => commands.push(Command::Release),
                 "close" => commands.push(Command::Close),
                 "props" => commands.push(Command::Props),
+                "place" => {
+                    let mut number = || -> Result<i32, Failure> {
+                        Ok(words.next().ok_or("place needs X Y WIDTH HEIGHT")?.parse()?)
+                    };
+                    let (x, y, width, height) = (number()?, number()?, number()?, number()?);
+                    commands.push(Command::Place(x, y, width as u32, height as u32));
+                }
                 "watch" => {
                     let count: u32 = words.next().ok_or("watch needs a count")?.parse()?;
                     commands.push(Command::Watch(count));
@@ -209,6 +223,17 @@ mod x11 {
                     }
                 }
                 Command::Props => super::props::print(&connection, root, window)?,
+                Command::Place(x, y, width, height) => {
+                    use x11rb::protocol::xproto::ConfigureWindowAux;
+                    connection.configure_window(
+                        window,
+                        &ConfigureWindowAux::new()
+                            .x(x)
+                            .y(y)
+                            .width(width)
+                            .height(height),
+                    )?;
+                }
                 Command::Watch(count) => super::props::watch(&connection, root, window, count)?,
                 Command::Close => {
                     let protocols = atom(&connection, b"WM_PROTOCOLS")?;
@@ -233,6 +258,8 @@ mod x11 {
         /// The modifiers held around it, and the key's keysym.
         Key(Held, u32),
         Close,
+        /// Move and resize the window to a rectangle of the root window.
+        Place(i32, i32, u32, u32),
         /// Print the window's geometry, size hints, decorations and title.
         Props,
         /// Print the next N client messages about the window sent to the root.

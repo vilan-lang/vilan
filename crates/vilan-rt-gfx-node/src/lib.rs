@@ -8,6 +8,7 @@
 //!   by node, and the driver that pumps the window system from node's loop
 //!   (design B, and the five rules of the paper's section 3.5).
 //! - `pacing.rs`: when an animation's next frame is begun (rule 1).
+//! - `places.rs`: a window's place kept across a restart on save.
 //! - `napi.rs` and `uv.rs`: the binding to node, the only two modules that
 //!   allow `unsafe`.
 //! - `loader.cjs` (beside this crate's manifest): what a program loads the
@@ -19,6 +20,7 @@ mod driver;
 mod exports;
 mod napi;
 mod pacing;
+mod places;
 mod ui;
 mod uv;
 
