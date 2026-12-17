@@ -15,9 +15,10 @@
 //!   a wake after a present), and, where the window system has no descriptor
 //!   (Windows, macOS), a short repeating one while a window is open.
 //! - A second TIMER for the element timers' alarm (`std::ui`'s, the
-//!   contract's third item), armed for the earliest due one. Referenced
-//!   while armed: an armed element timer keeps the program running, as it
-//!   does natively.
+//!   contract's third item), armed for the earliest due one. Armed, it keeps
+//!   the program running, as natively, until the last window is closed: that
+//!   ends a native program whatever timers it left, so from then on it holds
+//!   nothing open.
 //! - An ASYNC, which another thread signals: a clipboard read's answer, or
 //!   the frame clock's (`pacing.rs`) time for an animation's next frame.
 //!
@@ -254,6 +255,22 @@ pub(crate) fn alarm_in(milliseconds: Option<u64>) {
                 0,
             )),
             None => status((api.uv_timer_stop)(handles.alarm)),
+        }
+    }
+}
+
+/// Whether an armed element timer holds node's loop open: from the start, and
+/// not once the last window is closed (until another is asked for).
+pub(crate) fn hold_for_timers(holding: bool) {
+    let Some(handles) = HANDLES.with(Cell::get) else {
+        return;
+    };
+    // SAFETY: as `watch`'s.
+    unsafe {
+        if holding {
+            (napi::api().uv_ref)(handles.alarm);
+        } else {
+            (napi::api().uv_unref)(handles.alarm);
         }
     }
 }

@@ -42,6 +42,11 @@
 //! SIGTERM's; how the emitted program asks for that under node is the
 //! compiler's, S4.)
 //!
+//! Element timers do not count as something to do once the last window is
+//! closed ([`finish`]): a text input's caret blinks for as long as its window
+//! had the keyboard when it closed, and natively the close ends the program
+//! whatever timers it left.
+//!
 //! A program's failure (a throw, `process.exit` inside a callback) unwinds
 //! out of the turn into the host's handler, which ends the window system's
 //! side; the driver finishes it, back on node's loop and outside the window
@@ -306,8 +311,9 @@ pub(crate) fn changed() {
         let mut driver = driver.borrow_mut();
         if driver.shell.is_none() && !program().windows.borrow().is_empty() {
             let event_loop = driver.event_loop.as_ref()?;
-            let shell = Shell::new(event_loop, program());
+            let shell = Shell::pumped(event_loop, program());
             driver.shell = Some(shell);
+            uv::hold_for_timers(true);
         }
         driver.shell.as_ref()?;
         driver.waker.clone()
@@ -371,11 +377,7 @@ fn pump() {
         // The handler is done: its windows and surfaces go now, here, on
         // node's loop; a failure raised out of a turn is raised again by
         // `finish`, and kept.
-        Ok(_) => Some(
-            catch_unwind(AssertUnwindSafe(|| shell.finish()))
-                .err()
-                .and_then(|payload| napi::host_failure_message(&*payload)),
-        ),
+        Ok(_) => Some(finish(shell)),
     };
     napi::release_dropped();
     alarms_changed();
@@ -389,6 +391,56 @@ fn pump() {
         }
     }
 }
+
+/// Ends the window system's side once the handler is done, the last window
+/// closed or the program failed: its surfaces and windows go now. Answers the
+/// message of a failure raised out of a turn, which `Shell::finish` raises
+/// again. node may live on (a server, a timer of its own), so nothing here
+/// may count on the process's end:
+///
+/// - element timers stop holding node's loop open. They still fire while
+///   something else does, and the next window makes them hold it again;
+/// - the windows are really gone ([`let_windows_go`]).
+fn finish(shell: Shell<'static>) -> Option<String> {
+    let message = catch_unwind(AssertUnwindSafe(|| shell.finish()))
+        .err()
+        .and_then(|payload| napi::host_failure_message(&*payload));
+    uv::hold_for_timers(false);
+    let_windows_go();
+    message
+}
+
+/// On Windows, dropping a window only POSTS the message that destroys it, to
+/// be handled by the loop that nobody pumps any more: left there, the window
+/// stays on the screen and answers nothing. One more pump handles it.
+#[cfg(windows)]
+fn let_windows_go() {
+    use vilan_rt_gfx::winit::application::ApplicationHandler;
+    use vilan_rt_gfx::winit::event::WindowEvent;
+    use vilan_rt_gfx::winit::event_loop::ActiveEventLoop;
+    use vilan_rt_gfx::winit::window::WindowId;
+
+    /// A handler for a loop with no program behind it.
+    struct Nobody;
+    impl ApplicationHandler<HostWake> for Nobody {
+        fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+
+    let Some(mut event_loop) = DRIVER.with(|driver| driver.borrow_mut().event_loop.take()) else {
+        return;
+    };
+    PUMPING.with(|pumping| pumping.set(true));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        event_loop.pump_app_events(Some(Duration::ZERO), &mut Nobody)
+    }));
+    PUMPING.with(|pumping| pumping.set(false));
+    DRIVER.with(|driver| driver.borrow_mut().event_loop = Some(event_loop));
+}
+
+/// Elsewhere a dropped window is gone.
+#[cfg(not(windows))]
+fn let_windows_go() {}
 
 /// The frames each window has presented, by window.
 fn presented() -> Vec<(u32, u64)> {
@@ -613,7 +665,7 @@ fn answer_reads() {
 fn end_for_failure(message: Option<String>) {
     let shell = DRIVER.with(|driver| driver.borrow_mut().shell.take());
     if let Some(shell) = shell {
-        let _ = catch_unwind(AssertUnwindSafe(|| shell.finish()));
+        let _ = finish(shell);
     }
     uv::watch(false);
     uv::wake_in(None, None);

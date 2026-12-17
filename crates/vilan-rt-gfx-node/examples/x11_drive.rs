@@ -5,6 +5,9 @@
 //!
 //!     x11_drive click <title> <x> <y>    move the pointer there, press, release
 //!     x11_drive resize <title> <w> <h>   ask for the inside to be w x h pixels
+//!     x11_drive focus <title>            give the window the keyboard, as a window
+//!                                        manager does (the display has none, and a
+//!                                        window there is never focused by itself)
 //!     x11_drive close <title>            the close message a window manager sends
 //!
 //! Prints `done` once the server has handled the requests.
@@ -25,8 +28,8 @@ fn main() {
 mod x11 {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
-        AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, MapState,
-        Window,
+        AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, InputFocus,
+        MapState, Window,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
 
@@ -81,6 +84,10 @@ mod x11 {
                         .height(number::<u32>(height)?),
                 )?;
             }
+            ["focus", title] => {
+                let window = find_window(&connection, root, title)?;
+                connection.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)?;
+            }
             ["close", title] => {
                 let window = find_window(&connection, root, title)?;
                 let protocols = connection
@@ -95,7 +102,11 @@ mod x11 {
                     ClientMessageEvent::new(32, window, protocols, [delete_window, 0, 0, 0, 0]);
                 connection.send_event(false, window, EventMask::NO_EVENT, message)?;
             }
-            _ => return Err("expected click, resize or close (see the file's header)".into()),
+            _ => {
+                return Err(
+                    "expected click, resize, focus or close (see the file's header)".into(),
+                );
+            }
         }
         // A round trip: the server has handled every request before this
         // connection closes.

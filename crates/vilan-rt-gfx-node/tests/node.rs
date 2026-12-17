@@ -28,6 +28,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 fn required() -> bool {
     std::env::var_os("VILAN_REQUIRE_GFX").is_some_and(|value| value != "0")
@@ -118,12 +119,19 @@ fn run_with(name: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Out
     }
     // `timeout`: a driver that never ends (node's loop held by a handle the
     // addon failed to release) is a failure with what it printed, not a hang.
+    //
+    // Each run looks for a free display from a number of its own: `-a` looks
+    // and then takes, so runs started at once would take the same one.
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let display = 100 + std::process::id() % 400 * 50 + RUNS.fetch_add(1, Ordering::Relaxed);
     let mut command = Command::new("timeout");
     command
         .args([
             "120",
             "xvfb-run",
             "-a",
+            "-n",
+            &display.to_string(),
             "-s",
             "-screen 0 1024x768x24",
             "node",
@@ -197,6 +205,41 @@ fn the_loop_keeps_its_requirements() {
         assert!(report.contains(shown), "the report lacks {shown}: {report}");
     }
     assert_eq!(output.status.code(), Some(0), "{text}");
+}
+
+/// A run of `closing.cjs`: exit 0, by itself.
+fn closing_case(case: &str, closed: &[&str]) {
+    if !may_run(tools_missing()) {
+        return;
+    }
+    let output = run("closing.cjs", &[case]);
+    if !opened(&output) {
+        return;
+    }
+    let text = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{case}:\n{text}");
+    for line in closed {
+        assert!(text.contains(line), "{case}: no {line:?} in:\n{text}");
+    }
+}
+
+/// The caret of a focused text input blinks on an element timer, which its
+/// window's close does not stop: it held node open, and on Windows the
+/// window, which nothing pumped any more, stayed on the screen.
+#[test]
+fn an_element_timer_left_by_the_last_window_does_not_hold_node_open() {
+    closing_case("timer-left", &["vilan gfx node closing one closed"]);
+}
+
+#[test]
+fn a_window_opened_after_the_last_one_closed_works_and_ends_the_same_way() {
+    closing_case(
+        "reopen",
+        &[
+            "vilan gfx node closing one closed",
+            "vilan gfx node closing two closed",
+        ],
+    );
 }
 
 /// One exit case: its exit code and the trace lines it must show.
