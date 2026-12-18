@@ -34364,3 +34364,7 @@ fn key_spelling(program: &Program, steps: &[KeyLiteralStep]) -> Option<String> {
     }
     Some(spelled)
 }
+
+#[cfg(test)]
+#[path = "import_use_differential_tests.rs"]
+mod import_use_differential_tests;
