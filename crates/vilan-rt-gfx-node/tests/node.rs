@@ -103,6 +103,45 @@ fn driver(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The line the wrapper prints after the driver: its exit code, as the
+/// wrapper's shell saw it.
+const EXIT_MARKER: &str = "vilan-test-exit ";
+
+/// What `xvfb-run` runs: a shell that runs the driver and then says how it
+/// ended. `xvfb-run` returns the driver's exit code only when its own
+/// clean-up works: when removing its temporary directory fails it exits 5
+/// instead, and a driver that exited 1 was read as one that exited 5 (B793).
+/// So the code is taken here, before `xvfb-run` cleans up, and [`exit_code`] reads
+/// it. The line starts with a newline of its own, so it is a whole line after
+/// a driver whose last one was not.
+const WRAPPER: &str =
+    "\"$0\" \"$@\"; code=$?; printf '\\nvilan-test-exit %s\\n' \"$code\"; exit \"$code\"";
+
+/// The driver's exit code from the wrapper's line; `xvfb-run`'s own (or
+/// `timeout`'s) when the wrapper never got to print one.
+fn exit_code(output: &Output) -> Option<i32> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout
+        .lines()
+        .rev()
+        .find(|line| line.starts_with(EXIT_MARKER))
+    else {
+        return output.status.code();
+    };
+    let code = line[EXIT_MARKER.len()..]
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("the wrapper's exit line is {line:?}"));
+    if output.status.code() != Some(code) {
+        // Kept visible: this is B793 happening, and its cause is unknown.
+        eprintln!(
+            "xvfb-run exited {:?} after the driver exited {code}",
+            output.status.code()
+        );
+    }
+    Some(code)
+}
+
 /// Runs a driver under a virtual display of its own, to its end.
 fn run(name: &str, arguments: &[&str]) -> Output {
     run_with(name, arguments, &[])
@@ -134,6 +173,9 @@ fn run_with(name: &str, arguments: &[&str], environment: &[(&str, &str)]) -> Out
             &display.to_string(),
             "-s",
             "-screen 0 1024x768x24",
+            "sh",
+            "-c",
+            WRAPPER,
             "node",
         ])
         .arg(driver(name))
@@ -204,7 +246,7 @@ fn the_loop_keeps_its_requirements() {
     ] {
         assert!(report.contains(shown), "the report lacks {shown}: {report}");
     }
-    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(exit_code(&output), Some(0), "{text}");
 }
 
 /// A run of `closing.cjs`: exit 0, by itself.
@@ -217,7 +259,7 @@ fn closing_case(case: &str, closed: &[&str]) {
         return;
     }
     let text = text(&output);
-    assert_eq!(output.status.code(), Some(0), "{case}:\n{text}");
+    assert_eq!(exit_code(&output), Some(0), "{case}:\n{text}");
     for line in closed {
         assert!(text.contains(line), "{case}: no {line:?} in:\n{text}");
     }
@@ -252,7 +294,7 @@ fn exit_case(case: &str, code: i32, shown: &[&str], absent: &[&str]) {
         return;
     }
     let text = text(&output);
-    assert_eq!(output.status.code(), Some(code), "{case}:\n{text}");
+    assert_eq!(exit_code(&output), Some(code), "{case}:\n{text}");
     for line in shown {
         assert!(text.contains(line), "{case}: no {line:?} in:\n{text}");
     }
@@ -390,7 +432,7 @@ fn pacing_report(environment: &[(&str, &str)]) -> Option<String> {
         return None;
     }
     let text = text(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert_eq!(exit_code(&output), Some(0), "{text}");
     let report = text
         .lines()
         .find_map(|line| line.strip_prefix("REPORT "))
