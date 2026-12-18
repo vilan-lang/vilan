@@ -4046,9 +4046,16 @@ mod tests {
         )
         .unwrap();
         let error = resolve_workspace(&root.join("app"), &sources).expect_err("a miss");
+        // The canonical spelling, as the resolution reports it: a Windows
+        // temp directory reads in its short form (`RUNNER~1`) until it is
+        // canonicalized.
         assert_eq!(
             error.declared_in(),
-            Some(root.join("vilan.toml").as_path()),
+            Some(
+                crate::util::canonical_path(&root)
+                    .join("vilan.toml")
+                    .as_path()
+            ),
             "{error}"
         );
         assert!(error.message().contains("is inherited from"), "{error}");
