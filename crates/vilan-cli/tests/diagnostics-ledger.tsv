@@ -867,3 +867,4 @@ NEW	-	this program reaches `{module}` (its `{symbol}`), which the JavaScript dev
 NEW	-	`{ADDON_OVERRIDE}` names {}, and there is no file there: point it at the dev host's addon
 NEW	-	the JavaScript dev host needs the node addon of vilan {VERSION}, and {} holds
 NEW	-	the JavaScript dev host runs GPU apps through a node addon, and this toolchain has none: looked for
+NEW	-	`[library] version` must be three numbers, `MAJOR.MINOR.PATCH` with no leading zeros (got `{version}`)

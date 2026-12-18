@@ -492,20 +492,21 @@ fn registry_root() -> PathBuf {
     vilan_embedded::default_registry_root()
 }
 
+/// The registry an analysis reads under test, set by the one test that plants
+/// one. Process-wide because an analysis runs on its own compiler thread, not
+/// the test's; harmless to every other test of this binary, which declares no
+/// registry dependency and so never reads it.
 #[cfg(test)]
-thread_local! {
-    /// The registry an analysis on this thread reads, set by a test that
-    /// plants one. Per THREAD so parallel tests never see each other's.
-    static TEST_REGISTRY_ROOT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
+static TEST_REGISTRY_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-/// Under test, the registry a test planted on this thread, or one that does
-/// not exist: no test of this binary may read the developer's own registry.
+/// Under test, the registry a test planted, or one that does not exist: no
+/// test of this binary may read the developer's own registry.
 #[cfg(test)]
 fn registry_root() -> PathBuf {
     TEST_REGISTRY_ROOT
-        .with(|root| root.borrow().clone())
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
         .unwrap_or_else(|| std::env::temp_dir().join("vilan-lsp-tests-have-no-registry"))
 }
 
@@ -15871,7 +15872,9 @@ pub(crate) mod tests {
             "export fun greeting(): str { \"hi\" }\n",
         )
         .unwrap();
-        TEST_REGISTRY_ROOT.with(|root| *root.borrow_mut() = Some(registry.clone()));
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry.clone());
         let program = (
             "src/main.vl",
             "import shapes::greeting;\n\nfun main() {\n\tgreeting();\n}\n",
@@ -15913,7 +15916,9 @@ pub(crate) mod tests {
             "{}",
             problem.message
         );
-        TEST_REGISTRY_ROOT.with(|root| *root.borrow_mut() = None);
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&registry);
     }
