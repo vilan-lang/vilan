@@ -136,7 +136,7 @@ mod report;
 pub(crate) mod shell;
 pub mod ui;
 
-pub use options::open_option;
+pub use options::{open_option, open_refusal, open_unfocused};
 pub use paths::{
     PathBuilder, path, path_builder, path_finish, path_number, path_parse, path_segment,
 };
@@ -603,6 +603,25 @@ pub fn window_refresh_millihertz(id: u32) -> Option<u32> {
     // Asked of the window system with the state not borrowed.
     let window = with_window(id, |slot| slot.window.clone()).flatten()?;
     window.current_monitor()?.refresh_rate_millihertz()
+}
+
+/// The monitors window `id` could be on, each as its top-left corner and
+/// size in physical pixels in the virtual desktop; empty before the window
+/// exists, once it is closed, and where the window system lists none. No
+/// extern reads it: the dev host does, to drop a remembered position that
+/// is no longer on a monitor (gfx-dev-host.md section 4, stage 1).
+pub fn window_monitors(id: u32) -> Vec<(i32, i32, u32, u32)> {
+    // Asked of the window system with the state not borrowed.
+    let Some(window) = with_window(id, |slot| slot.window.clone()).flatten() else {
+        return Vec::new();
+    };
+    window
+        .available_monitors()
+        .map(|monitor| {
+            let (position, size) = (monitor.position(), monitor.size());
+            (position.x, position.y, size.width, size.height)
+        })
+        .collect()
 }
 
 /// `__gfx_window_set(id, which, a, b)` — changes an open window: its

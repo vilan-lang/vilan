@@ -80,6 +80,30 @@ impl ManagedChild {
         self.child.kill()
     }
 
+    /// The direct child's process id.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Reaps the direct child if it has exited, without waiting. A reaped
+    /// child is taken off the signal pipeline under its lock, for the reason
+    /// [`ManagedChild::wait`] gives.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        {
+            let mut registered = forward::registry();
+            let status = self.child.try_wait()?;
+            if status.is_some()
+                && registered.is_some_and(|(held, _)| held == self.child.id() as libc::pid_t)
+            {
+                *registered = None;
+            }
+            Ok(status)
+        }
+        #[cfg(not(unix))]
+        self.child.try_wait()
+    }
+
     /// Reaps the direct child. (On Windows the job's other members are already
     /// terminated by `kill`; they were never this process's children, so there
     /// is nothing to reap for them.) A child the signal pipeline holds is taken

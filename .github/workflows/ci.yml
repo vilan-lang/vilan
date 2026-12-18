@@ -569,7 +569,9 @@ jobs:
   # gfx example built for node and run through it
   # (`crates/vilan-cli/tests/gfx_node.rs`), and `std::ui` through it: every
   # `std::ui` example's windowless mode equal on both hosts
-  # (`crates/vilan-cli/tests/ui_node.rs`, S3); node is set up below.
+  # (`crates/vilan-cli/tests/ui_node.rs`, S3), and `vilan run --watch` and
+  # `--inspect` on a GPU app (`crates/vilan-cli/tests/dev_host.rs`, S4); node
+  # is set up below.
   # Its own cache entry: the compiler's `target/`, the GPU crate's and the
   # addon's.
   gfx:
@@ -605,7 +607,7 @@ jobs:
       # pinned to the version that wrote the committed file.
       - name: cargo-about, at the version the notices were written with
         run: cargo install cargo-about --version 0.9.1 --locked --features cli
-      - name: The GPU crate holds its gates, its goldens match, a window opens, a vilan program draws in one, a std::ui screen lays out to its recorded rectangles, and std::ui's counter and list run by pointer and keyboard, and the node dev host draws the gfx example
+      - name: The GPU crate holds its gates, its goldens match, a window opens, a vilan program draws in one, a std::ui screen lays out to its recorded rectangles, and std::ui's counter and list run by pointer and keyboard, and the node dev host draws the gfx example and runs a std::ui app under --watch and --inspect
         run: scripts/ci-local.sh gfx
 
   # **This is the job to make a required status check** (process.md §2.5, where

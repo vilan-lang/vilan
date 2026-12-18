@@ -310,6 +310,12 @@ leg_webview() {
 #   Linux): every `std::ui` example's windowless mode run natively and under
 #   node, the outputs equal; text indices across the boundary; and the todo
 #   list under node in a window.
+# - gfx-dev-host.md S4: the command line runs a GPU app on the dev host,
+#   `crates/vilan-cli/tests/dev_host.rs`: `vilan run --watch` restarts
+#   `ui-counter` on a save with its window where it was, keeps it running
+#   over a syntax error and ends it with the watcher; `vilan run --inspect`
+#   stops it at a breakpoint in a `.vl` click handler; the info line and the
+#   refusals.
 leg_gfx() {
     status=0
     (
@@ -357,7 +363,7 @@ leg_gfx() {
         rm -f "$notices"
     ) || status=$?
     VILAN_REQUIRE_GFX=1 cargo nextest run -p vilan-cli --test gfx_window --test ui_screen \
-        --test ui_interaction --test gfx_node --test ui_node ||
+        --test ui_interaction --test gfx_node --test ui_node --test dev_host ||
         status=$?
     return "$status"
 }

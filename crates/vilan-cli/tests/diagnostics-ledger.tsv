@@ -526,7 +526,6 @@ row	flagship	key
 502	-	the `rust` backend does not split: route chunks are a browser artifact
 503	-	{native} builds ONE entry, not a workspace: a workspace's legs are a
 504	-	{native} runs ONE entry, not a workspace: a workspace's legs are a
-505	-	{native} has no `--watch` yet: the native round is a full
 506	-	a `context` clause after an UN-PARENTHESIZED closure return type binds to the closure's own return type, which cannot carry one. Parenthesize the closure type to say which clause you mean: {...}
 507	-	{} is not available at expansion time
 508	-	output during evaluation (an inferred fold must be observably silent)
@@ -862,3 +861,9 @@ NEW	-	`Key::fields<Self>()`: inside the trait `{root}`, `Self` is whichever type
 NEW	-	`Key::fields<{root}>()`: `{root}` has no fields a key can name
 NEW	-	`Key::fields<{root}>()`: `{root}` is a resource, and a key cannot reach into a resource's fields
 NEW	-	invalid `[package] backend`: {error}
+NEW	-	this program reaches `{module}` (its `{symbol}`), and its platform is `{other}`: the JavaScript dev host of a GPU app runs on node only
+NEW	-	this program reaches `{module}` (its `{symbol}`), and a JavaScript build of a GPU app is its dev host, which `vilan run` starts (with `--watch` and `--inspect` too): a bundle for it would name the dev host's addon by a path on this machine, so it is not something to ship
+NEW	-	this program reaches `{module}` (its `{symbol}`), which the JavaScript dev host does not run: {why}, and the dev host runs `std::gfx` and `std::ui` only
+NEW	-	`{ADDON_OVERRIDE}` names {}, and there is no file there: point it at the dev host's addon
+NEW	-	the JavaScript dev host needs the node addon of vilan {VERSION}, and {} holds
+NEW	-	the JavaScript dev host runs GPU apps through a node addon, and this toolchain has none: looked for

@@ -84,7 +84,7 @@ pub use macros::macro_world_cache_clear;
 /// compiler's own work that a gate has to be able to assert.
 pub use macros::macro_worlds_compiled;
 pub use manifest::Manifest;
-pub use options::{BuildOptions, Preset};
+pub use options::{BuildOptions, DevHost, Preset};
 pub use owned_modules::OwnedModules;
 pub use span::{Span, Spanned};
 pub use target::{Backend, Platform, PlatformPattern};

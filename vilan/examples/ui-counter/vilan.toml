@@ -7,6 +7,8 @@
 # (`--backend rust` says the same on the command line):
 #
 #   vilan run .              the window
+#   vilan run --watch .      the window on the JavaScript dev host, restarted
+#                            on every save where it was
 #   vilan run . -- --check   the tree driven without a window
 #
 # It needs a GPU adapter (any Vulkan, Metal, DirectX 12 or OpenGL driver, or

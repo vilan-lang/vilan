@@ -9460,16 +9460,19 @@ fn gfx_p1_the_javascript_build_refuses_gfx_by_the_modules_name() {
         &gfx_p1_program(GFX_P1_OPEN),
         "this program reaches `std::gfx` (its `__gfx_",
     );
+    // gfx-dev-host.md R4: the JavaScript build of a GPU app is the dev host,
+    // which `vilan run` starts; a bundle of it is nothing to ship.
     assert_fails_with(
         &gfx_p1_program(GFX_P1_OPEN),
-        "which only the native backend builds: a GPU window is drawn by a renderer linked into \
-         a native binary, and a JavaScript build has none",
+        "and a JavaScript build of a GPU app is its dev host, which `vilan run` starts (with \
+         `--watch` and `--inspect` too): a bundle for it would name the dev host's addon by a \
+         path on this machine, so it is not something to ship",
     );
     // F190: the way out names the manifest setting beside the flag, so a
     // package that always builds natively can say so once.
     assert_fails_with(
         &gfx_p1_program(GFX_P1_OPEN),
-        "and a JavaScript build has none. Build it with `vilan build --backend rust`, or set \
+        "Build the app natively with `vilan build --backend rust`, or set \
          `backend = \"rust\"` under `[package]` in `vilan.toml`",
     );
 }
@@ -9653,8 +9656,7 @@ fn ui_p2_the_javascript_build_refuses_ui_by_the_modules_name() {
     );
     assert_fails_with(
         &ui_p2_program(UI_P2_SCREEN),
-        "which only the native backend builds: its elements are laid out and drawn by the GPU \
-         renderer linked into a native binary, and a JavaScript build has none",
+        "and a JavaScript build of a GPU app is its dev host, which `vilan run` starts",
     );
 }
 

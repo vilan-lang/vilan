@@ -2762,43 +2762,20 @@ fn a_workspace_with_a_native_member_is_refused_naming_the_member() {
 }
 
 #[test]
-fn run_watch_and_inspect_name_the_manifest_key_when_it_chose_native() {
-    // The JS dev loop and node's inspector do not exist natively; with the
-    // key (and no flag) the refusal names the key, not a flag never typed.
-    let dir = backend_package("backend_run_refusals", "backend = \"rust\"\n");
-    // The refusal exits at once; if the key were NOT read, `run --watch`
-    // would start the JavaScript dev loop and never exit. The deadline is
-    // only that regression's failure mode, not an ordering this pin relies on.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vilan"))
-        .args(["run", "--watch", dir.to_str().unwrap()])
-        .env("NO_COLOR", "1")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("run vilan");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while child.try_wait().expect("poll the child").is_none() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("`vilan run --watch` did not refuse: it started a watch loop");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let watched = child.wait_with_output().expect("collect the output");
-    let text = combined(&watched);
-    assert!(
-        !watched.status.success()
-            && text.contains("`backend = \"rust\"` (in ")
-            && text.contains("has no `--watch` yet"),
-        "{text}"
-    );
-    let inspected = vilan_plain(&["run", "--inspect", dir.to_str().unwrap()]);
+fn run_inspect_names_the_manifest_key_when_it_runs_on_the_dev_host() {
+    // node's inspector does not exist natively: with the key (and no flag)
+    // `--inspect` runs on the JavaScript dev host, and its info line names the
+    // key, not a flag never typed (gfx-dev-host.md R3). `--watch`'s line is
+    // `dev_host.rs`'s pin.
+    let dir = backend_package("backend_run_inspect", "backend = \"rust\"\n");
+    let inspected = vilan_plain(&["run", "--inspect=127.0.0.1:0", dir.to_str().unwrap()]);
     let text = combined(&inspected);
     assert!(
-        !inspected.status.success()
-            && text.contains("`backend = \"rust\"` (in ")
-            && text.contains("runs no node"),
+        inspected.status.success()
+            && text.contains(
+                "info: `--inspect` runs on the JavaScript dev host; this package's backend is \
+                 `rust` ("
+            ),
         "{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
