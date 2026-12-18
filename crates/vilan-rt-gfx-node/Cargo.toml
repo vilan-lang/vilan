@@ -21,7 +21,7 @@
 # tests, audit and licence notices.
 [package]
 name = "vilan-rt-gfx-node"
-version = "0.58.0"
+version = "0.59.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "The node addon that runs std::gfx programs on the JavaScript dev host."
