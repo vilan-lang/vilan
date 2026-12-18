@@ -2,10 +2,12 @@
 
 The whole toolchain is one binary. `vilan <command> --help` prints each
 command's flags; this page adds the behavior the one-line help can't
-carry. One rule up front: **`vilan upgrade` is the only command that
-touches the network.** Everything else (builds, dependency resolution,
-tests) works offline (git dependencies are fetched once by the first
-build that needs them, then served from the cache forever). That rule is
+carry. One rule up front: **`vilan upgrade` and `vilan registry add`
+from a URL are the only commands that touch the network.** Everything
+else (builds, dependency resolution, tests) works offline (git
+dependencies are fetched once by the first build that needs them, then
+served from the cache forever, and the local package registry is only
+ever read). That rule is
 about the network; locally, `build` and `run` execute the manifest's
 own build hooks with your own privileges, without prompting — a
 dependency's are never executed, and one that declares them is named in
@@ -1069,6 +1071,70 @@ editor alone.
 
 `vilan upgrade` also prunes the std cache described below while it has
 `~/.vilan` open.
+
+## `vilan registry`
+
+Works on the local package registry: the directory a dependency written
+by version alone, `lucide = "0.1"`, is taken from
+([Registry dependencies](../tour/projects.md#registry-dependencies)).
+It is `~/.vilan/registry` (under your user profile on Windows), or the
+directory `VILAN_REGISTRY` names, and every command, the build's and the
+editor's included, reads the same one. Inside, a package is
+`<name>/<version>/`, the library's own tree, with
+`<version>.source.toml` beside it recording where it came from.
+
+```sh
+vilan registry add ../shapes                    # copy a library directory
+vilan registry add https://github.com/someone/mono/tree/release/1.2/packages/shapes
+vilan registry add --git https://example.com/someone/mono --tag v1.2.0 --dir packages/shapes
+vilan registry link ../shapes                   # point at a directory in place
+vilan registry link --remove shapes             # take the pointer away
+vilan registry list                             # packages, versions, sources, links
+vilan registry remove shapes 1.2.0              # one version
+vilan registry remove shapes                    # every version, and the link
+```
+
+**`add <directory>`** copies the library under the name and `version`
+its `[library]` gives, leaving a repository's `.git` behind. It refuses
+a directory that is not a `[library]`, one with no `version`, and a
+version the registry already holds with a different tree from another
+source: remove that one first, or give the library a new version.
+Adding the same directory again refreshes its entry. The copy is made
+beside the entry and renamed into place, so an interrupted add leaves
+no half package.
+
+**`add <URL>`** copies a library out of a repository, by shelling to
+`git` (your credentials and `insteadOf` rewrites apply; it never waits
+on a password prompt). The GitHub page of a directory,
+`https://github.com/<owner>/<repo>/tree/<ref>/<directory>`, is read as
+the repository, a ref and a directory; a ref may contain `/`, so the
+repository's own branches and tags decide where the ref ends, the
+longest match first. A URL with no `tree/` part, GitHub's or any other,
+is the repository's root at its default branch. `--git <url>` says the
+same with flags: `--tag`, `--rev` or `--branch` (default: the default
+branch) and `--dir` (default: the root). The `.git` suffix is optional
+either way. The ref is resolved to one commit at the add, and the add
+prints it; the entry does not follow the branch afterwards, and running
+the same `add` again takes the branch's new commit and refreshes the
+entry.
+
+**`link <directory>`** writes `<name>/.link`, a text file holding the
+directory's absolute path (a pointer file rather than a symbolic link,
+which Windows makes only with a privilege). A build reads the linked
+library's version each time; when it matches the requirement, the link
+is taken ahead of the copies, and when it does not, the build says it
+passed the link over and uses a copy. A link whose directory is gone is
+an error. **`link --remove <name>`** deletes the pointer and nothing
+else.
+
+**`list`** prints each package with its versions, where each came from
+(a directory, or a repository at a commit), and its link.
+**`remove <name> [version]`** deletes one version, or the package with
+all its versions and its link; a linked directory itself is never
+touched.
+
+A registry package is a dependency like any other: its build hooks do
+not run, and a build names one that declares them.
 
 ## `vilan cache prune`
 

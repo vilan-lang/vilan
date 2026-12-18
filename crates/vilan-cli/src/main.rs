@@ -18,6 +18,7 @@ mod init;
 mod job;
 mod native;
 mod paint;
+mod registry;
 mod upgrade;
 mod watch_log;
 
@@ -329,7 +330,8 @@ enum Command {
         stats: bool,
     },
     /// Update this binary (and `vilan-lsp` beside it) to the newest release.
-    /// This is the only command that touches the network.
+    /// With `vilan registry add <URL>`, the only command that touches the
+    /// network.
     Upgrade {
         /// Report whether a newer release exists without changing anything.
         #[arg(long)]
@@ -343,6 +345,13 @@ enum Command {
     Cache {
         #[command(subcommand)]
         command: CacheCommand,
+    },
+    /// Work on the local package registry (`~/.vilan/registry`, or the
+    /// directory `VILAN_REGISTRY` names): the libraries a manifest takes by
+    /// version, `lucide = "0.1"`.
+    Registry {
+        #[command(subcommand)]
+        command: registry::RegistryCommand,
     },
 }
 
@@ -644,6 +653,7 @@ fn run_cli() -> ExitCode {
             CacheCommand::Clean { dry_run } => cache_clean(dry_run),
             CacheCommand::Warm { file } => cache_warm(file),
         },
+        Command::Registry { command } => registry::run(command),
     }
 }
 
@@ -5021,9 +5031,30 @@ fn resolve_workspace(unit: &Unit) -> Result<Workspace, String> {
 /// The status line goes to **stderr**: it is progress, and stdout has to stay
 /// byte-clean for `build --stdout`. Dim like `vilan upgrade`'s download line,
 /// TTY-gated by `paint` like every other status line.
+///
+/// The same value carries the local registry (`local-registry.md`), which a
+/// version requirement resolves against, read-only; its lines (the version
+/// taken when several matched, a link passed over) go through the same sink.
 fn git_deps() -> vilan_core::git_dep::GitDeps {
     vilan_core::git_dep::GitDeps::fetching(vilan_embedded::default_git_dep_root())
-        .reporting(|message| eprintln!("{}", paint::err(paint::Style::DIM, message)))
+        .with_registry(vilan_embedded::default_registry_root())
+        .reporting(report_status_once)
+}
+
+/// Prints a dependency status line, dim on stderr — once per process,
+/// whichever resolution says it first. A workspace resolves each member (and
+/// a watch each round) on its own, and a line about one shared dependency is
+/// worth reading once, not once per resolution (`local-registry.md` §3.3).
+fn report_status_once(message: &str) {
+    static SAID: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    let first_time = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(message.to_string());
+    if first_time {
+        eprintln!("{}", paint::err(paint::Style::DIM, message));
+    }
 }
 
 /// The same cache root, read-only — for a resolution the build only *asks a
@@ -5033,6 +5064,7 @@ fn git_deps() -> vilan_core::git_dep::GitDeps {
 /// change what the build does in order to describe it.
 fn git_deps_cached() -> vilan_core::git_dep::GitDeps {
     vilan_core::git_dep::GitDeps::cache_only(vilan_embedded::default_git_dep_root())
+        .with_registry(vilan_embedded::default_registry_root())
 }
 
 /// Resolves a unit's workspace and compiles its entry for `platform`, returning the

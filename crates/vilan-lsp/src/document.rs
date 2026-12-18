@@ -450,12 +450,15 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
 /// something to point at. A git dependency the editor hasn't been allowed to
 /// fetch is a warning: that manifest is correct, and `vilan build` is the whole
 /// fix.
+///
+/// A registry dependency (`lucide = "0.1"`) resolves here exactly as in the
+/// CLI: the registry is read, never written and never fetched into, so the
+/// editor's policy changes nothing about it (`local-registry.md` §3.4).
 fn resolve_dependencies(
     root: &Path,
     manifest_path: &Path,
 ) -> (BuildWorkspace, Option<ManifestProblem>) {
-    let git = vilan_core::git_dep::GitDeps::cache_only(vilan_embedded::default_git_dep_root());
-    match vilan_core::manifest::resolve_workspace(root, &git) {
+    match vilan_core::manifest::resolve_workspace(root, &editor_sources()) {
         Ok(workspace) => (workspace, None),
         Err(error) => (
             BuildWorkspace::default(),
@@ -474,6 +477,37 @@ fn resolve_dependencies(
             }),
         ),
     }
+}
+
+/// The editor's dependency sources: the git cache read-only, and the same
+/// local registry the CLI reads (`vilan_embedded::default_registry_root`).
+fn editor_sources() -> vilan_core::git_dep::GitDeps {
+    vilan_core::git_dep::GitDeps::cache_only(vilan_embedded::default_git_dep_root())
+        .with_registry(registry_root())
+}
+
+/// The registry the editor reads: `~/.vilan/registry`, or `VILAN_REGISTRY`.
+#[cfg(not(test))]
+fn registry_root() -> PathBuf {
+    vilan_embedded::default_registry_root()
+}
+
+/// The registry an analysis reads under test, set by the one test that plants
+/// one. Process-wide because an analysis runs on its own compiler thread, not
+/// the test's; harmless to every other test of this binary, which declares no
+/// registry dependency and so never reads it.
+#[cfg(test)]
+static TEST_REGISTRY_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Under test, the registry a test planted, or one that does not exist: no
+/// test of this binary may read the developer's own registry.
+#[cfg(test)]
+fn registry_root() -> PathBuf {
+    TEST_REGISTRY_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("vilan-lsp-tests-have-no-registry"))
 }
 
 /// Whether two paths name the same file. Both sides go through the one
@@ -15814,6 +15848,77 @@ pub(crate) mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The editor resolves a registry dependency as the CLI does: offline,
+    /// from the registry (`local-registry.md` §3.4) — the import resolves, and
+    /// a miss is published on the manifest with the CLI's message.
+    #[test]
+    fn the_editor_resolves_a_registry_dependency() {
+        let registry =
+            std::env::temp_dir().join(format!("vilan_lsp_registry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&registry);
+        let entry = registry.join("shapes").join("0.1.4");
+        std::fs::create_dir_all(entry.join("src")).unwrap();
+        std::fs::write(
+            entry.join("vilan.toml"),
+            "[library]\nname = \"shapes\"\nversion = \"0.1.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            entry.join("src/lib.vl"),
+            "export fun greeting(): str { \"hi\" }\n",
+        )
+        .unwrap();
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry.clone());
+        let program = (
+            "src/main.vl",
+            "import shapes::greeting;\n\nfun main() {\n\tgreeting();\n}\n",
+        );
+        let (dir, document) = analyze_workspace(&[
+            program,
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\n\n[package.dependencies]\nshapes = \"0.1\"\n",
+            ),
+        ]);
+        let messages: Vec<String> = document
+            .published_diagnostics()
+            .iter()
+            .map(|item| item.message.clone())
+            .collect();
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("cannot find module")),
+            "the import resolves through the registry: {messages:?}"
+        );
+        assert!(manifest_diagnostic(&document).is_none(), "{messages:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A miss: the manifest carries the registry's message, as an error.
+        let (dir, document) = analyze_workspace(&[
+            program,
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\n\n[package.dependencies]\nshapes = \"0.2\"\n",
+            ),
+        ]);
+        let problem = manifest_diagnostic(&document).expect("the miss is published");
+        assert!(
+            problem
+                .message
+                .contains("dependency `shapes = \"0.2\"`: no version 0.2.x of `shapes`")
+                && !problem.warning,
+            "{}",
+            problem.message
+        );
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&registry);
     }
 
     // ── the `vilan.toml` diagnostic channel (F5 S5; distribution.md §7's S4

@@ -176,13 +176,15 @@ pub const DEPENDENCY_KEYS: &[Key] = &[
     },
     Key {
         name: "version",
-        documentation: "A registry dependency's version requirement. Registry dependencies \
-                        are not resolved yet.",
+        documentation: "A version prefix to take from the local package registry: \
+                        `\"0.1.3\"` exactly, `\"0.1\"` the highest 0.1.x, `\"0\"` the highest \
+                        0.x.y, `\"*\"` the highest present.",
         values: ValueSet::Open,
     },
     Key {
         name: "registry",
-        documentation: "The registry to fetch from. Not resolved yet.",
+        documentation: "Rejected: there is only the local registry, so a dependency takes \
+                        its package from it by `version` alone.",
         values: ValueSet::Open,
     },
 ];
@@ -277,6 +279,13 @@ pub const TABLES: &[Table] = &[
             Key {
                 name: "name",
                 documentation: "How dependents import this library. A valid identifier.",
+                values: ValueSet::Open,
+            },
+            Key {
+                name: "version",
+                documentation: "The library's own version, `MAJOR.MINOR.PATCH`. Optional, \
+                                but required to enter the local package registry, where \
+                                dependents take it by a version prefix.",
                 values: ValueSet::Open,
             },
             Key {

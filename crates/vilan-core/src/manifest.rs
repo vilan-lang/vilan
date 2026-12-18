@@ -568,6 +568,10 @@ fn prelude_spec(declared: Option<&PreludeDecl>) -> PreludeSpec {
 pub struct Library {
     /// How dependents import this library. Required; a valid identifier.
     pub name: Option<String>,
+    /// The library's own version, `"MAJOR.MINOR.PATCH"` (`local-registry.md`
+    /// R2). Optional in general, required to enter the local registry, whose
+    /// directories are named by it and whose requirements are prefixes of it.
+    pub version: Option<String>,
     pub description: Option<String>,
     /// The base (shared) source root, relative to the manifest. Default `src`.
     pub root: Option<PathBuf>,
@@ -673,8 +677,9 @@ pub struct EntrySection {
 /// dependency) or the table form (`{ version, registry, path, git, tag, rev }`).
 /// A `path` makes it a local *path dependency*, a `git` a *git dependency*
 /// (proposal `distribution.md` §5); `project = true` *inherits* the workspace
-/// root's declaration (§5's rider); with none of them it is a *registry
-/// dependency*, which nothing resolves yet.
+/// root's declaration (§5's rider); a `version` with none of them is a
+/// *registry dependency*, resolved against the local registry
+/// (`local-registry.md`, [`crate::registry`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Dependency {
@@ -773,8 +778,14 @@ pub enum DependencySource<'declaration> {
     /// this name is, resolved against the *project root* (the manifest that
     /// declares it), not the member's directory.
     Inherited,
-    /// A bare version / `registry` dependency: parsed, never resolved.
-    Registry,
+    /// A version requirement against the local registry (`lucide = "0.1"`
+    /// or `{ version = "0.1" }`): a prefix, the highest match winning, after
+    /// which it is a path dependency like the other two (`local-registry.md`
+    /// §3.3–§3.4). The text is kept for messages, which quote the declaration.
+    Registry {
+        text: &'declaration str,
+        requirement: crate::registry::Requirement,
+    },
 }
 
 impl Dependency {
@@ -808,7 +819,7 @@ impl Dependency {
     /// The messages name the mistake and the fix; the caller prefixes them with
     /// the dependency's name (the manifest keys are per-dependency).
     pub fn source(&self) -> Result<DependencySource<'_>, String> {
-        let Dependency::Detailed(DependencyTable {
+        let DependencyTable {
             version,
             registry,
             path,
@@ -818,10 +829,10 @@ impl Dependency {
             branch,
             project,
             build_hooks,
-        }) = self
-        else {
-            // A bare version string.
-            return Ok(DependencySource::Registry);
+        } = match self {
+            // A bare version string: `lucide = "0.1"`.
+            Dependency::Version(text) => return registry_source(text),
+            Dependency::Detailed(table) => table,
         };
         // Inheritance is decided FIRST: `{ project = true, path = "…" }` is a
         // contradiction about where the dependency comes from, and saying so
@@ -872,10 +883,26 @@ impl Dependency {
                     ));
                 }
             }
-            return Ok(match path {
-                Some(path) => DependencySource::Path(path),
-                None => DependencySource::Registry,
-            });
+            if let Some(path) = path {
+                return Ok(DependencySource::Path(path));
+            }
+            // Named and remote registries are not this design
+            // (`local-registry.md` §3.3): the key stays parsed so the refusal
+            // can say so, rather than an unknown-key shrug.
+            if let Some(named) = registry {
+                return Err(format!(
+                    "names the registry `{named}`, and there is only the local one; drop \
+                     `registry` to take it from the local registry by its `version`"
+                ));
+            }
+            return match version {
+                Some(text) => registry_source(text),
+                None => Err(
+                    "declares no source: give it a version (`= \"0.1\"`), a `path`, or a \
+                     `git` repository"
+                        .to_string(),
+                ),
+            };
         };
         if path.is_some() {
             return Err(
@@ -942,6 +969,19 @@ impl Dependency {
             url: url.clone(),
             reference,
         }))
+    }
+}
+
+/// A registry dependency's source, or the reason its requirement is not one —
+/// shared by the bare-string and the table spelling, which mean the same.
+fn registry_source(text: &str) -> Result<DependencySource<'_>, String> {
+    match crate::registry::Requirement::parse(text) {
+        Some(requirement) => Ok(DependencySource::Registry { text, requirement }),
+        None => Err(format!(
+            "has the version requirement `{text}`, which is not a version prefix: write \
+             `\"1\"`, `\"1.2\"`, `\"1.2.3\"` or `\"*\"` (the highest match wins; there are \
+             no ranges)"
+        )),
     }
 }
 
@@ -1767,6 +1807,14 @@ impl Manifest {
             )),
             Some(_) => {}
         }
+        if let Some(version) = &library.version
+            && crate::registry::Version::parse(version).is_none()
+        {
+            errors.push(format!(
+                "`[library] version` must be three numbers, `MAJOR.MINOR.PATCH` with no \
+                 leading zeros (got `{version}`)"
+            ));
+        }
         if let Some(generated) = &library.generated {
             errors.extend(generated_root_problem(
                 "[library]",
@@ -1874,7 +1922,7 @@ impl Manifest {
 
 /// Checks every dependency declaration in the `table` named (`[package.
 /// dependencies]`, …): a malformed git dependency names its mistake, a registry
-/// dependency is still unsupported, and only a *member's* table may inherit —
+/// dependency's key must be a library name, and only a *member's* table may inherit —
 /// the workspace root's own declarations are what inheritance reads. Reported as
 /// errors so a declared dependency is never silently ignored.
 fn validate_dependencies(
@@ -1899,10 +1947,13 @@ fn validate_dependencies(
                  here, so give `{name}` a `path` or a `git` source"
             )),
             Ok(DependencySource::Inherited) => {}
-            Ok(DependencySource::Registry) => errors.push(format!(
-                "registry dependency `{name}` is not yet supported (a dependency is a \
-                 local `path` or a `git` repository today)"
+            // The key IS the registry's package directory, so it must be a
+            // library name — which also keeps it from naming a path.
+            Ok(DependencySource::Registry { .. }) if !is_identifier(name) => errors.push(format!(
+                "registry dependency `{name}` is not a library name (an identifier), so \
+                     the registry cannot hold it; give `{name}` a `path` or a `git` source"
             )),
+            Ok(DependencySource::Registry { .. }) => {}
             Err(problem) => errors.push(format!("dependency `{name}` {problem}")),
         }
     }
@@ -2617,11 +2668,24 @@ fn resolve_dependency_edges(
                 })
                 .declared_in_manifest(manifest),
         };
-        // `validate` has already rejected registry dependencies, malformed
-        // git ones, and an inheriting `[project.dependencies]` entry, so only
-        // resolvable declarations reach here.
+        // `validate` has already rejected malformed declarations and an
+        // inheriting `[project.dependencies]` entry, so only resolvable
+        // declarations reach here.
         let dependency_dir = match declaration.source() {
             Ok(DependencySource::Path(relative)) => declaration_dir.join(relative),
+            // The registry answers a directory, and from here on it is a path
+            // dependency (`local-registry.md` §3.4) — read-only and offline
+            // under every policy, the editor's included.
+            Ok(DependencySource::Registry { text, requirement }) => {
+                let Some(root) = &git.registry_root else {
+                    return Err(attribute(WorkspaceError::broken(format!(
+                        "dependency `{import_name} = \"{text}\"` is a registry dependency, \
+                         and this resolution was given no registry to read"
+                    ))));
+                };
+                crate::registry::resolve(root, import_name, text, &requirement, git.report)
+                    .map_err(attribute)?
+            }
             Ok(DependencySource::Git(source)) => {
                 crate::git_dep::materialize(&source, git, import_name).map_err(|error| {
                     attribute(error.map_message(|message| {
@@ -2629,7 +2693,7 @@ fn resolve_dependency_edges(
                     }))
                 })?
             }
-            Ok(DependencySource::Inherited) | Ok(DependencySource::Registry) | Err(_) => continue,
+            Ok(DependencySource::Inherited) | Err(_) => continue,
         };
         // The dedup map's key AND the cycle set's member. Both must be one
         // canonical form (`windows-support.md` §5): a raw-string fallback lets
@@ -3406,16 +3470,124 @@ mod tests {
         );
     }
 
+    // ── registry dependencies (proposal local-registry.md) ──
+    //
+    // The declaration half: both spellings validate and carry the parsed
+    // prefix; each malformed one names its mistake. The resolution half is
+    // below, beside the workspace tests, and the registry's own behavior (the
+    // table of §3.3, links, misses) is `registry.rs`'s.
+
     #[test]
-    fn registry_dependency_is_rejected() {
-        let manifest =
-            parse("[package]\nname = \"x\"\n[package.dependencies]\ngeometry = \"1.2\"\n");
+    fn a_bare_version_is_a_registry_dependency() {
+        let (manifest, errors) = dependency_declaration("\"0.1\"");
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(
-            manifest
-                .validate()
-                .iter()
-                .any(|e| e.contains("registry dependency"))
+            matches!(
+                source_of(&manifest),
+                DependencySource::Registry {
+                    text: "0.1",
+                    requirement: crate::registry::Requirement::Minor(0, 1)
+                }
+            ),
+            "expected a registry source"
         );
+    }
+
+    #[test]
+    fn the_table_form_of_a_version_means_the_same() {
+        let (manifest, errors) = dependency_declaration("{ version = \"*\" }");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(matches!(
+            source_of(&manifest),
+            DependencySource::Registry {
+                text: "*",
+                requirement: crate::registry::Requirement::Any
+            }
+        ));
+        // ...and it carries the build-hooks grant like any table.
+        let (manifest, errors) =
+            dependency_declaration("{ version = \"0.1.3\", build-hooks = true }");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(manifest.package.as_ref().unwrap().dependencies["shapes"].grants_build_hooks());
+    }
+
+    #[test]
+    fn a_named_registry_stays_refused() {
+        for declaration in [
+            "{ version = \"1.2\", registry = \"crates\" }",
+            "{ registry = \"crates\" }",
+        ] {
+            let (_, errors) = dependency_declaration(declaration);
+            assert!(
+                errors.iter().any(|error| error.contains(
+                    "dependency `shapes` names the registry `crates`, and there is only the \
+                     local one"
+                )),
+                "{declaration}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_requirement_that_is_not_a_prefix_is_refused() {
+        for requirement in ["^1.2", ">=1", "1.2.*", "", "v1", "1.2.3-beta"] {
+            let (_, errors) = dependency_declaration(&format!("\"{requirement}\""));
+            assert!(
+                errors.iter().any(|error| error.contains(&format!(
+                    "dependency `shapes` has the version requirement `{requirement}`, which \
+                     is not a version prefix"
+                ))),
+                "{requirement}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declaration_with_no_source_is_refused() {
+        for declaration in ["{}", "{ build-hooks = true }"] {
+            let (_, errors) = dependency_declaration(declaration);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("dependency `shapes` declares no source")),
+                "{declaration}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registry_dependency_key_must_be_a_library_name() {
+        let manifest =
+            parse("[package]\nname = \"x\"\n[package.dependencies]\n\"../escape\" = \"1.2\"\n");
+        assert!(
+            manifest.validate().iter().any(|error| error
+                .contains("registry dependency `../escape` is not a library name (an identifier)")),
+            "{:?}",
+            manifest.validate()
+        );
+    }
+
+    #[test]
+    fn a_library_version_is_three_numbers() {
+        let accepted = parse("[library]\nname = \"shapes\"\nversion = \"0.1.0\"\n");
+        assert!(accepted.validate().is_empty(), "{:?}", accepted.validate());
+        assert_eq!(accepted.library.unwrap().version.as_deref(), Some("0.1.0"));
+        for refused in ["0.1", "1", "0.1.0-beta", "01.2.3", "latest"] {
+            let manifest = parse(&format!(
+                "[library]\nname = \"shapes\"\nversion = \"{refused}\"\n"
+            ));
+            assert!(
+                manifest
+                    .validate()
+                    .iter()
+                    .any(|error| error.contains(&format!(
+                        "`[library] version` must be three numbers, `MAJOR.MINOR.PATCH` with no \
+                     leading zeros (got `{refused}`)"
+                    ))),
+                "{refused}: {:?}",
+                manifest.validate()
+            );
+        }
     }
 
     // ── git dependencies (proposal/distribution.md §5) ──
@@ -3583,25 +3755,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_bare_version_dependency_is_still_not_yet_supported() {
-        // Unchanged by git dependencies: the registry stub stays a stub, and
-        // now says what a dependency CAN be.
-        for declaration in [
-            "\"1.2\"",
-            "{ version = \"1.2\" }",
-            "{ registry = \"crates\" }",
-        ] {
-            let (_, errors) = dependency_declaration(declaration);
-            assert!(
-                errors.iter().any(|error| error
-                    .contains("registry dependency `shapes` is not yet supported")
-                    && error.contains("`git`")),
-                "{declaration}: {errors:?}"
-            );
-        }
-    }
-
     /// Writes a cache entry by hand: a `[library]` checkout at exactly the key
     /// `source` hashes to. Everything the cache does at *read* time flows
     /// through this — no git, no network.
@@ -3756,6 +3909,149 @@ mod tests {
             "{:?}",
             workspace.packages[0].base_root
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A registry at `<root>/registry` holding `shapes` at each of `versions`
+    /// (each a `[library]` whose `version` matches its directory), plus the
+    /// sources a resolution of `app` can configure against it.
+    fn registry_with(root: &Path, versions: &[&str]) -> GitDeps {
+        let registry = root.join("registry");
+        for version in versions {
+            let entry = registry.join("shapes").join(version);
+            std::fs::create_dir_all(entry.join("src")).expect("create the entry");
+            std::fs::write(
+                entry.join("vilan.toml"),
+                format!("[library]\nname = \"shapes\"\nversion = \"{version}\"\n"),
+            )
+            .expect("write the entry's manifest");
+            std::fs::write(entry.join("src/lib.vl"), "").expect("write the entry's lib.vl");
+        }
+        GitDeps::cache_only(root.join("unused-git-cache")).with_registry(registry)
+    }
+
+    #[test]
+    fn a_registry_dependency_resolves_to_the_highest_match_as_a_path_dependency() {
+        let root = workspace_tree(
+            "registry-resolve",
+            &[
+                (
+                    "app/vilan.toml",
+                    "[package]\nname = \"app\"\n[package.dependencies]\nshapes = \"0.1\"\n",
+                ),
+                ("app/src/main.vl", ""),
+            ],
+        );
+        let sources = registry_with(&root, &["0.1.0", "0.1.2", "0.2.0"]);
+        let workspace = resolve_workspace(&root.join("app"), &sources).expect("it resolves");
+        assert_eq!(workspace.entry_dependencies.len(), 1);
+        assert_eq!(workspace.entry_dependencies[0].0, "shapes");
+        assert!(
+            workspace.packages[0]
+                .base_root
+                .ends_with(Path::new("shapes").join("0.1.2").join("src")),
+            "{:?}",
+            workspace.packages[0].base_root
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_registry_miss_is_a_broken_resolution_naming_the_command() {
+        let root = workspace_tree(
+            "registry-miss",
+            &[
+                (
+                    "app/vilan.toml",
+                    "[package]\nname = \"app\"\n[package.dependencies]\n\
+                     shapes = { version = \"0.3\" }\n",
+                ),
+                ("app/src/main.vl", ""),
+            ],
+        );
+        let sources = registry_with(&root, &["0.2.0"]);
+        let error = resolve_workspace(&root.join("app"), &sources).expect_err("a miss");
+        assert!(!error.is_unfetched(), "{error}");
+        assert!(
+            error
+                .message()
+                .starts_with("dependency `shapes = \"0.3\"`: no version 0.3.x of `shapes`")
+                && error.message().contains("(it has 0.2.0)")
+                && error.message().contains("vilan registry add"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_resolution_given_no_registry_reads_none() {
+        // Every caller states its registry, as it states its git policy: a
+        // resolution handed none must not go looking for the user's.
+        let root = workspace_tree(
+            "registry-none",
+            &[
+                (
+                    "app/vilan.toml",
+                    "[package]\nname = \"app\"\n[package.dependencies]\nshapes = \"0.1\"\n",
+                ),
+                ("app/src/main.vl", ""),
+            ],
+        );
+        let error = resolve_workspace(
+            &root.join("app"),
+            &GitDeps::cache_only(root.join("unused-git-cache")),
+        )
+        .expect_err("no registry");
+        assert!(
+            error.message().contains("was given no registry to read"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_member_inherits_a_registry_dependency_from_the_project() {
+        // R6: declared like a path dependency at the root, taken with
+        // `project = true` — no new rule.
+        let root = workspace_tree(
+            "registry-inherit",
+            &[
+                (
+                    "vilan.toml",
+                    "[project]\npackages = [\"app\"]\n[project.dependencies]\n\
+                     shapes = \"0\"\n",
+                ),
+                (
+                    "app/vilan.toml",
+                    "[package]\nname = \"app\"\n[package.dependencies]\n\
+                     shapes = { project = true }\n",
+                ),
+                ("app/src/main.vl", ""),
+            ],
+        );
+        let sources = registry_with(&root, &["0.1.0", "0.4.1"]);
+        let workspace = resolve_workspace(&root.join("app"), &sources).expect("it inherits");
+        assert_eq!(workspace.entry_dependencies[0].0, "shapes");
+        assert!(
+            workspace.packages[0]
+                .base_root
+                .ends_with(Path::new("shapes").join("0.4.1").join("src")),
+            "{:?}",
+            workspace.packages[0].base_root
+        );
+        // ...and a miss through inheritance is addressed to the project root.
+        std::fs::write(
+            root.join("vilan.toml"),
+            "[project]\npackages = [\"app\"]\n[project.dependencies]\nshapes = \"9\"\n",
+        )
+        .unwrap();
+        let error = resolve_workspace(&root.join("app"), &sources).expect_err("a miss");
+        assert_eq!(
+            error.declared_in(),
+            Some(root.join("vilan.toml").as_path()),
+            "{error}"
+        );
+        assert!(error.message().contains("is inherited from"), "{error}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

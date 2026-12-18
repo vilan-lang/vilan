@@ -3,7 +3,8 @@
 [Hello Vilan](hello-vilan.md#projects-vilantoml) covers the two basic
 manifests: an application (`[package]`) and a library (`[library]`). This
 page is the rest of the manifest's vocabulary — external dependencies,
-pre-build commands, and workspaces — for when a project grows into it.
+the local package registry, pre-build commands, and workspaces — for
+when a project grows into it.
 
 ## Git dependencies
 
@@ -22,6 +23,75 @@ The repository must be a `[library]` with its `vilan.toml` at the root.
 work offline and a moved tag cannot change what you already built.
 Nothing else fetches: the editor uses the cache when it's there and
 never reaches the network.
+
+## Registry dependencies
+
+A dependency can also be named by version alone. It then comes from the
+**local package registry**, a directory on your machine
+(`~/.vilan/registry`, or the directory `VILAN_REGISTRY` names):
+
+```toml
+[package.dependencies]
+lucide = "0.1"                  # the highest 0.1.x in the registry
+shapes = { version = "1.2.3" }  # the table form means the same
+```
+
+The version is a **prefix**, and the highest match wins. There are no
+ranges, and no lock file: the registry is one directory, so there is
+nothing to resolve against but what is in it.
+
+| Written | Takes |
+|---|---|
+| `"0.1.3"` | exactly 0.1.3 |
+| `"0.1"` | the highest 0.1.x present |
+| `"0"` | the highest 0.x.y present |
+| `"*"` | the highest present |
+
+Versions compare number by number, so 0.10.0 is newer than 0.9.0. When
+more than one version matched, a build says which one it took, once, on
+standard error. Once found, a registry package is an ordinary path
+dependency: resolution reads the directory and nothing else, offline,
+in every command and in the editor. A miss names the registry it looked
+in and what it has:
+
+```text
+dependency `lucide = "0.1"`: no version 0.1.x of `lucide` in the registry at
+~/.vilan/registry (it has 0.2.0). Add one with `vilan registry add <directory or URL>`
+```
+
+A package enters the registry under the name and version its own
+manifest gives, so a library that wants to be there states a version,
+three numbers:
+
+```toml
+[library]
+name = "shapes"
+version = "1.2.3"
+```
+
+Three commands put packages there:
+
+```sh
+vilan registry add ../shapes            # copy a library directory
+vilan registry add https://github.com/someone/mono/tree/main/packages/shapes
+vilan registry link ../shapes           # point at a directory that stays where it is
+```
+
+`add` takes a directory, or a repository: the GitHub page of a
+directory (`…/tree/<branch or tag>/<directory>`), a repository URL (its
+root, at the default branch), or `--git <url>` with `--tag`, `--rev` or
+`--branch` and `--dir`. The ref is resolved to one commit when you run
+`add`, and that commit is recorded and printed; running the same `add`
+again takes the branch's new commit. `add` is the one place the
+registry reaches the network.
+
+A **link** is for a library you are working on. A build takes the
+linked directory as it is right now, at the version its manifest states
+at that moment, ahead of the registry's copies. When that version does
+not match what a manifest asks for, the build says the link was passed
+over and uses a copy. A link whose directory is gone is an error rather
+than a quiet fall-back to a stale copy. The [CLI appendix](../appendix/cli.md#vilan-registry)
+has every command and what each refuses.
 
 ## The prelude key
 
@@ -190,6 +260,9 @@ share, so the version lives in one file. A member takes one by name:
 [package.dependencies]
 shapes = { project = true }
 ```
+
+A registry dependency is shared the same way: `shapes = "1.2"` at the
+root, `shapes = { project = true }` in the member.
 
 That is the whole form: `project = true` and nothing else, once per
 dependency you want. It is opt-in on purpose: a member that stays silent

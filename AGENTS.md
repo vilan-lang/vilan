@@ -27,7 +27,11 @@ Rust workspace, seventeen crates, plus the language's own tree:
   the shape of existing messages; `formatter.rs` is `vilan fmt`. Also in this
   crate: `bindgen/` (`vilan bindgen`, generating `external` bindings from
   `.d.ts` files, `proposals/projects/vilan/proposal/bindgen.md`) and `leak_tally.rs` (per-site leak
-  instrumentation the test suite reads — not a compile stage).
+  instrumentation the test suite reads — not a compile stage). A dependency that is not a
+  `path` comes from `git_dep.rs` (a pinned repository, fetched into `~/.vilan/git-deps`) or
+  `registry.rs` (the local package registry, `~/.vilan/registry`, `local-registry.md`: a
+  version prefix resolved offline to a directory, and `vilan registry`'s writes); both answer
+  a directory and `manifest.rs`'s `resolve_dependency_edges` takes it from there.
 - `crates/vilan-cli` — the `vilan` binary and the end-to-end suites
   (`tests/corpus.rs`, `cancellation.rs`, `rpc_http.rs`, `streaming.rs`,
   `transport_robustness.rs`, …).
@@ -41,8 +45,8 @@ Rust workspace, seventeen crates, plus the language's own tree:
   `line_index.rs` is only a newtype speaking `lsp_types` at the protocol edge.
 - `crates/vilan-embedded` — embeds the std source into the binary, and since
   F19 the `vilan-rt` source beside it; it also owns the `~/.vilan` cache layout
-  (`std-cache`, `check-cache`, `git-deps`, `rt-cache`), so nothing else names a
-  cache root.
+  (`std-cache`, `check-cache`, `git-deps`, `rt-cache`) and the local package registry's
+  root (`registry`, or `VILAN_REGISTRY`), so nothing else names a cache root.
 - `crates/vilan-wasm` — the compiler as a WebAssembly module; the web
   playground's engine (`proposals/projects/vilan/proposal/web-playground.md`). The compile logic is
   plain Rust tested natively on the host; the `wasm_bindgen` layer at the
@@ -186,7 +190,8 @@ Rust workspace, seventeen crates, plus the language's own tree:
   per program per data, and malformed data FAILS the program naming the byte. Its screen in
   `ui_screen.rs` (`--icons`) has its own listing and goldens (`tests/ui/icon-rects.txt`,
   `icons-{100,150}.png`). ICON SETS (S4, R11) are generated packages outside std: Lucide's is
-  `vilan/packages/lucide` (a `[library]`, `src/icons` its `generated` root), made by
+  `vilan/packages/lucide` (a `[library]` at `version = "0.1.0"`, taken from the local registry
+  as `lucide = "0.1"`; `src/icons` its `generated` root), made by
   `scripts/lucide-native.mjs` from a pinned `lucide-static` tarball fetched OUTSIDE the
   repository (`generate <package dir> vilan/packages/lucide`; the README has the steps).
   Never edit `src/icons/lib.vl` or `icons.tsv`: `vilan-cli/tests/lucide_package.rs` holds the

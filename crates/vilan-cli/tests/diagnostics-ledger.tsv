@@ -351,7 +351,7 @@ row	flagship	key
 317	-	`[library.layer.{name}]` must declare the platforms it serves (e.g. `platform = ["@process"]`)
 318	-	`[library.layer.{name}]` has an unknown platform `{token}` (expected `node`/`node:24`/`deno`/`bun`/`browser`, or `@process`)
 319	-	`{table} {name}` sets `project = true`, but this IS the project's table: `project = true` is how a member package opts in to a dependency declared here, so give `{name}` a `path` or a `git` source
-320	-	registry dependency `{name}` is not yet supported (a dependency is a local `path` or a `git` repository today)
+320	-	registry dependency `{name}` is not a library name (an identifier), so the registry cannot hold it; give `{name}` a `path` or a `git` source
 321	-	dependency `{name}` {problem}
 322	-	`[[build.hook]]` #{ordinal} has a blank `name`: the name is what the build reports on and what its freshness stamp keys on, so give it one (`name = "lucide"`)
 323	-	`[[build.hook]]` #{ordinal} is missing a `name`: the name is what the build reports on and what its freshness stamp keys on, so give it one (`name = "lucide"`)
@@ -867,3 +867,4 @@ NEW	-	this program reaches `{module}` (its `{symbol}`), which the JavaScript dev
 NEW	-	`{ADDON_OVERRIDE}` names {}, and there is no file there: point it at the dev host's addon
 NEW	-	the JavaScript dev host needs the node addon of vilan {VERSION}, and {} holds
 NEW	-	the JavaScript dev host runs GPU apps through a node addon, and this toolchain has none: looked for
+NEW	-	`[library] version` must be three numbers, `MAJOR.MINOR.PATCH` with no leading zeros (got `{version}`)

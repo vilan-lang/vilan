@@ -25,6 +25,7 @@ appendix/cli.md h3 why-every-interface-becomes-an-external-struct
 appendix/cli.md h3 closed-string-sets
 appendix/cli.md h3 scope
 appendix/cli.md h2 vilan-upgrade
+appendix/cli.md h2 vilan-registry
 appendix/cli.md h2 vilan-cache-prune
 appendix/cli.md h2 vilan-cache-clean
 appendix/cli.md h2 vilan-cache-warm
@@ -780,6 +781,7 @@ tour/platforms.md h2 externs-talking-to-the-host
 tour/platforms.md h2 assets
 tour/projects.md h1 projects-and-dependencies
 tour/projects.md h2 git-dependencies
+tour/projects.md h2 registry-dependencies
 tour/projects.md h2 the-prelude-key
 tour/projects.md h2 what-a-module-exports
 tour/projects.md h2 reserved-names
