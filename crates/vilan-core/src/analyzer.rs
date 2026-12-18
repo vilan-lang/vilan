@@ -5814,6 +5814,12 @@ pub struct Analyzer<'src> {
     /// trait-reach questions that are asked before the post-build passes hand
     /// it over ([`Self::files_reached_by`], B598).
     entry_scope_id: Option<Id>,
+    /// E380: the scope every NON-entry file's top-level scope has as its
+    /// parent once the entry starts walking — the global scope's bindings as
+    /// they stood BEFORE the entry bound anything ([`Self::part_the_entry_from_the_world`]).
+    /// `None` until then, and for an analysis whose entry is itself a module.
+    #[serde(skip)]
+    world_scope_id: Option<Id>,
     prepped_locals: Vec<(Id, &'src str)>,
     // B270: a desugar's scope-independent std references — `(id, module, item)`
     // for each `Node::StdItem`. They resolve through `std`'s own namespace, not
@@ -8761,6 +8767,7 @@ impl<'src> Analyzer<'src> {
             view_return_leaves: HashMap::default(),
             module_scope_ids: HashSet::default(),
             entry_scope_id: None,
+            world_scope_id: None,
             prepped_locals: Vec::new(),
             prepped_std_items: Vec::new(),
             css_scope_depth: 0,
@@ -14250,7 +14257,9 @@ impl<'src> Analyzer<'src> {
             let mut reached_entry_root = false;
             let mut guard = 0usize;
             while let Some(scope_id) = current {
-                if scope_id == global_scope_id {
+                // E380: a file module's chain ends at the world scope, which
+                // stands for the root exactly as the global scope does.
+                if scope_id == global_scope_id || Some(scope_id) == self.world_scope_id {
                     reached_entry_root = true;
                     break;
                 }
@@ -28063,6 +28072,52 @@ impl<'src> Analyzer<'src> {
             .get(&entity_id)
             .copied()
             .unwrap_or_else(|| panic!("failed to get scope of entity: {}", entity_id.0))
+    }
+
+    /// E380: parts the entry's scope from the world's, just before the entry
+    /// file is walked.
+    ///
+    /// The entry walks in the GLOBAL scope, and the global scope is the parent
+    /// of every other file's top-level scope: it is where the bare primitives
+    /// and the root namespaces live. So whatever the entry binds there — its
+    /// imports, its own functions and types — is one step up the scope chain
+    /// from every module. Nothing parted the two but ORDER: a canonical
+    /// analysis resolves the modules before the entry walks, so they never see
+    /// it. Two shapes resolve a module AFTER the entry walks, and in both the
+    /// module read the entry's names as its own: a hot set (M110 S1, the
+    /// editor's keystroke path — the owner's `dp`, imported by `main.vl` alone
+    /// and used in `app.vl` with no import, squiggled by a build and by no
+    /// editor) and the deferred resolve an entry impl forces (B553 — there the
+    /// BUILD accepted a module calling the entry's private function).
+    ///
+    /// So the parting is made structural. A new root scope takes a copy of the
+    /// global scope's bindings as they stand now, before the entry binds one,
+    /// and every scope whose parent is the global scope is re-parented onto
+    /// it. No entry scope exists yet (the walk below creates them), so those
+    /// are exactly the other files' top levels. From here a module's chain
+    /// ends at the world as it was, the entry's chain at the global scope it
+    /// binds into, and every walk of the chain — the value and type lookups,
+    /// the macro namespace, the editor's completion — is right without knowing
+    /// any of this.
+    ///
+    /// The copy holds names and macro names only: nothing is DECLARED in the
+    /// world scope, so the passes that read a scope's declarations find none.
+    fn part_the_entry_from_the_world(&mut self, global_scope_id: Id) {
+        let Some(global) = self.scopes.get(&global_scope_id) else {
+            return;
+        };
+        let name_to_id_map = global.name_to_id_map.clone();
+        let macro_name_to_id = global.macro_name_to_id.clone();
+        let mut world_scope = self.create_scope(None);
+        world_scope.name_to_id_map = name_to_id_map;
+        world_scope.macro_name_to_id = macro_name_to_id;
+        let world_scope_id = self.push_scope(world_scope);
+        for scope in self.scopes.values_mut() {
+            if scope.parent_id == Some(global_scope_id) {
+                scope.parent_id = Some(world_scope_id);
+            }
+        }
+        self.world_scope_id = Some(world_scope_id);
     }
 
     fn create_scope(&mut self, parent_id: Option<Id>) -> Scope<'src> {
@@ -96115,6 +96170,9 @@ fn analyze_over_world<'src>(
     // site and per-function ones, and the whole thing ends in the `None` below.
     if !entry_is_module && !crate::cancel::cancelled() {
         analyzer.set_current_source(SourceId(0));
+        // E380: from here the other files read the world as it stands now,
+        // not what the entry is about to bind into the global scope.
+        analyzer.part_the_entry_from_the_world(global_scope_id);
         analyzer.module_scope_ids.insert(global_scope_id);
         // The entry file's ambient set. The entry walks in the GLOBAL scope, so
         // its prelude is seeded here rather than in the load loop — and seeded

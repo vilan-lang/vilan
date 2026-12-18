@@ -1137,3 +1137,88 @@ async fn e278_a_stage_hint_is_served_on_a_module_reused_after_an_edit_elsewhere(
         "the reused module's head and both stages still hint",
     );
 }
+
+/// E380 (the owner's report): a name the ENTRY imports is not in scope in a
+/// module that does not import it — and the world's re-analysis after an edit
+/// in that module must say so, as the build does. `page` is imported by
+/// `client.vl` alone; `channel.vl` starts using it without an import.
+#[tokio::test]
+async fn e380_a_name_only_the_entry_imports_is_not_in_scope_in_an_edited_module() {
+    let package = Package::new("entry-import");
+    let (service, _socket) = backend();
+    let server = service.inner();
+    open_all(
+        server,
+        &package,
+        &[("client.vl", CLIENT), ("channel.vl", CHANNEL)],
+    )
+    .await;
+    assert_eq!(
+        errors(&shown(server, &package.uri("channel.vl"))),
+        Vec::<String>::new()
+    );
+    let edited = CHANNEL.replace(
+        "\ttotal(Model { count = 3 })",
+        "\tlet _ = page();\n\ttotal(Model { count = 3 })",
+    );
+    assert_ne!(edited, CHANNEL);
+    edit(server, &package.uri("channel.vl"), 2, &edited).await;
+    at_rest(server).await;
+    let shown_errors = errors(&shown(server, &package.uri("channel.vl")));
+    assert!(
+        shown_errors
+            .iter()
+            .any(|message| message.contains("cannot find 'page'")),
+        "the edited module uses a name it never imported: {shown_errors:?}",
+    );
+}
+
+/// E380, the entry's own declarations: a function and a struct the entry
+/// DECLARES (not imports) are as private to it as its imports are. The server
+/// entry here is the declared default, so `orphan.vl` is no part of this; the
+/// client entry's world is the one under edit.
+#[tokio::test]
+async fn e380_the_entrys_own_function_and_type_are_not_in_scope_in_an_edited_module() {
+    let package = Package::new("entry-declares");
+    let (service, _socket) = backend();
+    let server = service.inner();
+    let client = CLIENT.replace(
+        "fun main() {",
+        "struct Hidden {\n\tn: i32,\n}\n\nfun secret(): i32 {\n\tHidden { n = 1 }.n\n}\n\nfun main() {\n\tlet _ = secret();",
+    );
+    assert_ne!(client, CLIENT);
+    open_all(
+        server,
+        &package,
+        &[("client.vl", &client), ("channel.vl", CHANNEL)],
+    )
+    .await;
+    assert_eq!(
+        errors(&shown(server, &package.uri("client.vl"))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors(&shown(server, &package.uri("channel.vl"))),
+        Vec::<String>::new()
+    );
+    let edited = CHANNEL.replace(
+        "\ttotal(Model { count = 3 })",
+        "\tlet _ = secret();\n\tlet _ = Hidden { n = 2 };\n\ttotal(Model { count = 3 })",
+    );
+    assert_ne!(edited, CHANNEL);
+    edit(server, &package.uri("channel.vl"), 2, &edited).await;
+    at_rest(server).await;
+    let shown_errors = errors(&shown(server, &package.uri("channel.vl")));
+    assert!(
+        shown_errors
+            .iter()
+            .any(|message| message.contains("cannot find 'secret'")),
+        "the entry's private function: {shown_errors:?}",
+    );
+    assert!(
+        shown_errors
+            .iter()
+            .any(|message| message.contains("Hidden")),
+        "the entry's private struct: {shown_errors:?}",
+    );
+}
