@@ -1137,6 +1137,11 @@ pub struct Document {
     /// focused document and the [`RETAINED_PROGRAMS`] most recently focused.
     /// See [`ReleasedTables`] and [`Document::release_analysis`].
     released: Option<Box<ReleasedTables>>,
+    /// E381: this analysis's import verdicts, set once by the fade and read by
+    /// Organize Imports when the program is gone. A `OnceLock` because the
+    /// fade is a `&self` question asked under a read guard; a new analysis
+    /// replaces the cell (`adopt_analysis`). See [`ImportVerdicts`].
+    import_verdicts: std::sync::OnceLock<ImportVerdicts>,
     /// F27 R3 (`platform-coloring.md` §8.4 item 2): the items of this file the
     /// analysis above did NOT collect — the platform-fenced twins its
     /// platform excludes (`platform_color::select_twins`), as outermost item
@@ -1665,6 +1670,36 @@ fn find_linked_tags(
         .for_each_child(&mut |child| find_linked_tags(child, offset, out));
 }
 
+/// E381: what one analysis decided about a file's imports — every top-level
+/// import leaf with whether the file uses it, and every module segment the
+/// organizer's second question (E168) rescued — in the analyzed text's
+/// coordinates.
+///
+/// This is the whole of what Organize Imports asks a `Program`, written down:
+/// with it the action is a pure function of the text
+/// ([`Document::organize_from_verdicts`]). It exists because the one caller
+/// that organizes a file the user is NOT in is the save hook. Save All saves
+/// every dirty file, M63 keeps a program for two of them, and a released
+/// document used to sort without pruning — no action at all for a file already
+/// in order — and say nothing, so "organize imports on save" worked for the
+/// last two files touched and silently skipped the rest (the owner's report).
+///
+/// Recorded by the unused-import FADE ([`Document::unused_import_spans`]),
+/// which already answers every leaf and already runs the organizer to learn
+/// its rescues, on every analysis that publishes — so keeping the answers
+/// costs the keystroke path nothing. (Capturing the action's own edits at the
+/// release instead was measured first: a second full pass, 3–35 ms per
+/// released file on a real application and seven of them per keystroke with
+/// eight files open.) Recorded only for an analysis that may prune at all: the
+/// buffer not ahead of it, the file free of diagnostics.
+struct ImportVerdicts {
+    /// Every import leaf's name span, and whether the file uses it.
+    leaves: Vec<(Span, bool)>,
+    /// The module segments `keep_module` answered something other than
+    /// [`ModuleRescue::No`](vilan_core::formatter::ModuleRescue::No) for.
+    rescues: Vec<(Span, vilan_core::formatter::ModuleRescue)>,
+}
+
 /// What Organize Imports does with an import statement whose every leaf pruned
 /// away (E173, E180) — the half of the answer the FADE needs, so that the mark
 /// and the edit can never describe different things.
@@ -2032,6 +2067,7 @@ impl Document {
             // Nothing was analyzed, so nothing was released: this document has
             // no tables to fall back to and never claims otherwise (M63).
             released: None,
+            import_verdicts: std::sync::OnceLock::new(),
             twin_fenced_out: Vec::new(),
             twin_legs: Vec::new(),
             focus: SourceId(0),
@@ -2402,6 +2438,7 @@ impl Document {
             // A fresh analysis holds its program (M63); the server releases it
             // later, if this document is not one of the focused few.
             released: None,
+            import_verdicts: std::sync::OnceLock::new(),
             twin_fenced_out,
             twin_legs,
             focus: SourceId(0),
@@ -2724,6 +2761,7 @@ impl Document {
             package_reach: None,
             landed: LandedSnapshot::default(),
             released: None,
+            import_verdicts: std::sync::OnceLock::new(),
             // E254: a file carrying platform-fenced twins is served from the
             // world too; the twins this world's platform fences out are
             // answered by the legs `install_twin_legs` attaches, views of the
@@ -3415,6 +3453,10 @@ impl Document {
             // released tables are always absent — and THIS document's are
             // cleared below, by the program arriving.
             released: _,
+            // E381: the verdicts are the analysis's own — normally still
+            // unset here, since the fade that records them runs at the
+            // publish after this landing.
+            import_verdicts,
             twin_fenced_out,
             mut twin_legs,
             // M104: which source of the program this document is, and whose
@@ -3453,6 +3495,9 @@ impl Document {
         // so the fallback is dropped rather than left to shadow it — and a
         // document that is released again captures the new program's tables.
         self.released = None;
+        // E381: and so do the import verdicts — the incoming analysis's
+        // replace them, and the next fade records them if it has none yet.
+        self.import_verdicts = import_verdicts;
         self.index_time = index_time;
         self.diagnostics = diagnostics;
         self.diagnostic_sources = diagnostic_sources;
@@ -3533,6 +3578,13 @@ impl Document {
         // a moment ago, and the way to guarantee that is to ask the same
         // function rather than to re-implement it here.
         let symbols = self.document_symbols();
+        // E381: and the import verdicts, which Organize Imports goes on
+        // answering from. The unused-import fade recorded them when this
+        // analysis published; a document that never published its paint asks
+        // the fade here, for the record it leaves.
+        if self.import_verdicts.get().is_none() {
+            let _ = self.unused_import_spans();
+        }
         let Some(program) = self.program.as_ref() else {
             return false;
         };
@@ -7413,6 +7465,14 @@ impl Document {
         // live buffer. The Organize Imports action itself refuses while the
         // snapshots diverge (S3), so there the two texts are equal.
         let source = self.analyzed_text();
+        // E381: a released document answers from the verdicts its last
+        // analysis recorded — the save hook asks this of files the user is not
+        // in, and without them it would sort and never prune.
+        if !self.program.is_some()
+            && let Some(organized) = self.organize_from_verdicts()
+        {
+            return organized;
+        }
         // Prune only against a fresh, diagnostic-free analysis of THIS buffer: a
         // stale or broken document (a mid-edit unresolved name might be about to
         // use an import) sorts but never prunes.
@@ -7439,7 +7499,29 @@ impl Document {
                 let keep_module = |module_span: Span| {
                     self.import_module_is_used(program, module_span, &import_spans, &context)
                 };
-                vilan_core::formatter::organize_import_runs(source, &keep, &keep_module)
+                let organized =
+                    vilan_core::formatter::organize_import_runs(source, &keep, &keep_module);
+                // E381's differential, run by every test that organizes a
+                // file: the verdicts must organize exactly as the program
+                // does, or a released file would be saved differently from a
+                // focused one.
+                #[cfg(test)]
+                {
+                    let _ = self.unused_import_spans();
+                    let from_program: Option<Vec<(Span, String)>> =
+                        organized.as_ref().map(|edits| {
+                            edits
+                                .iter()
+                                .map(|edit| (edit.span, edit.replacement.clone()))
+                                .collect()
+                        });
+                    assert_eq!(
+                        self.organize_from_verdicts(),
+                        from_program,
+                        "E381: the import verdicts organize differently from the program",
+                    );
+                }
+                organized
             }
             None => vilan_core::formatter::organize_import_runs(source, &|_| true, &|_| {
                 vilan_core::formatter::ModuleRescue::No
@@ -7545,10 +7627,21 @@ impl Document {
             })
             .collect();
         if leaves.iter().all(|(_, used)| *used) {
+            // E381: "every import is used" is a verdict too.
+            let _ = self.import_verdicts.set(ImportVerdicts {
+                leaves,
+                rescues: Vec::new(),
+            });
             return Vec::new();
         }
-        let emptied =
+        let (emptied, rescues) =
             self.rewritten_import_statements(program, source, &import_spans, &context, &leaves);
+        // E381: the record Organize Imports answers from once the program is
+        // released — the tally and the rescues this pass just computed.
+        let _ = self.import_verdicts.set(ImportVerdicts {
+            leaves: leaves.clone(),
+            rescues,
+        });
         leaves
             .into_iter()
             .filter(|(_, used)| !used)
@@ -7632,7 +7725,10 @@ impl Document {
         import_spans: &[Span],
         context: &ImportUseContext<'_>,
         leaves: &[(Span, bool)],
-    ) -> Vec<(Span, EmptiedStatement)> {
+    ) -> (
+        Vec<(Span, EmptiedStatement)>,
+        Vec<(Span, vilan_core::formatter::ModuleRescue)>,
+    ) {
         let emptied = |statement: Span| {
             let mut saw_one = false;
             for (leaf, used) in leaves {
@@ -7646,7 +7742,7 @@ impl Document {
             saw_one
         };
         if !import_spans.iter().any(|statement| emptied(*statement)) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         // The leaf question, answered from the tally above rather than asked
         // again: this run exists to learn where `keep_module` is reached, and
@@ -7666,9 +7762,10 @@ impl Document {
             rescue
         };
         let _ = vilan_core::formatter::organize_import_runs(source, &keep, &keep_module);
-        widened
-            .into_inner()
-            .into_iter()
+        let rescues = widened.into_inner();
+        let fates = rescues
+            .iter()
+            .cloned()
             .filter_map(|(module_span, rescue)| {
                 let statement = *import_spans
                     .iter()
@@ -7699,7 +7796,49 @@ impl Document {
                 };
                 Some((statement, EmptiedStatement::Rewritten(rewritten)))
             })
-            .collect()
+            .collect();
+        (fates, rescues)
+    }
+
+    /// E381: Organize Imports from the verdicts alone — the same organizer run
+    /// [`Self::organize_import_edits`] makes against the program, with each of
+    /// its two questions answered from the record. `None` when there is no
+    /// record to answer from, or it is not about the text on screen.
+    ///
+    /// The leaf question is the fade's own replay
+    /// ([`Self::rewritten_import_statements`] already runs the organizer this
+    /// way to learn the rescues); the module question can only be reached at a
+    /// segment that replay reached, since the run is deterministic in its leaf
+    /// answers, so a segment with no recorded rescue is one that answered `No`.
+    fn organize_from_verdicts(&self) -> Option<Vec<(Span, String)>> {
+        if self.is_stale() || !self.diagnostics.is_empty() {
+            return None;
+        }
+        let verdicts = self.import_verdicts.get()?;
+        let keep = |leaf_span: Span| {
+            verdicts
+                .leaves
+                .iter()
+                .find(|(leaf, _)| *leaf == leaf_span)
+                .is_none_or(|(_, used)| *used)
+        };
+        let keep_module = |module_span: Span| {
+            verdicts
+                .rescues
+                .iter()
+                .find(|(module, _)| *module == module_span)
+                .map_or(vilan_core::formatter::ModuleRescue::No, |(_, rescue)| {
+                    rescue.clone()
+                })
+        };
+        let edits =
+            vilan_core::formatter::organize_import_runs(self.analyzed_text(), &keep, &keep_module)?;
+        Some(
+            edits
+                .into_iter()
+                .map(|edit| (edit.span, edit.replacement))
+                .collect(),
+        )
     }
 
     /// The local bindings nothing in this file reads (E114's declarations

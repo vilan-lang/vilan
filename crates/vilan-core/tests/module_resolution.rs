@@ -11080,3 +11080,128 @@ fn b711_a_value_step_s_meaning_is_in_the_struct_s_interface_fingerprint() {
     );
     assert_eq!(interface(base), interface(&body), "a body edit");
 }
+
+// ---- E380: the entry file's names are the entry's -------------------------
+//
+// The entry walks in the global scope, which every other file's top level sits
+// under, so anything it binds there — an import, a function, a struct — was
+// one scope walk away from every module. Order hid it: a module usually
+// resolves before the entry walks. An `impl` written in the entry defers the
+// whole resolve until after it (B553), and then a module read the entry's
+// private names as if it had imported them. Every package here has that impl
+// and a module that calls its method, which is what forces the deferral.
+
+const E380_MAIN: &str = "import pkg::app::app;\nimport pkg::helper::helper;\n\n\
+     impl i32 {\n\tfun twice(self): i32 {\n\t\tself * 2\n\t}\n}\n\n\
+     struct Local {\n\tvalue: i32,\n}\n\n\
+     fun secret(x: i32): i32 {\n\tx\n}\n\n\
+     fun main() {\n\tlet _ = secret(helper(1)).twice();\n\tlet _ = Local { value = 1 };\n\tapp();\n}\n";
+const E380_HELPER: &str = "export fun helper(x: i32): i32 {\n\tx\n}\n";
+
+fn e380_errors(app: &str) -> Vec<String> {
+    analyze_package(
+        &[
+            ("main.vl", E380_MAIN),
+            ("helper.vl", E380_HELPER),
+            ("app.vl", app),
+        ],
+        "main.vl",
+        Platform::default(),
+    )
+}
+
+/// The premise of the three refusals below: the package is otherwise clean,
+/// and the module does reach the entry's impl.
+#[test]
+fn e380_the_package_checks_when_the_module_uses_only_what_it_may() {
+    let errors = e380_errors("export fun app() {\n\tlet _ = 4.twice();\n}\n");
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn e380_a_module_does_not_see_the_entrys_private_function() {
+    let errors = e380_errors("export fun app() {\n\tlet _ = secret(8);\n\tlet _ = 4.twice();\n}\n");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("cannot find 'secret'")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn e380_a_module_does_not_see_what_the_entry_imports() {
+    let errors = e380_errors("export fun app() {\n\tlet _ = helper(8);\n\tlet _ = 4.twice();\n}\n");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("cannot find 'helper'")),
+        "{errors:#?}"
+    );
+}
+
+#[test]
+fn e380_a_module_does_not_see_the_entrys_private_type() {
+    let errors = e380_errors(
+        "export fun app() {\n\tlet _: Local = Local { value = 2 };\n\tlet _ = 4.twice();\n}\n",
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("Local")),
+        "{errors:#?}"
+    );
+}
+
+/// The same leak with a name that exists elsewhere: the entry declares a
+/// private `max` of one argument, and a module that imports no `max` calls
+/// `max(1, 2)`. It bound to the entry's and was refused for its argument
+/// count; what it is told now is the thing that is true, with the import that
+/// fixes it.
+#[test]
+fn e380_a_modules_unimported_name_is_not_bound_to_the_entrys_private_one() {
+    let errors = analyze_package(
+        &[
+            (
+                "main.vl",
+                "import pkg::app::app;\n\nimpl i32 {\n\tfun twice(self): i32 {\n\t\tself * 2\n\t}\n}\n\n\
+                 fun max(x: i32): i32 {\n\tx.twice()\n}\n\n\
+                 fun main() {\n\tlet _ = max(1);\n\tprint(app());\n}\n",
+            ),
+            (
+                "app.vl",
+                "export fun app(): i32 {\n\tlet _ = 4.twice();\n\tmax(1, 2)\n}\n",
+            ),
+        ],
+        "main.vl",
+        Platform::default(),
+    );
+    assert_eq!(
+        errors,
+        ["cannot find 'max' in this scope; import it first (`import std::math::max;`)"],
+    );
+}
+
+/// A guard, not a pin of the fix — it held before E380 too: the entry
+/// declares its own `print`, shadowing the prelude's for itself, and a
+/// module's `print` is still the prelude's. Parting the entry from the other
+/// files copies the names they share, and this is the copy not having taken
+/// the entry's shadow with it.
+#[test]
+fn e380_a_module_keeps_the_preludes_name_when_the_entry_shadows_it() {
+    let errors = analyze_package(
+        &[
+            (
+                "main.vl",
+                "import pkg::app::app;\n\nimpl i32 {\n\tfun twice(self): i32 {\n\t\tself * 2\n\t}\n}\n\n\
+                 fun print(x: i32, y: i32): i32 {\n\tx + y\n}\n\n\
+                 fun main() {\n\tlet _ = print(1, 2);\n\tapp();\n}\n",
+            ),
+            (
+                "app.vl",
+                "export fun app() {\n\tlet _ = 4.twice();\n\tprint(\"module\");\n}\n",
+            ),
+        ],
+        "main.vl",
+        Platform::default(),
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+}

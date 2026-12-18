@@ -596,6 +596,16 @@ pub const CLASS_EDITS: &[Edit] = &[
         seed: None,
         replacements: &[("\titems.push(1);\n", "\titems.push(1);\n\titems.push(2);\n")],
     },
+    // E380: `use_it` is imported by `main.vl` and by nothing else. A module
+    // that resolves after the entry walked (the hot set does) read the
+    // entry's bindings through the scope they both sat under, so the
+    // incremental analysis accepted what a clean one refuses.
+    Edit {
+        label: "a module starts using a name only the entry imports (E380)",
+        file: "side.vl",
+        seed: None,
+        replacements: &[("\t2\n", "\tlet _ = use_it();\n\t2\n")],
+    },
 ];
 
 /// S4's std bump: std's own `math::minmax` edited under the analysis (an
