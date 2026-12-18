@@ -1222,3 +1222,149 @@ async fn e380_the_entrys_own_function_and_type_are_not_in_scope_in_an_edited_mod
         "the entry's private struct: {shown_errors:?}",
     );
 }
+
+/// The on-save source action for `uri`, asked the way the editor's save hook
+/// asks it: by kind alone, for the whole file. Answers the replacement texts
+/// of the one action offered — empty when none is.
+async fn on_save_action(server: &Backend, uri: &Url, kind: CodeActionKind) -> Vec<String> {
+    let answer = server
+        .code_action(CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::default(),
+            context: CodeActionContext {
+                diagnostics: Vec::new(),
+                only: Some(vec![kind]),
+                trigger_kind: None,
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .await
+        .expect("an on-save action request is answered");
+    answer
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|action| match action {
+            CodeActionOrCommand::CodeAction(action) => action.edit?.changes,
+            CodeActionOrCommand::Command(_) => None,
+        })
+        .flat_map(|changes| changes.into_values().flatten())
+        .map(|edit| edit.new_text)
+        .collect()
+}
+
+fn retained(server: &Backend) -> Vec<Url> {
+    server
+        .focus
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// E381 (the owner's report): Save All prunes the unused imports of EVERY
+/// file it saves, not only of the two whose programs the server still holds.
+///
+/// Four documents open, each carrying one import nothing uses, and
+/// [`RETAINED_PROGRAMS`] is two — so two of the four have dropped to their
+/// editor tables (M63). The save hook asks each for Organize Imports, one
+/// after another with nothing between them. Before the fix a released
+/// document had no program to judge its imports by and answered sort-only,
+/// which for an already sorted file is no action at all: the import stayed,
+/// silently, in every file but the last two the user had touched.
+#[tokio::test]
+async fn e381_save_all_prunes_the_imports_of_every_open_file() {
+    let package = Package::new("save-all");
+    let (service, _socket) = backend();
+    let server = service.inner();
+    let names = ["client.vl", "views.vl", "channel.vl", "model.vl"];
+    let texts =
+        [CLIENT, VIEWS, CHANNEL, MODEL].map(|text| format!("import std::math::minmax;\n{text}"));
+    let opened: Vec<(&str, &str)> = names
+        .iter()
+        .copied()
+        .zip(texts.iter().map(String::as_str))
+        .collect();
+    open_all(server, &package, &opened).await;
+    for name in names {
+        assert_eq!(
+            errors(&shown(server, &package.uri(name))),
+            Vec::<String>::new(),
+            "{name} is clean, so its imports may be pruned",
+        );
+    }
+    let held = |server: &Backend| {
+        names
+            .iter()
+            .filter(|name| {
+                server
+                    .documents
+                    .get(&package.uri(name))
+                    .is_some_and(|document| document.holds_program())
+            })
+            .count()
+    };
+    // The premise: more documents open than programs kept.
+    assert_eq!(held(server), crate::document::RETAINED_PROGRAMS);
+    let before = retained(server);
+    for name in names {
+        let replacements = on_save_action(
+            server,
+            &package.uri(name),
+            CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+        )
+        .await;
+        assert!(
+            !replacements.is_empty(),
+            "{name}: Organize Imports offers the prune",
+        );
+        assert!(
+            replacements.iter().all(|text| !text.contains("minmax")),
+            "{name}: the unused import is pruned: {replacements:?}",
+        );
+    }
+    // A save is not the caret: it neither moved the retained pair nor took a
+    // program back for a file the user is not in.
+    assert_eq!(retained(server), before);
+    at_rest(server).await;
+    assert_eq!(held(server), crate::document::RETAINED_PROGRAMS);
+}
+
+/// E381's other on-save action: a file the user is not in still has its
+/// `auto` types kept current by a save (`vilan.autoTypes.onSave`).
+#[tokio::test]
+async fn e381_save_all_keeps_the_auto_types_of_a_released_file_current() {
+    let package = Package::new("save-all-auto");
+    let (service, _socket) = backend();
+    let server = service.inner();
+    let views = VIEWS.replace("fun page(): i32 {", "fun page(): auto {");
+    assert_ne!(views, VIEWS);
+    open_all(
+        server,
+        &package,
+        &[
+            ("views.vl", &views),
+            ("client.vl", CLIENT),
+            ("channel.vl", CHANNEL),
+            ("model.vl", MODEL),
+        ],
+    )
+    .await;
+    assert!(
+        !server
+            .documents
+            .get(&package.uri("views.vl"))
+            .expect("open")
+            .holds_program(),
+        "the premise: views.vl has dropped to its tables",
+    );
+    let replacements = on_save_action(
+        server,
+        &package.uri("views.vl"),
+        CodeActionKind::new("source.fixAll.vilan.auto"),
+    )
+    .await;
+    assert!(
+        replacements.iter().any(|text| text.contains("i32")),
+        "the bare `auto` is filled: {replacements:?}",
+    );
+}

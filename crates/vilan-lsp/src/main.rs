@@ -1497,6 +1497,31 @@ mod code_action_tests {
         ])));
         assert!(!organize_imports_requested(&Some(vec![])));
     }
+
+    // E381: which requests are a save's and not the caret's. The lightbulb
+    // names no kind, or `quickfix`/`refactor`; a save hook names `source`
+    // kinds and nothing else.
+    #[test]
+    fn only_a_request_naming_source_kinds_alone_is_a_saves() {
+        use super::asks_only_for_source_actions as a_saves;
+        assert!(a_saves(&Some(vec![
+            CodeActionKind::SOURCE_ORGANIZE_IMPORTS
+        ])));
+        assert!(a_saves(&Some(vec![
+            CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+            CodeActionKind::new("source.fixAll.vilan.auto"),
+        ])));
+        assert!(a_saves(&Some(vec![CodeActionKind::SOURCE])));
+        assert!(!a_saves(&None));
+        assert!(!a_saves(&Some(vec![])));
+        assert!(!a_saves(&Some(vec![CodeActionKind::QUICKFIX])));
+        assert!(!a_saves(&Some(vec![
+            CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+            CodeActionKind::QUICKFIX,
+        ])));
+        // A kind that merely STARTS with the word is not under it.
+        assert!(!a_saves(&Some(vec![CodeActionKind::new("sourcery")])));
+    }
 }
 
 #[cfg(test)]
@@ -5868,7 +5893,15 @@ impl LanguageServer for Backend {
             }
             let uri = params.text_document.uri;
             // M63: a caret request, and one the program answers — focus it.
-            self.focus(&uri);
+            // E381: unless it is the save hook's, which names a `source` kind
+            // and nothing else. A save follows no caret: Save All asks this of
+            // every dirty file in one burst, and focusing each one threw the
+            // user's working pair out of the retained set and started a
+            // re-analysis per file saved. A released document answers these
+            // kinds from what it captured at its release.
+            if !asks_only_for_source_actions(&params.context.only) {
+                self.focus(&uri);
+            }
             let Some(document) = self.documents.get(&uri) else {
                 return Ok(None);
             };
@@ -6181,6 +6214,23 @@ fn action_kind_requested(only: &Option<Vec<CodeActionKind>>, kind: &CodeActionKi
                 .as_str()
                 .strip_prefix(requested.as_str())
                 .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// E381: whether a code-action request is one only a save hook (or a
+/// `source.*` command) makes — every kind it names sits under `source`. The
+/// lightbulb's request names no kind, or `quickfix`/`refactor`, and that one
+/// follows the caret.
+fn asks_only_for_source_actions(only: &Option<Vec<CodeActionKind>>) -> bool {
+    only.as_ref().is_some_and(|kinds| {
+        !kinds.is_empty()
+            && kinds.iter().all(|kind| {
+                kind == &CodeActionKind::SOURCE
+                    || kind
+                        .as_str()
+                        .strip_prefix(CodeActionKind::SOURCE.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            })
     })
 }
 
