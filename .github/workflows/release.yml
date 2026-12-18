@@ -215,6 +215,12 @@ jobs:
   build:
     needs: [gate, fmt, clippy, audit]
     strategy:
+      # Every leg runs to its own end. The first dry run with the addon (S5)
+      # failed on one macOS leg and cancelled the other macOS leg and the
+      # Windows one mid-build, so one red hid whatever the other two had to
+      # say - the same reason ci.yml's matrix and `.config/nextest.toml` turn
+      # fail-fast off. `publish` needs every leg either way.
+      fail-fast: false
       # Each leg also builds the JavaScript dev host's node addon
       # (`crates/vilan-rt-gfx-node`, gfx-dev-host.md S5) and packs it into the
       # SAME archive, at its root, under its versioned name, with its notices
@@ -334,6 +340,20 @@ jobs:
         run: |
           cargo build --release --locked --target ${{ matrix.addon_target }} \
             --manifest-path crates/vilan-rt-gfx-node/Cargo.toml --target-dir target/gfx-node
+      # A `cdylib`'s install name on macOS is the path it was LINKED at, which
+      # is under the build home and which no `--remap-path-prefix` reaches (the
+      # first dry run's arm leg was red on exactly that). Nothing reads it:
+      # node opens the addon by path. So it is set to the file's own name, and
+      # the library is signed again, ad hoc: a changed load command invalidates
+      # the linker's signature, and an arm64 process will not map a library
+      # whose signature does not verify. The smoke below loads it.
+      - name: The addon's install name is not a build path (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          install_name_tool -id "@rpath/${{ matrix.addon_file }}" "$ADDON_BUILT"
+          codesign --force --sign - "$ADDON_BUILT"
+          otool -D "$ADDON_BUILT"
       # The addon, on Linux: a glibc build against glibc 2.28, in the
       # manylinux_2_28 image for the runner's architecture, pinned by digest
       # in the script, with this runner's own Rust toolchain mounted in and
@@ -358,6 +378,9 @@ jobs:
             # which a basic regex would swallow and then never match.
             if grep -qF "$BUILD_HOME" "$binary"; then
               echo "$binary embeds the build home directory — remap failed"
+              # Where, so one run says what to fix (best effort: `strings`
+              # is not on every runner's PATH).
+              strings -a "$binary" 2> /dev/null | grep -F "$BUILD_HOME" | head -n 5 || true
               exit 1
             fi
           done
