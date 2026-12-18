@@ -76,16 +76,27 @@ pub fn locate_addon() -> Result<PathBuf, String> {
     locate_beside(directory)
 }
 
+/// This toolchain's addon in `directory`, if it is there: the versioned name
+/// first, then the plain one. What [`locate_addon`] finds beside `vilan`, and
+/// what `vilan upgrade` checks before it fetches one (S5).
+pub fn addon_beside(directory: &Path) -> Option<PathBuf> {
+    let (stem, extension) = addon_name();
+    [
+        directory.join(format!("{stem}-{VERSION}.{extension}")),
+        directory.join(format!("{stem}.{extension}")),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
 /// [`locate_addon`]'s search of one directory.
 fn locate_beside(directory: &Path) -> Result<PathBuf, String> {
+    if let Some(found) = addon_beside(directory) {
+        return Ok(found);
+    }
     let (stem, extension) = addon_name();
     let versioned = directory.join(format!("{stem}-{VERSION}.{extension}"));
     let plain = directory.join(format!("{stem}.{extension}"));
-    for candidate in [&versioned, &plain] {
-        if candidate.is_file() {
-            return Ok(candidate.clone());
-        }
-    }
     // Another toolchain's addon, by its versioned name.
     let others: Vec<String> = std::fs::read_dir(directory)
         .into_iter()
@@ -112,10 +123,13 @@ fn locate_beside(directory: &Path) -> Result<PathBuf, String> {
     }
     Err(format!(
         "the JavaScript dev host runs GPU apps through a node addon, and this toolchain has \
-         none: looked for {} and {} beside `vilan`. Build it from a source checkout with \
-         `cargo build --release --manifest-path crates/vilan-rt-gfx-node/Cargo.toml` and \
-         point `{ADDON_OVERRIDE}` at the library it writes, or run the app natively: \
-         `vilan run --backend rust`, without `--watch` or `--inspect`",
+         none: looked for {} and {} beside `vilan`. An installed toolchain gets it from \
+         `vilan upgrade` or by re-running the installer, which put it beside `vilan`. From a \
+         source checkout, `scripts/install-dev.sh` installs it beside the binaries it \
+         installs, or build it with `cargo build --release --manifest-path \
+         crates/vilan-rt-gfx-node/Cargo.toml` and point `{ADDON_OVERRIDE}` at the library it \
+         writes. Or run the app natively: `vilan run --backend rust`, without `--watch` or \
+         `--inspect`",
         versioned.display(),
         plain.display()
     ))
@@ -308,6 +322,8 @@ mod tests {
         assert!(
             message.contains("this toolchain has none: looked for")
                 && message.contains(ADDON_OVERRIDE)
+                && message.contains("`vilan upgrade` or by re-running the installer")
+                && message.contains("`scripts/install-dev.sh` installs it")
                 && message.contains("`vilan run --backend rust`"),
             "{message}"
         );

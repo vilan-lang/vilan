@@ -54,3 +54,11 @@ x11rb = { version = "=0.13.2", features = ["xtest"] }
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+
+# Shipped beside the toolchain (gfx-dev-host.md S5), so stripped as its
+# binaries are (the root `Cargo.toml`'s `[profile.release]`): no symbol table,
+# and fewer places for a build-machine path to hide. The exports node looks up
+# stay: they are the dynamic symbol table, which stripping keeps. 17 MB
+# against 23 MB unstripped on Linux.
+[profile.release]
+strip = true

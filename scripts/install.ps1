@@ -4,7 +4,9 @@
 #   irm https://github.com/vilan-lang/vilan/releases/latest/download/install.ps1 | iex
 #
 # Idempotent: re-running it updates in place. It only ever touches the install
-# directory, the *user* PATH and — when VS Code's `code` is on PATH — the user's
+# directory (the binaries, their notices, and the JavaScript dev host's node
+# addon the archive carries beside them, whose other versions it removes), the
+# *user* PATH and — when VS Code's `code` is on PATH — the user's
 # VS Code extensions, so it needs no administrator rights. The Vilan
 # extension is installed alongside the toolchain (E229): an editor extension
 # older than its language server silently lacks what the server's release
@@ -141,7 +143,45 @@ function Main {
                 Move-Item -LiteralPath $installed -Destination "$installed.old" -Force
             }
         }
+        # The JavaScript dev host's node addon (`vilan run --watch` of a GPU
+        # app loads it into node), by its versioned name, when the archive
+        # carries one (releases before it did not).
+        $shipped = $null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $workdir $asset))
+        try {
+            $shipped = $zip.Entries | Where-Object { $_.Name -match '^vilan_rt_gfx_node-.+\.dll$' } |
+                Select-Object -First 1 -ExpandProperty Name
+        } finally {
+            $zip.Dispose()
+        }
+        # Every addon already here, of any version, is removed: the archive's
+        # takes its place, and another version is one the loader refuses
+        # anyway (an addon must be its toolchain's). One a running node holds
+        # cannot be removed, and is renamed aside like the executables, so the
+        # archive's own can land; when even that fails it is left, silently,
+        # and the next run sweeps it.
+        if ($shipped) {
+            foreach ($existing in @(Get-ChildItem -LiteralPath $binDir -Filter 'vilan_rt_gfx_node-*.dll*' -ErrorAction SilentlyContinue)) {
+                try {
+                    Remove-Item -LiteralPath $existing.FullName -Force -ErrorAction Stop
+                } catch {
+                    if ($existing.Name -like '*.dll') {
+                        try {
+                            Remove-Item -LiteralPath "$($existing.FullName).old" -Force -ErrorAction SilentlyContinue
+                            Move-Item -LiteralPath $existing.FullName -Destination "$($existing.FullName).old" -Force -ErrorAction Stop
+                        } catch {
+                        }
+                    }
+                }
+            }
+        }
         Expand-Archive -LiteralPath (Join-Path $workdir $asset) -DestinationPath $binDir -Force
+        if ($shipped) {
+            $devHost = "JavaScript dev host: installed its node addon, $shipped (``vilan run --watch`` of a GPU app runs on it)"
+        } else {
+            $devHost = 'JavaScript dev host: this release carries no node addon'
+        }
 
         # The toolchain is in place; an editor that refuses the extension is
         # reported, never a reason to call the install failed.
@@ -172,6 +212,7 @@ function Main {
     $version = & (Join-Path $binDir 'vilan.exe') --version
     Say ""
     Say "installed $version to $binDir"
+    Say $devHost
     Say $extension
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')

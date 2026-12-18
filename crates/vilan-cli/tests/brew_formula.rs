@@ -404,6 +404,19 @@ fn the_formula_installs_both_binaries_and_smoke_tests_the_version() {
         "the third-party notices ship when the archive carries them (F10; \
          conditional so the formula still installs archives from older releases)"
     );
+    // S5: the dev host's addon beside the binary `current_exe` resolves to
+    // (the keg's `bin/vilan`), and its notices; a glob, so an archive from a
+    // release before the addon shipped installs too.
+    assert!(
+        formula.contains(r#"bin.install Dir["libvilan_rt_gfx_node-*.{so,dylib}"]"#),
+        "the formula does not install the dev host's addon beside `vilan`"
+    );
+    assert!(
+        formula.contains(
+            r#"prefix.install "THIRD-PARTY-NOTICES-gfx-node.txt" if File.exist?("THIRD-PARTY-NOTICES-gfx-node.txt")"#
+        ),
+        "the addon's notices ship when the archive carries them"
+    );
     assert!(
         formula.contains(r##"assert_match version.to_s, shell_output("#{bin}/vilan --version")"##),
         "`brew test vilan` must run the compiler and see this version — which is \

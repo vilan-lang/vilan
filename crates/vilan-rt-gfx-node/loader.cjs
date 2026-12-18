@@ -61,6 +61,34 @@ function addonFile() {
     }
 }
 
+// The oldest glibc the Linux addon loads on: node's own floor, and the one
+// the release links it against (manylinux_2_28, gfx-dev-host.md S5).
+const GLIBC_FLOOR = [2, 28];
+
+// On Linux, refuses a node the addon cannot load into, before it is opened:
+// the toolchain's Linux binaries are musl builds, but the addon must match
+// the C library of the node that loads it, and it is a glibc build. Opening it
+// anyway fails in the dynamic loader with a message about symbol versions or
+// a missing `libc.so.6` and nothing about why. glibc's version is the one
+// node's diagnostic report reads at run time; a node built against musl
+// reports none.
+function refuseCLibrary() {
+    if (process.platform !== "linux") return;
+    let runtime;
+    try {
+        runtime = process.report.getReport().header.glibcVersionRuntime;
+    } catch {
+        runtime = undefined;
+    }
+    if (typeof runtime !== "string") {
+        throw new Error(`the \`std::gfx\` dev host's addon is a glibc build, and this node (${process.version}) is not built against glibc (a musl build, as on Alpine Linux): run the dev host on a node built against glibc ${GLIBC_FLOOR.join(".")} or later, or run the app natively with \`vilan run --backend rust\``);
+    }
+    const [major, minor] = runtime.split(".").map(Number);
+    if (major < GLIBC_FLOOR[0] || (major === GLIBC_FLOOR[0] && minor < GLIBC_FLOOR[1])) {
+        throw new Error(`the \`std::gfx\` dev host's addon needs glibc ${GLIBC_FLOOR.join(".")} or later, and this system's is ${runtime}: run the app natively with \`vilan run --backend rust\``);
+    }
+}
+
 // `process.exit` inside an episode: what the call unwinds with.
 class DeferredExit extends Error {
     constructor(code) {
@@ -80,6 +108,7 @@ function load(options = {}) {
     if (!(offered >= NAPI_VERSION)) {
         throw new Error(`the \`std::gfx\` dev host needs N-API ${NAPI_VERSION} (node 18 or later), and this node (${process.version}) offers N-API ${offered}: install node 18 or later, or run the app natively with \`vilan run --backend rust\``);
     }
+    refuseCLibrary();
     const file = options.addon || path.join(__dirname, addonFile());
     const module = { exports: {} };
     try {

@@ -215,18 +215,43 @@ jobs:
   build:
     needs: [gate, fmt, clippy, audit]
     strategy:
+      # Each leg also builds the JavaScript dev host's node addon
+      # (`crates/vilan-rt-gfx-node`, gfx-dev-host.md S5) and packs it into the
+      # SAME archive, at its root, under its versioned name, with its notices
+      # beside it as `THIRD-PARTY-NOTICES-gfx-node.txt`: an installed toolchain
+      # runs a GPU app under `vilan run --watch` with no compiler. The asset
+      # list does not change.
+      #
+      # `addon_target` is the addon's own target. On Linux it is NOT the
+      # leg's: the toolchain is musl so it runs anywhere, but an addon must
+      # match the C library of the `node` that loads it, which is glibc on
+      # nearly every desktop - so the Linux legs build a glibc addon, against
+      # glibc 2.28 in a manylinux_2_28 container, and assert that floor.
+      # `addon_file` is the library as cargo writes it; the archive names it
+      # `<stem>-<version>.<extension>`, which is what `vilan` looks for beside
+      # itself and what the installers sweep other versions of.
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
+            addon_target: x86_64-unknown-linux-gnu
+            addon_file: libvilan_rt_gfx_node.so
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+            addon_target: aarch64-unknown-linux-gnu
+            addon_file: libvilan_rt_gfx_node.so
           - target: x86_64-apple-darwin
             runner: macos-latest
+            addon_target: x86_64-apple-darwin
+            addon_file: libvilan_rt_gfx_node.dylib
           - target: aarch64-apple-darwin
             runner: macos-latest
+            addon_target: aarch64-apple-darwin
+            addon_file: libvilan_rt_gfx_node.dylib
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+            addon_target: x86_64-pc-windows-msvc
+            addon_file: vilan_rt_gfx_node.dll
     runs-on: ${{ matrix.runner }}
     # Load-bearing, not decoration: each leg's cross target is installed for
     # the toolchain the ACTION names, and rust-toolchain.toml (the formatter's
@@ -284,14 +309,54 @@ jobs:
           fi
           echo "BUILD_HOME=$build_home" >> "$GITHUB_ENV"
           export RUSTFLAGS="--remap-path-prefix=$build_home=~ --remap-path-prefix=$build_root=/vilan"
+          echo "RUSTFLAGS=$RUSTFLAGS" >> "$GITHUB_ENV"
           cargo build --release --target ${{ matrix.target }} -p vilan-cli -p vilan-lsp
+          # The addon's version must be the toolchain's, or the loader refuses
+          # it; `bump-version.sh` keeps them together, and a release that
+          # somehow split them must not ship. (`[^"]*` and not `.*"$`: the
+          # Windows checkout may end its lines in CR.)
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' crates/vilan-cli/Cargo.toml)"
+          addon_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' crates/vilan-rt-gfx-node/Cargo.toml)"
+          if [ -z "$version" ] || [ "$version" != "$addon_version" ]; then
+              echo "the toolchain is '$version' and its node addon '$addon_version': run scripts/bump-version.sh"
+              exit 1
+          fi
+          # The addon's file in the archive: cargo's name with the version
+          # before the extension.
+          addon_file="${{ matrix.addon_file }}"
+          echo "ADDON_BUILT=target/gfx-node/${{ matrix.addon_target }}/release/$addon_file" >> "$GITHUB_ENV"
+          echo "ADDON_SHIPPED=${addon_file%.*}-$version.${addon_file##*.}" >> "$GITHUB_ENV"
+      # The addon, on macOS and Windows: for the leg's own target, with the
+      # same remapping, out of its own lockfile.
+      - name: Build the dev host's addon
+        if: "!contains(matrix.target, 'linux')"
+        shell: bash
+        run: |
+          cargo build --release --locked --target ${{ matrix.addon_target }} \
+            --manifest-path crates/vilan-rt-gfx-node/Cargo.toml --target-dir target/gfx-node
+      # The addon, on Linux: a glibc build against glibc 2.28, in the
+      # manylinux_2_28 image for the runner's architecture, pinned by digest
+      # in the script, with this runner's own Rust toolchain mounted in and
+      # the same remapping (`RUSTFLAGS`, exported above).
+      - name: Build the dev host's addon (glibc 2.28, manylinux_2_28)
+        if: contains(matrix.target, 'linux')
+        shell: bash
+        run: scripts/gfx-addon-manylinux.sh ${{ matrix.addon_target }} target/gfx-node
+      # The floor, asserted: no symbol version above GLIBC_2.28, and no
+      # library beyond the C runtime's own.
+      - name: The addon loads on glibc 2.28
+        if: contains(matrix.target, 'linux')
+        shell: bash
+        run: scripts/check-glibc-floor.sh "$ADDON_BUILT" 2.28
       - name: No build-machine paths in the binaries
         shell: bash
         run: |
-          for binary in vilan vilan-lsp; do
+          # The addon too: it ships beside them.
+          for binary in "target/${{ matrix.target }}/release/vilan$EXE" \
+                        "target/${{ matrix.target }}/release/vilan-lsp$EXE" "$ADDON_BUILT"; do
             # -F, not a regex: the Windows home is spelled with backslashes,
             # which a basic regex would swallow and then never match.
-            if grep -qF "$BUILD_HOME" "target/${{ matrix.target }}/release/$binary$EXE"; then
+            if grep -qF "$BUILD_HOME" "$binary"; then
               echo "$binary embeds the build home directory — remap failed"
               exit 1
             fi
@@ -304,8 +369,11 @@ jobs:
           cp "target/${{ matrix.target }}/release/vilan" \
              "target/${{ matrix.target }}/release/vilan-lsp" \
              LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt dist/
+          cp "$ADDON_BUILT" "dist/$ADDON_SHIPPED"
+          cp crates/vilan-rt-gfx-node/THIRD-PARTY-NOTICES.txt dist/THIRD-PARTY-NOTICES-gfx-node.txt
           tar -czf "vilan-${{ matrix.target }}.tar.gz" -C dist \
-              vilan vilan-lsp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt
+              vilan vilan-lsp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt \
+              "$ADDON_SHIPPED" THIRD-PARTY-NOTICES-gfx-node.txt
       - name: Package (Windows)
         if: runner.os == 'Windows'
         # A `.zip` is the Windows convention, and what `install.ps1` and
@@ -322,7 +390,36 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/vilan.exe",
                     "target/${{ matrix.target }}/release/vilan-lsp.exe",
                     LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.txt dist/
+          # The dev host's addon under its versioned name, and its notices
+          # (the Build step's `ADDON_BUILT` / `ADDON_SHIPPED`).
+          Copy-Item $env:ADDON_BUILT "dist/$env:ADDON_SHIPPED"
+          Copy-Item crates/vilan-rt-gfx-node/THIRD-PARTY-NOTICES.txt dist/THIRD-PARTY-NOTICES-gfx-node.txt
           Compress-Archive -Path dist/* -DestinationPath "vilan-${{ matrix.target }}.zip"
+      # The SMOKE (gfx-dev-host.md S5): the archive just packaged, unpacked
+      # into an empty directory, runs a GPU `std::ui` app on the dev host with
+      # only that directory's `vilan` and the addon beside it - the N-API
+      # lookup, the glibc floor on Linux and the version check, on the system
+      # the archive is for. Windowless (`--check`): no display, no GPU. Every
+      # leg but `x86_64-apple-darwin`, which is cross-built on an arm runner
+      # and cannot run its own target there.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.target != 'x86_64-apple-darwin'
+        with:
+          node-version: 24
+      - name: Unpack the archive for the smoke
+        if: matrix.target != 'x86_64-apple-darwin' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/smoke"
+          tar -xzf "vilan-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP/smoke"
+      - name: Unpack the archive for the smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Expand-Archive -LiteralPath "vilan-${{ matrix.target }}.zip" -DestinationPath "$env:RUNNER_TEMP/smoke"
+      - name: The shipped toolchain runs a GPU app on the dev host
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: scripts/dev-host-smoke.sh "$RUNNER_TEMP/smoke"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}

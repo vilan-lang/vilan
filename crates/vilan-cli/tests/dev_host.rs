@@ -15,7 +15,9 @@
 //!    --watch`, and its absence where nothing was overridden.
 //! 4. Each refusal's message: `vilan build --backend js` of a GPU app (R4),
 //!    `std::window` on the dev host (R10), deno and bun (R11), an old node, a
-//!    missing addon, an addon of another version.
+//!    missing addon, an addon of another version; and S5's two refusals of a
+//!    Linux node the glibc addon cannot load into (a musl build, a glibc older
+//!    than 2.28), with the floor itself let through.
 //!
 //! The window tests run as `ui_node.rs` does: on Linux with `xvfb-run`,
 //! `cargo`, `node` and a software Vulkan adapter, skipped otherwise with the
@@ -767,6 +769,8 @@ fn a_missing_addon_is_refused_saying_where_it_looked() {
         &[
             "the JavaScript dev host runs GPU apps through a node addon, and this toolchain has \
              none: looked for",
+            "An installed toolchain gets it from `vilan upgrade` or by re-running the installer",
+            "`scripts/install-dev.sh` installs it beside the binaries it installs",
             "`vilan run --backend rust`",
         ],
     );
@@ -798,25 +802,21 @@ fn a_missing_addon_is_refused_saying_where_it_looked() {
     );
 }
 
-#[test]
-fn an_old_node_is_refused_saying_what_it_offers_and_what_is_needed() {
+/// `vilan run` of a GPU app under a node that `preload` (a `--require`d
+/// script) dresses up as another; answers what it said, which must be a
+/// refusal without a stack. Any file stands in for the addon: every refusal
+/// here comes before it is opened.
+fn refused_under_a_node_that(test: &str, preload: &str) -> Option<Output> {
     if found("node").is_none() {
         eprintln!("skipped: no `node` on PATH");
-        return;
+        return None;
     }
-    let directory = gpu_package("refuse-node", "");
-    // node 16 as far as the program can tell.
-    let older = directory.join("older.cjs");
-    std::fs::write(
-        &older,
-        "Object.defineProperty(process, \"versions\", { value: { ...process.versions, napi: \"7\", node: \"16.20.2\" } });\n\
-         Object.defineProperty(process, \"version\", { value: \"v16.20.2\" });\n",
-    )
-    .expect("the stand-in");
+    let directory = gpu_package(test, "");
+    let script = directory.join("stand-in.cjs");
+    std::fs::write(&script, preload).expect("the stand-in");
     let output = vilan()
         .args(["run", "."])
         .current_dir(&directory)
-        // Any file: the version is checked before the addon is opened.
         .env("VILAN_GFX_NODE_ADDON", env!("CARGO_BIN_EXE_vilan"))
         // With `/`: inside the quotes `NODE_OPTIONS` reads a `\` as an escape,
         // which ate every separator of a Windows path.
@@ -824,11 +824,29 @@ fn an_old_node_is_refused_saying_what_it_offers_and_what_is_needed() {
             "NODE_OPTIONS",
             format!(
                 "--require \"{}\"",
-                older.display().to_string().replace('\\', "/")
+                script.display().to_string().replace('\\', "/")
             ),
         )
         .output()
         .expect("run vilan");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !said.contains("    at "),
+        "the refusal came with a stack:\n{said}"
+    );
+    Some(output)
+}
+
+#[test]
+fn an_old_node_is_refused_saying_what_it_offers_and_what_is_needed() {
+    // node 16 as far as the program can tell.
+    let Some(output) = refused_under_a_node_that(
+        "refuse-node",
+        "Object.defineProperty(process, \"versions\", { value: { ...process.versions, napi: \"7\", node: \"16.20.2\" } });\n\
+         Object.defineProperty(process, \"version\", { value: \"v16.20.2\" });\n",
+    ) else {
+        return;
+    };
     failed_saying(
         &output,
         &[
@@ -836,11 +854,73 @@ fn an_old_node_is_refused_saying_what_it_offers_and_what_is_needed() {
              (v16.20.2) offers N-API 7: install node 18 or later",
         ],
     );
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !said.contains("    at "),
-        "the refusal came with a stack:\n{said}"
+}
+
+/// A node on Linux, whose diagnostic report says `glibc` (a version) or not
+/// (`null`: a musl build's report has no `glibcVersionRuntime`). The platform
+/// is Linux's on every system, so the pins run on Windows and macOS too,
+/// where the check itself never fires for a real node.
+fn a_linux_node_with_glibc(glibc: Option<&str>) -> String {
+    let header = match glibc {
+        Some(version) => format!("{{ glibcVersionRuntime: \"{version}\" }}"),
+        None => "{}".to_string(),
+    };
+    format!(
+        "Object.defineProperty(process, \"platform\", {{ value: \"linux\" }});\n\
+         Object.defineProperty(process, \"report\", {{ value: {{ ...process.report, \
+         getReport: () => ({{ header: {header} }}) }} }});\n"
+    )
+}
+
+#[test]
+fn a_node_built_against_musl_is_refused_before_the_addon_is_opened() {
+    let Some(output) = refused_under_a_node_that("refuse-musl", &a_linux_node_with_glibc(None))
+    else {
+        return;
+    };
+    failed_saying(
+        &output,
+        &[
+            "error: the `std::gfx` dev host's addon is a glibc build, and this node (v",
+            ") is not built against glibc (a musl build, as on Alpine Linux): run the dev host \
+             on a node built against glibc 2.28 or later, or run the app natively with \
+             `vilan run --backend rust`",
+        ],
     );
+}
+
+#[test]
+fn a_glibc_older_than_the_floor_is_refused_naming_both_versions() {
+    let Some(output) =
+        refused_under_a_node_that("refuse-glibc", &a_linux_node_with_glibc(Some("2.17")))
+    else {
+        return;
+    };
+    failed_saying(
+        &output,
+        &[
+            "error: the `std::gfx` dev host's addon needs glibc 2.28 or later, and this \
+             system's is 2.17: run the app natively with `vilan run --backend rust`",
+        ],
+    );
+}
+
+#[test]
+fn a_glibc_at_the_floor_is_let_through_to_the_addon() {
+    // 2.28 passes the check, and the stand-in addon (the `vilan` binary) is
+    // then opened, which fails in the dynamic loader: the refusal is that
+    // failure, not the floor's.
+    let Some(output) =
+        refused_under_a_node_that("floor-glibc", &a_linux_node_with_glibc(Some("2.28")))
+    else {
+        return;
+    };
+    failed_saying(
+        &output,
+        &["cannot load the `std::gfx` dev host's addon at "],
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("needs glibc"), "{said}");
 }
 
 #[test]

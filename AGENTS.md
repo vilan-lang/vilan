@@ -280,7 +280,16 @@ Rust workspace, seventeen crates, plus the language's own tree:
   `crates/vilan-cli/tests/gfx_node.rs`, `ui_node.rs` (every `std::ui` example's windowless
   mode prints the same on both hosts, and one runs in a window under node) and `dev_host.rs`
   (the watch restart, the breakpoint, the info line and the refusals) drive it through
-  `vilan run`.
+  `vilan run`. It SHIPS (S5): every release archive carries it at its root as
+  `<stem>-<version>.<ext>` with `THIRD-PARTY-NOTICES-gfx-node.txt`; on Linux it is a glibc
+  build linked against glibc 2.28 in a digest-pinned manylinux_2_28 container
+  (`scripts/gfx-addon-manylinux.sh`, asserted by `scripts/check-glibc-floor.sh`) beside the
+  musl toolchain, and `loader.cjs` refuses a musl node or an older glibc before opening it.
+  `scripts/dev-host-smoke.sh` runs `ui-counter --check` on the dev host from an unpacked
+  archive (release.yml on each leg that runs its own target; the `gfx` leg on a hand-made
+  one). `install.sh`, `install.ps1`, `vilan upgrade`, `npm-package.sh`, `brew-formula.sh`
+  and `install-dev.sh` place it beside `vilan` and sweep other versions; `bump-version.sh`
+  refreshes the excluded crates' lockfiles so `--locked` builds survive a bump.
   Its own tests (`tests/node.rs`, drivers in `tests/js/`) run under node in a window under xvfb;
   `VILAN_GFX_NODE_TEST_VSYNC_HZ` and `VILAN_GFX_NODE_TEST_NO_DESCRIPTOR` are their test-only
   switches (a present that waits for a refresh; X11 driven as Windows is).

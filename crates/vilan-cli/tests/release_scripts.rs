@@ -1380,6 +1380,176 @@ fn the_release_commit_stages_every_workspace_members_manifest() {
     );
 }
 
+/// S5: the release commit stages every lockfile the bump refreshes — the
+/// workspace's and each excluded crate's own (`crates/*/Cargo.lock`): left
+/// unstaged, the tag's tree would hold a lock at the old version, and every
+/// `cargo build --locked` of that crate (the release's addon build) fails.
+#[test]
+fn the_release_commit_stages_every_lockfile_the_bump_refreshes() {
+    let root = repository_root();
+    let script = fs::read_to_string(root.join("scripts").join("cut-release.sh"))
+        .expect("read scripts/cut-release.sh");
+    let start = script
+        .find("release_files() {")
+        .expect("cut-release.sh defines `release_files`");
+    let end = start
+        + script[start..]
+            .find("\n}\n")
+            .expect("`release_files` has a closing brace")
+        + 3;
+    let listed = Command::new("sh")
+        .current_dir(&root)
+        .arg("-c")
+        .arg(format!("{}\nrelease_files", &script[start..end]))
+        .output()
+        .expect("run release_files");
+    assert!(listed.status.success(), "release_files failed");
+    let staged: std::collections::BTreeSet<String> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter(|line| line.ends_with("Cargo.lock"))
+        .map(str::to_string)
+        .collect();
+    let mut locks: std::collections::BTreeSet<String> = fs::read_dir(root.join("crates"))
+        .expect("list crates/")
+        .flatten()
+        .filter(|entry| entry.path().join("Cargo.lock").is_file())
+        .map(|entry| format!("crates/{}/Cargo.lock", entry.file_name().to_string_lossy()))
+        .collect();
+    assert!(
+        locks.contains("crates/vilan-rt-gfx-node/Cargo.lock"),
+        "the addon keeps a lockfile of its own"
+    );
+    locks.insert("Cargo.lock".to_string());
+    assert_eq!(staged, locks);
+}
+
+/// S5: `bump-version.sh` leaves EVERY lockfile a `--locked` build reads at the
+/// new version — the workspace's, and each crate's outside it, whose lock
+/// records its own version and its path dependencies'. Before S5 it refreshed
+/// the workspace's only, and `cargo build --locked` of the dev host's addon
+/// (how the release builds it) failed after every bump.
+///
+/// A fixture tree in the repository's shape: a workspace of one member that
+/// excludes two crates, `outer` (a path dependency on `inner`) and `inner`,
+/// each with its own lockfile; no registry dependency, so nothing reaches the
+/// network. `npm` is a shim (the extension's bump is not this pin's subject).
+#[test]
+fn the_bump_refreshes_the_lockfiles_of_the_crates_outside_the_workspace() {
+    let Some(cargo) = locate("cargo") else {
+        eprintln!("skipped: no `cargo` on PATH");
+        return;
+    };
+    let root = support::scratch_root().join(format!("vilan-bump-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |relative: &str, text: &str| {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+        fs::write(path, text).expect("write a fixture file");
+    };
+    fs::create_dir_all(root.join("scripts")).expect("scripts/");
+    fs::copy(
+        repository_root().join("scripts/bump-version.sh"),
+        root.join("scripts/bump-version.sh"),
+    )
+    .expect("copy the script");
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/member\"]\nexclude = [\"crates/outer\", \"crates/inner\"]\n\
+         resolver = \"2\"\n",
+    );
+    let package = |name: &str, extra: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}")
+    };
+    write("crates/member/Cargo.toml", &package("member", ""));
+    write(
+        "crates/outer/Cargo.toml",
+        &package(
+            "outer",
+            "\n[dependencies]\ninner = { path = \"../inner\" }\n\n[workspace]\n",
+        ),
+    );
+    write(
+        "crates/inner/Cargo.toml",
+        &package("inner", "\n[workspace]\n"),
+    );
+    for name in ["member", "outer", "inner"] {
+        write(&format!("crates/{name}/src/lib.rs"), "");
+    }
+    write("CHANGELOG.md", "## Unreleased\n");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).expect("bin/");
+    write_shim(&bin.join("npm"), "#!/bin/sh\nexit 0\n");
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::iter::once(
+                cargo.parent().expect("cargo's directory").to_path_buf(),
+            ))
+            .chain(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_default(),
+            )),
+    )
+    .expect("a PATH");
+    let cargo_in = |directory: &str, arguments: &[&str]| {
+        Command::new(&cargo)
+            .args(arguments)
+            .current_dir(root.join(directory))
+            .env("PATH", &path)
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .expect("run cargo")
+    };
+    // The three lockfiles, at 0.1.0.
+    for directory in [".", "crates/outer", "crates/inner"] {
+        let output = cargo_in(directory, &["generate-lockfile", "--offline"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let bumped = Command::new("sh")
+        .arg("scripts/bump-version.sh")
+        .arg("0.2.0")
+        .current_dir(&root)
+        .env("PATH", &path)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .expect("run bump-version.sh");
+    assert!(
+        bumped.status.success(),
+        "the bump failed:\n{}{}",
+        String::from_utf8_lossy(&bumped.stdout),
+        String::from_utf8_lossy(&bumped.stderr)
+    );
+
+    for (lock, packages) in [
+        ("Cargo.lock", &["member"][..]),
+        ("crates/outer/Cargo.lock", &["outer", "inner"][..]),
+        ("crates/inner/Cargo.lock", &["inner"][..]),
+    ] {
+        let text = fs::read_to_string(root.join(lock)).expect("read a lockfile");
+        for package in packages {
+            assert!(
+                text.contains(&format!("name = \"{package}\"\nversion = \"0.2.0\"")),
+                "{lock} does not record {package} at 0.2.0:\n{text}"
+            );
+        }
+    }
+    for directory in ["crates/outer", "crates/inner"] {
+        let output = cargo_in(
+            directory,
+            &["metadata", "--locked", "--offline", "--format-version", "1"],
+        );
+        assert!(
+            output.status.success(),
+            "`cargo metadata --locked` in {directory} after the bump:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// N152: the cut's awk programs run under EVERY awk the release tooling may
 /// meet, and the one construct that split them is a regex interval: mawk
 /// 1.3.4 20200120 (Ubuntu 22.04, the self-hosted runner's image) reads `{3,}`
@@ -1536,7 +1706,9 @@ fn the_cut_refuses_a_machine_path_in_what_it_wrote() {
 /// fixture shims. They are symlinked into the fixture's own `bin/` so the
 /// scrubbed PATH is still a working environment — which is what makes the
 /// ABSENCE of a sha256 tool from it deliberate rather than incidental.
-const INSTALLER_TOOLS: [&str; 7] = ["uname", "mktemp", "grep", "rm", "mkdir", "chmod", "tail"];
+const INSTALLER_TOOLS: [&str; 9] = [
+    "uname", "mktemp", "grep", "rm", "mkdir", "chmod", "tail", "sed", "head",
+];
 
 /// The fixture's `curl`: no network. It writes whatever the installer asked
 /// for at the path the installer named — the tarball and the VS Code
@@ -1624,18 +1796,28 @@ exit "${VILAN_FIXTURE_EDITOR_EXIT:-0}"
 "#;
 
 /// The fixture's `tar`: unpacks nothing, plants the two executables the
-/// installer expects to find after extraction so `main` can run to its end.
+/// installer expects to find after extraction so `main` can run to its end —
+/// and the dev host's addon named `$VILAN_FIXTURE_ADDON`, when that is set
+/// (S5). A listing (`-t…`) names what an extraction would plant.
 const TAR_SHIM: &str = r#"#!/bin/sh
 set -eu
 dest="."
+list=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -C) dest="$2"; shift 2 ;;
+        -t*) list=1; shift ;;
         *) shift ;;
     esac
 done
+if [ -n "$list" ]; then
+    printf './vilan\n./vilan-lsp\n'
+    [ -z "${VILAN_FIXTURE_ADDON:-}" ] || printf './%s\n' "$VILAN_FIXTURE_ADDON"
+    exit 0
+fi
 printf '#!/bin/sh\necho vilan 9.9.9 fixture\n' > "$dest/vilan"
 printf '#!/bin/sh\necho vilan-lsp 9.9.9 fixture\n' > "$dest/vilan-lsp"
+[ -z "${VILAN_FIXTURE_ADDON:-}" ] || printf 'the new addon\n' > "$dest/$VILAN_FIXTURE_ADDON"
 "#;
 
 /// The first entry of the TEST process's PATH holding `name` — the fixture's
@@ -2033,6 +2215,71 @@ fn e229_an_editor_that_refuses_the_extension_does_not_fail_the_install() {
 
 /// An option the installer does not know is refused rather than ignored — a
 /// misspelled `--no-vscode` must not install the extension anyway.
+/// S5: the archive's dev host addon lands beside `vilan` (the whole archive
+/// is unpacked there), another version's addon is removed, a source
+/// checkout's plain-named one is left, and the summary says what happened.
+#[test]
+fn the_installer_places_the_dev_host_addon_and_removes_other_versions() {
+    let Some(tool) = sha256_tool() else {
+        return;
+    };
+    let installer = Installer::new("addon", Some(&tool));
+    let install = installer.installed().parent().expect("bin/").to_path_buf();
+    fs::create_dir_all(&install).expect("the install directory");
+    for old in ["libvilan_rt_gfx_node-0.1.0.so", "libvilan_rt_gfx_node.so"] {
+        fs::write(install.join(old), "an old addon").expect("seed");
+    }
+    let (ok, report) = installer.run_with(
+        "real",
+        &["--no-vscode"],
+        &[("VILAN_FIXTURE_ADDON", "libvilan_rt_gfx_node-9.9.9.so")],
+    );
+    assert!(ok, "the install failed:\n{report}");
+    assert_eq!(
+        fs::read_to_string(install.join("libvilan_rt_gfx_node-9.9.9.so")).expect("the addon"),
+        "the new addon\n"
+    );
+    assert!(
+        !install.join("libvilan_rt_gfx_node-0.1.0.so").exists(),
+        "another version's addon survived:\n{report}"
+    );
+    assert!(
+        install.join("libvilan_rt_gfx_node.so").exists(),
+        "a source checkout's plain-named addon was removed"
+    );
+    assert!(
+        report.contains(
+            "JavaScript dev host: installed its node addon, libvilan_rt_gfx_node-9.9.9.so"
+        ),
+        "{report}"
+    );
+}
+
+/// An archive from a release before the addon shipped installs as before,
+/// says there is no addon, and removes nothing.
+#[test]
+fn the_installer_installs_an_archive_without_the_addon_cleanly() {
+    let Some(tool) = sha256_tool() else {
+        return;
+    };
+    let installer = Installer::new("no-addon", Some(&tool));
+    let install = installer.installed().parent().expect("bin/").to_path_buf();
+    fs::create_dir_all(&install).expect("the install directory");
+    fs::write(
+        install.join("libvilan_rt_gfx_node-0.1.0.so"),
+        "an old addon",
+    )
+    .expect("seed");
+    let (ok, report) = installer.run_with("real", &["--no-vscode"], &[]);
+    assert!(ok, "the install failed:\n{report}");
+    assert!(report.contains("installed vilan 9.9.9"), "{report}");
+    assert!(
+        report.contains("JavaScript dev host: this release carries no node addon"),
+        "{report}"
+    );
+    assert!(install.join("libvilan_rt_gfx_node-0.1.0.so").exists());
+}
+
 #[test]
 fn e229_an_unknown_installer_option_is_refused() {
     let installer = Installer::new("e229-unknown", sha256_tool().as_deref());
@@ -2274,5 +2521,181 @@ fn n161_the_cut_passes_the_ratchet_the_commit_it_tags_from() {
     assert!(
         call.contains("--release") && call.contains("--ci-run-of \"$TARGET\""),
         "the cut's ratchet call must name the commit whose green CI run holds the ci counts:\n{call}"
+    );
+}
+
+/// The release workflow's `build` job, as text: from its key to the next
+/// job's (`vsix:`).
+fn release_build_job() -> String {
+    let workflow = fs::read_to_string(repository_root().join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let start = workflow.find("\n  build:\n").expect("a `build` job");
+    let end = start
+        + workflow[start..]
+            .find("\n  vsix:\n")
+            .expect("the `vsix` job after it");
+    workflow[start..end].to_string()
+}
+
+/// One step of `job`, by its name, up to the next step.
+fn step<'a>(job: &'a str, name: &str) -> &'a str {
+    let start = job
+        .find(&format!("- name: {name}\n"))
+        .unwrap_or_else(|| panic!("no step named {name:?} in the build job"));
+    let rest = &job[start + 1..];
+    let end = rest.find("\n      - ").map_or(rest.len(), |at| at + 1);
+    &rest[..end]
+}
+
+/// S5: both packaging steps (the tarball's and the Windows zip's) put the dev
+/// host's addon in the archive under its versioned name with its notices,
+/// every leg builds it (the Linux legs in the pinned manylinux container, and
+/// assert the glibc floor), the build-machine path check covers it, and the
+/// smoke runs on every leg that can run its own target.
+#[test]
+fn every_release_archive_carries_the_dev_host_addon_and_is_smoked() {
+    let job = release_build_job();
+    for (name, addon, notices) in [
+        (
+            "Package",
+            "cp \"$ADDON_BUILT\" \"dist/$ADDON_SHIPPED\"",
+            "dist/THIRD-PARTY-NOTICES-gfx-node.txt",
+        ),
+        (
+            "Package (Windows)",
+            "Copy-Item $env:ADDON_BUILT \"dist/$env:ADDON_SHIPPED\"",
+            "dist/THIRD-PARTY-NOTICES-gfx-node.txt",
+        ),
+    ] {
+        let packaging = step(&job, name);
+        assert!(
+            packaging.contains(addon),
+            "{name} does not pack the addon:\n{packaging}"
+        );
+        assert!(
+            packaging.contains(notices),
+            "{name} does not pack its notices:\n{packaging}"
+        );
+    }
+    let tarball = step(&job, "Package");
+    assert!(
+        tarball.contains("\"$ADDON_SHIPPED\" THIRD-PARTY-NOTICES-gfx-node.txt"),
+        "the tarball's file list does not name the addon and its notices:\n{tarball}"
+    );
+    let build = step(&job, "Build (build paths remapped away)");
+    assert!(
+        build.contains("echo \"ADDON_SHIPPED=${addon_file%.*}-$version.${addon_file##*.}\""),
+        "the shipped name is not `<stem>-<version>.<extension>`:\n{build}"
+    );
+    assert!(
+        build.contains("crates/vilan-rt-gfx-node/Cargo.toml") && build.contains("bump-version.sh"),
+        "the build does not hold the addon's version to the toolchain's:\n{build}"
+    );
+    let native = step(&job, "Build the dev host's addon");
+    assert!(
+        native.contains("--locked --target ${{ matrix.addon_target }}")
+            && native.contains("--manifest-path crates/vilan-rt-gfx-node/Cargo.toml"),
+        "{native}"
+    );
+    let linux = step(
+        &job,
+        "Build the dev host's addon (glibc 2.28, manylinux_2_28)",
+    );
+    assert!(
+        linux.contains("scripts/gfx-addon-manylinux.sh ${{ matrix.addon_target }}"),
+        "{linux}"
+    );
+    let floor = step(&job, "The addon loads on glibc 2.28");
+    assert!(
+        floor.contains("scripts/check-glibc-floor.sh \"$ADDON_BUILT\" 2.28"),
+        "{floor}"
+    );
+    let paths = step(&job, "No build-machine paths in the binaries");
+    assert!(paths.contains("\"$ADDON_BUILT\""), "{paths}");
+    let smoke = step(&job, "The shipped toolchain runs a GPU app on the dev host");
+    assert!(
+        smoke.contains("if: matrix.target != 'x86_64-apple-darwin'")
+            && smoke.contains("scripts/dev-host-smoke.sh \"$RUNNER_TEMP/smoke\""),
+        "{smoke}"
+    );
+    // Every Linux leg's addon is a glibc build, every other leg's is its own
+    // target's.
+    let targets: Vec<&str> = job
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- target: "))
+        .collect();
+    let addon_targets: Vec<&str> = job
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("addon_target: "))
+        .collect();
+    assert_eq!(targets.len(), 5, "{targets:?}");
+    assert_eq!(targets.len(), addon_targets.len(), "{addon_targets:?}");
+    for (target, addon) in targets.iter().zip(&addon_targets) {
+        let expected = target.replace("-unknown-linux-musl", "-unknown-linux-gnu");
+        assert_eq!(*addon, expected, "the addon's target on the {target} leg");
+    }
+
+    // The manylinux images are pinned by digest, one per Linux architecture.
+    let script = fs::read_to_string(repository_root().join("scripts/gfx-addon-manylinux.sh"))
+        .expect("read scripts/gfx-addon-manylinux.sh");
+    for architecture in ["x86_64", "aarch64"] {
+        let pinned = format!("IMAGE=\"quay.io/pypa/manylinux_2_28_{architecture}@sha256:");
+        let at = script
+            .find(&pinned)
+            .unwrap_or_else(|| panic!("the {architecture} image is not pinned by digest"));
+        let digest = &script[at + pinned.len()..][..64];
+        assert!(
+            digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit()),
+            "{digest}"
+        );
+    }
+}
+
+/// S5 changes what each archive holds, not which archives a release has: the
+/// asset list `publish` asserts is the one it was.
+#[test]
+fn the_release_asset_list_is_unchanged_by_the_addon() {
+    let workflow = fs::read_to_string(repository_root().join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let start = workflow.find("<<'ASSETS'\n").expect("the asset list") + "<<'ASSETS'\n".len();
+    let end = start + workflow[start..].find("ASSETS\n").expect("its end");
+    let listed: Vec<&str> = workflow[start..end].lines().map(str::trim).collect();
+    assert_eq!(
+        listed,
+        [
+            "install.ps1",
+            "install.sh",
+            "sha256sums.txt",
+            "vilan-aarch64-apple-darwin.tar.gz",
+            "vilan-aarch64-unknown-linux-musl.tar.gz",
+            "vilan-playground-wasm.tar.gz",
+            "vilan-vscode.vsix",
+            "vilan-x86_64-apple-darwin.tar.gz",
+            "vilan-x86_64-pc-windows-msvc.zip",
+            "vilan-x86_64-unknown-linux-musl.tar.gz",
+            "",
+        ]
+    );
+}
+
+/// `install-dev.sh` takes one option, `--no-gfx-addon`, and refuses another
+/// by name before it builds anything.
+#[test]
+fn install_dev_refuses_an_unknown_option_naming_its_one() {
+    let output = Command::new("sh")
+        .arg(repository_root().join("scripts/install-dev.sh"))
+        .arg("--no-such-option")
+        .env("VILAN_INSTALL_DIR", "/var/empty/never-written")
+        .output()
+        .expect("run install-dev.sh");
+    assert!(!output.status.success());
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(
+            "install-dev: unknown option: --no-such-option (the one option is --no-gfx-addon)"
+        ),
+        "{said}"
     );
 }
