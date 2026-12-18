@@ -410,7 +410,9 @@ fn reported(report: &str, within: &str, key: &str) -> f64 {
         .unwrap_or_else(|| panic!("the report has no {within}.{key}: {report}"));
     let value = &rest[at + key.len() + 3..];
     let end = value
-        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        // A minus too: a timer's median lateness is below zero when it
+        // fired a little early.
+        .find(|character: char| !(character.is_ascii_digit() || matches!(character, '.' | '-')))
         .unwrap_or(value.len());
     value[..end]
         .parse()

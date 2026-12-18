@@ -548,11 +548,15 @@ fn watch_until_it_ran(directory: &Path, arguments: &[&str]) -> String {
 fn watch_says_it_runs_on_the_dev_host_when_the_manifest_names_rust() {
     let directory = plain_package("info-manifest", Some("rust"));
     let said = watch_until_it_ran(&directory, &["--watch"]);
+    // The manifest is named as the system writes a path: `.\vilan.toml` on
+    // Windows.
+    let manifest = Path::new(".").join("vilan.toml");
     assert!(
-        said.starts_with(
+        said.starts_with(&format!(
             "info: `--watch` runs on the JavaScript dev host; this package's backend is `rust` \
-             (./vilan.toml)"
-        ),
+             ({})",
+            manifest.display()
+        )),
         "{said}"
     );
 }
@@ -814,7 +818,15 @@ fn an_old_node_is_refused_saying_what_it_offers_and_what_is_needed() {
         .current_dir(&directory)
         // Any file: the version is checked before the addon is opened.
         .env("VILAN_GFX_NODE_ADDON", env!("CARGO_BIN_EXE_vilan"))
-        .env("NODE_OPTIONS", format!("--require \"{}\"", older.display()))
+        // With `/`: inside the quotes `NODE_OPTIONS` reads a `\` as an escape,
+        // which ate every separator of a Windows path.
+        .env(
+            "NODE_OPTIONS",
+            format!(
+                "--require \"{}\"",
+                older.display().to_string().replace('\\', "/")
+            ),
+        )
         .output()
         .expect("run vilan");
     failed_saying(
