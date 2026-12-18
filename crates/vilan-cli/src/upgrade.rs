@@ -275,6 +275,23 @@ fn run(check_only: bool, editor: EditorStep) -> Result<(), String> {
                 )
             )
         );
+        // S5: the toolchain is current; its dev host addon may be missing —
+        // an upgrade run by a `vilan` from before the addon shipped placed
+        // the new binaries and nothing else. Same conditions as the editor's
+        // repair below, and only when this version IS the newest release: a
+        // newer, unreleased version (a source build) has no archive to fetch.
+        if channel.owner().is_none() && !check_only && latest == current {
+            let install_dir = executable
+                .as_ref()
+                .ok()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+            if let Some(line) = install_dir
+                .and_then(|directory| repair_addon(&base, env!("CARGO_PKG_VERSION"), &directory))
+            {
+                println!("{line}");
+            }
+        }
         // E230: the toolchain is current; the extension may not be — the
         // owner's case, a vsix install pinned a release behind. Only a
         // self-managed install (a package manager's channel ships no editor
@@ -568,25 +585,7 @@ fn download_verify_swap(
             )
         )
     );
-    fetch(&format!("{download_base}/{asset}"), &workdir.join(asset))?;
-    fetch(
-        &format!("{download_base}/sha256sums.txt"),
-        &workdir.join("sha256sums.txt"),
-    )?;
-    verify_checksum(workdir, asset)?;
-
-    // `-xf`, not `-xzf`: both tars in play detect the compression themselves
-    // (GNU tar since 1.15, bsdtar always), and bsdtar — the `tar` Windows
-    // ships — additionally reads the `.zip` asset, which `-z` would reject.
-    // One command for every platform and both archive kinds.
-    let status = Command::new("tar")
-        .args(["-xf", asset])
-        .current_dir(workdir)
-        .status()
-        .map_err(|error| format!("cannot run tar: {error}"))?;
-    if !status.success() {
-        return Err(format!("unpacking {asset} failed"));
-    }
+    fetch_verified_unpacked(download_base, asset, workdir)?;
 
     // Sanity before touching anything: the downloaded binary must execute.
     let unpacked = workdir.join(format!("vilan{}", std::env::consts::EXE_SUFFIX));
@@ -646,6 +645,73 @@ fn download_verify_swap(
         );
     }
     Ok(())
+}
+
+/// Downloads `asset` from `download_base` into `workdir`, verifies it
+/// against the release's `sha256sums.txt`, and unpacks it there. Nothing is
+/// unpacked from an archive that does not verify.
+fn fetch_verified_unpacked(download_base: &str, asset: &str, workdir: &Path) -> Result<(), String> {
+    fetch(&format!("{download_base}/{asset}"), &workdir.join(asset))?;
+    fetch(
+        &format!("{download_base}/sha256sums.txt"),
+        &workdir.join("sha256sums.txt"),
+    )?;
+    verify_checksum(workdir, asset)?;
+
+    // `-xf`, not `-xzf`: both tars in play detect the compression themselves
+    // (GNU tar since 1.15, bsdtar always), and bsdtar — the `tar` Windows
+    // ships — additionally reads the `.zip` asset, which `-z` would reject.
+    // One command for every platform and both archive kinds.
+    let status = Command::new("tar")
+        .args(["-xf", asset])
+        .current_dir(workdir)
+        .status()
+        .map_err(|error| format!("cannot run tar: {error}"))?;
+    if !status.success() {
+        return Err(format!("unpacking {asset} failed"));
+    }
+    Ok(())
+}
+
+/// The dev host's addon, for a toolchain that is already the newest release
+/// and has none beside it (S5): a `vilan` from before the addon shipped ran
+/// the upgrade to this version, and placed the binaries alone. Fetches THIS
+/// version's archive, verified as an upgrade's is, and places only the addon
+/// and its notices; the binaries are not touched. Answers the line to print:
+/// none when the addon is already there (nothing is fetched) or the archive
+/// carries none (a release from before S5). A failure to fetch it is a line,
+/// never a failed command: the toolchain itself is current.
+fn repair_addon(base: &str, version: &str, install_dir: &Path) -> Option<String> {
+    if crate::dev_host::addon_beside(install_dir).is_some() {
+        return None;
+    }
+    let unfetched = |why: &str| {
+        paint::out(
+            Style::YELLOW,
+            &format!(
+                "the JavaScript dev host's addon for vilan {version} could not be fetched: {}. \
+                 `vilan run --watch` and `--inspect` of a GPU app need it beside `vilan`: run \
+                 `vilan upgrade` again, or re-run the installer",
+                why.trim_end_matches("; aborting")
+            ),
+        )
+        .into_owned()
+    };
+    let workdir = match scratch_dir("vilan-upgrade-addon") {
+        Ok(workdir) => workdir,
+        Err(why) => return Some(unfetched(&why)),
+    };
+    let fetched = fetch_verified_unpacked(
+        &format!("{base}/releases/download/v{version}"),
+        &asset_name(env!("VILAN_TARGET")),
+        &workdir,
+    );
+    let line = match fetched {
+        Ok(()) => place_addon(&workdir, install_dir, cfg!(windows)).line(),
+        Err(why) => Some(unfetched(&why)),
+    };
+    let _ = std::fs::remove_dir_all(&workdir);
+    line
 }
 
 /// What a finished upgrade prints: the mark, then the success line naming the
@@ -763,17 +829,20 @@ fn install_binaries(
     // cover (F10) — best-effort: an archive from before a file existed
     // simply doesn't ship it, and a failed copy must not fail an upgrade
     // whose binaries already landed. The addon's notices are its own file.
-    for notice in [
-        "LICENSE-MIT",
-        "LICENSE-APACHE",
-        "THIRD-PARTY-NOTICES.txt",
-        "THIRD-PARTY-NOTICES-gfx-node.txt",
-    ] {
+    for notice in ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"] {
         let source = workdir.join(notice);
         if source.exists() {
             let _ = std::fs::copy(&source, install_dir.join(notice));
         }
     }
+    Ok(place_addon(workdir, install_dir, rename_aside))
+}
+
+/// Puts the dev host's addon an unpacked archive in `workdir` carries, and
+/// its own notices, in `install_dir`, and sweeps every other version's there
+/// once it is in place. Best-effort: what happened is the answer, never an
+/// error.
+fn place_addon(workdir: &Path, install_dir: &Path, rename_aside: bool) -> AddonOutcome {
     let shipped = std::fs::read_dir(workdir)
         .into_iter()
         .flatten()
@@ -781,14 +850,18 @@ fn install_binaries(
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .find(|name| addon_version(name).is_some());
     let Some(addon) = shipped else {
-        return Ok(AddonOutcome::NotShipped);
+        return AddonOutcome::NotShipped;
     };
+    let notices = "THIRD-PARTY-NOTICES-gfx-node.txt";
+    if workdir.join(notices).exists() {
+        let _ = std::fs::copy(workdir.join(notices), install_dir.join(notices));
+    }
     match swap_in(workdir, install_dir, &addon, rename_aside) {
         Ok(()) => {
             sweep_other_addons(install_dir, &addon);
-            Ok(AddonOutcome::Placed(addon))
+            AddonOutcome::Placed(addon)
         }
-        Err(why) => Ok(AddonOutcome::NotPlaced(addon, why)),
+        Err(why) => AddonOutcome::NotPlaced(addon, why),
     }
 }
 

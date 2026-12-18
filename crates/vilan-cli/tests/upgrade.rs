@@ -168,6 +168,61 @@ impl Fixture {
         }
     }
 
+    /// The CURRENT version's release, given the archive it lacks by default
+    /// (S5's repair fetches it): fake binaries, the dev host's addon and its
+    /// notices when `addon`, checksummed with the extension already there —
+    /// or recorded under a digest that cannot match it when `bogus_sum`.
+    fn with_current_archive(self, addon: bool, bogus_sum: bool) -> Fixture {
+        let stage = self.root.join("stage-current");
+        fs::create_dir_all(&stage).expect("create the stage");
+        let mut packed = vec!["vilan", "vilan-lsp"];
+        for binary in ["vilan", "vilan-lsp"] {
+            let path = stage.join(binary);
+            fs::write(&path, "#!/bin/sh\necho \"the current release's copy\"\n")
+                .expect("write a dummy");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let addon_name = current_addon();
+        if addon {
+            fs::write(stage.join(&addon_name), "the current addon\n").expect("write the addon");
+            fs::write(
+                stage.join("THIRD-PARTY-NOTICES-gfx-node.txt"),
+                "the addon's notices\n",
+            )
+            .expect("write its notices");
+            packed.extend([addon_name.as_str(), "THIRD-PARTY-NOTICES-gfx-node.txt"]);
+        }
+        let current = self
+            .root
+            .join(format!("releases/download/v{}", env!("CARGO_PKG_VERSION")));
+        let asset = format!("vilan-{}.tar.gz", env!("VILAN_TARGET"));
+        run_ok(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(current.join(&asset))
+                .arg("-C")
+                .arg(&stage)
+                .args(&packed),
+        );
+        let sums = run_ok(
+            Command::new("sha256sum")
+                .arg(&asset)
+                .arg(VSIX)
+                .current_dir(&current),
+        );
+        let mut sums = String::from_utf8_lossy(&sums.stdout).into_owned();
+        if bogus_sum {
+            let real = sums
+                .split_whitespace()
+                .next()
+                .expect("a digest")
+                .to_string();
+            sums = sums.replacen(&real, &"0".repeat(64), 1);
+        }
+        fs::write(current.join("sha256sums.txt"), sums).expect("write sums");
+        self
+    }
+
     fn release_vsix(&self, version: &str) -> PathBuf {
         self.root
             .join(format!("releases/download/v{version}"))
@@ -283,6 +338,19 @@ impl Fixture {
         let output = run_retrying(Command::new(self.bin.join("vilan")).arg("--version"));
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
+}
+
+/// This toolchain's addon, by its versioned name on this platform.
+fn current_addon() -> String {
+    let extension = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    format!(
+        "libvilan_rt_gfx_node-{}.{extension}",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 impl Drop for Fixture {
@@ -417,6 +485,9 @@ fn upgrade_declines_when_already_the_newest() {
         !stdout.chars().any(|glyph| matches!(glyph, '▀' | '▄' | '█')),
         "an up-to-date install must not print the mark: {stdout}"
     );
+    // A version newer than the newest release (a source build) has no
+    // archive to repair its addon from, and says nothing about one (S5).
+    assert!(!stdout.contains("dev host's addon"), "{stdout}");
     assert!(
         fixture
             .installed_banner()
@@ -801,4 +872,130 @@ fn e230_check_never_touches_the_editor() {
     let output = fixture.upgrade_with_editor(&["--check"], "9.9.9", &[]);
     assert!(output.status.success());
     assert_eq!(fixture.editor_log(), "");
+}
+
+/// The bytes and modification time of a file, to hold it untouched.
+fn fingerprint(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        fs::read(path).expect("read"),
+        fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .expect("its time"),
+    )
+}
+
+/// S5's repair: a toolchain upgraded to the newest release by a `vilan` from
+/// before the addon shipped has the binaries and no addon. `vilan upgrade`
+/// then fetches THIS version's archive and places the addon and its notices
+/// alone; the binaries are not touched.
+#[test]
+fn an_up_to_date_toolchain_without_its_addon_gets_it_from_its_own_release() {
+    let fixture = Fixture::new("repair").with_current_archive(true, false);
+    let before = fingerprint(&fixture.bin.join("vilan"));
+    let output = fixture.upgrade(&[], env!("CARGO_PKG_VERSION"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("is the newest release"), "{stdout}");
+    let addon = current_addon();
+    assert!(
+        stdout.contains(&format!(
+            "installed the JavaScript dev host's addon, {addon}"
+        )),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join(&addon)).expect("the addon beside vilan"),
+        "the current addon\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join("THIRD-PARTY-NOTICES-gfx-node.txt"))
+            .expect("its notices"),
+        "the addon's notices\n"
+    );
+    assert!(
+        fingerprint(&fixture.bin.join("vilan")) == before,
+        "the repair touched `vilan`"
+    );
+    assert!(
+        !fixture.bin.join("vilan-lsp").exists(),
+        "the repair placed a binary"
+    );
+}
+
+/// With the addon there, nothing is fetched for it: the current release has
+/// no archive here, so a request would fail, and say so.
+#[test]
+fn an_up_to_date_toolchain_with_its_addon_fetches_nothing() {
+    let fixture = Fixture::new("repair-present");
+    fs::write(fixture.bin.join(current_addon()), "the addon in place\n").expect("seed");
+    let output = fixture.upgrade(&[], env!("CARGO_PKG_VERSION"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("is the newest release"), "{stdout}");
+    assert!(
+        !stdout.contains("dev host's addon") && !stderr.contains("curl"),
+        "an archive was requested:\n{stdout}{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join(current_addon())).expect("the addon"),
+        "the addon in place\n"
+    );
+}
+
+/// The current release is from before the addon shipped: nothing to place,
+/// and nothing to say.
+#[test]
+fn an_up_to_date_toolchain_whose_release_has_no_addon_says_nothing() {
+    let fixture = Fixture::new("repair-none").with_current_archive(false, false);
+    let output = fixture.upgrade(&[], env!("CARGO_PKG_VERSION"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("is the newest release"), "{stdout}");
+    assert!(!stdout.contains("dev host's addon"), "{stdout}");
+    assert!(!fixture.bin.join(current_addon()).exists());
+    assert!(!fixture.bin.join("vilan-lsp").exists());
+}
+
+/// An archive that does not verify is never unpacked, let alone placed; the
+/// toolchain is still current, so the command succeeds and says why.
+#[test]
+fn a_repair_whose_archive_does_not_verify_places_nothing_and_succeeds() {
+    let fixture = Fixture::new("repair-bogus").with_current_archive(true, true);
+    let output = fixture.upgrade(&[], env!("CARGO_PKG_VERSION"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("is the newest release"), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "the JavaScript dev host's addon for vilan {} could not be fetched: checksum \
+             mismatch for vilan-{}.tar.gz. `vilan run --watch` and `--inspect` of a GPU app need \
+             it beside `vilan`: run `vilan upgrade` again, or re-run the installer",
+            env!("CARGO_PKG_VERSION"),
+            env!("VILAN_TARGET")
+        )),
+        "{stdout}"
+    );
+    assert!(!fixture.bin.join(current_addon()).exists());
+    assert!(
+        !fixture
+            .bin
+            .join("THIRD-PARTY-NOTICES-gfx-node.txt")
+            .exists()
+    );
+}
+
+/// `--check` asks a question and changes nothing: no repair.
+#[test]
+fn check_never_repairs_the_addon() {
+    let fixture = Fixture::new("repair-check").with_current_archive(true, false);
+    let output = fixture.upgrade(&["--check"], env!("CARGO_PKG_VERSION"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(!stdout.contains("dev host's addon"), "{stdout}");
+    assert!(!fixture.bin.join(current_addon()).exists());
 }

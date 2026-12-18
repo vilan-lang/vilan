@@ -76,16 +76,27 @@ pub fn locate_addon() -> Result<PathBuf, String> {
     locate_beside(directory)
 }
 
+/// This toolchain's addon in `directory`, if it is there: the versioned name
+/// first, then the plain one. What [`locate_addon`] finds beside `vilan`, and
+/// what `vilan upgrade` checks before it fetches one (S5).
+pub fn addon_beside(directory: &Path) -> Option<PathBuf> {
+    let (stem, extension) = addon_name();
+    [
+        directory.join(format!("{stem}-{VERSION}.{extension}")),
+        directory.join(format!("{stem}.{extension}")),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
 /// [`locate_addon`]'s search of one directory.
 fn locate_beside(directory: &Path) -> Result<PathBuf, String> {
+    if let Some(found) = addon_beside(directory) {
+        return Ok(found);
+    }
     let (stem, extension) = addon_name();
     let versioned = directory.join(format!("{stem}-{VERSION}.{extension}"));
     let plain = directory.join(format!("{stem}.{extension}"));
-    for candidate in [&versioned, &plain] {
-        if candidate.is_file() {
-            return Ok(candidate.clone());
-        }
-    }
     // Another toolchain's addon, by its versioned name.
     let others: Vec<String> = std::fs::read_dir(directory)
         .into_iter()

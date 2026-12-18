@@ -467,7 +467,8 @@ refused by name), and the addon of the same toolchain version, beside the
 `vilan` executable. Each is checked before the app starts, and the message
 says what was found and what to do. An installed toolchain carries the addon:
 the installers, `vilan upgrade`, npm and Homebrew put it beside `vilan`, so
-nothing needs a compiler. A toolchain built from source gets it from
+nothing needs a compiler. When a toolchain that is already the newest release
+has no addon beside it, `vilan upgrade` fetches it from that release. A toolchain built from source gets it from
 `scripts/install-dev.sh`, or from `cargo build --release --manifest-path
 crates/vilan-rt-gfx-node/Cargo.toml` with `VILAN_GFX_NODE_ADDON` pointed at
 the library it writes. A desktop window (`std::window`) is not a GPU app: it
