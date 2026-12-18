@@ -26,6 +26,16 @@
 //!
 //! A red result names the file, the leaves that faded and what the edited
 //! buffer then said.
+//!
+//! E379 S2 added a second question to the same pass, the proof that the
+//! analyzer's lookup DOORS are complete: every leaf the REFERENCE INDEX shows
+//! a use of — a row in the file's own code, outside its import list, naming
+//! what the leaf binds, the evidence the editor's old rule (1) read — must be
+//! a leaf the analyzer marked used. A door that resolves a name without
+//! marking is a leaf the index sees and the table does not, whether or not
+//! deleting it happens to break this corpus.
+//! (Only rows that SPELL the bound name count: a markup element head is
+//! indexed against std's `view` for navigation, and needs no import, B270.)
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +61,9 @@ struct Tally {
     /// Files the action edited, and which were therefore analysed twice.
     edited: usize,
     false_fades: Vec<FalseFade>,
+    /// Leaves the reference index shows a use of that the analyzer's table
+    /// does not hold, by file.
+    missed_uses: Vec<(PathBuf, Vec<String>)>,
 }
 
 impl Tally {
@@ -72,6 +85,11 @@ impl Tally {
             self.analysed,
             self.not_clean.len(),
             self.edited,
+        );
+        assert!(
+            self.missed_uses.is_empty(),
+            "{slice}: the reference index shows uses the analyzer did not mark: {:?}",
+            self.missed_uses
         );
         // The slice must have exercised the action, or a green result says
         // nothing (a path that moved, a corpus that went empty).
@@ -105,6 +123,10 @@ fn differential(path: &Path, text: &str, analyse: &dyn Fn(&str) -> Document, tal
             .push((path.to_path_buf(), first.msg.clone()));
         return;
     }
+    let missed = leaves_the_index_uses_but_the_table_missed(&before, text);
+    if !missed.is_empty() {
+        tally.missed_uses.push((path.to_path_buf(), missed));
+    }
     let after_text = organized_text(&before, text);
     if after_text == text {
         return;
@@ -133,6 +155,65 @@ fn differential(path: &Path, text: &str, analyse: &dyn Fn(&str) -> Document, tal
         fades,
         broke,
     });
+}
+
+/// The leaves of `document`'s import list the reference index shows a use of
+/// and the analyzer's table does not hold (E379 S2) — each spelled as the
+/// file writes it.
+///
+/// The index's evidence is the old rule (1)'s: an occurrence of what the leaf
+/// binds (its alias, for an `as` alias) in this file's code outside its
+/// import statements. Two of that rule's rows are not evidence and are left
+/// out: a selector's subject, which is inside an import statement (its pins
+/// are E192's), and a row in code a derive GENERATED — an expansion walks
+/// under a scope of its own whose imports it writes itself (the derive-import
+/// leak fix), so its `impl Json for ..` names the expansion's `Json`, not the
+/// file's, and the deletion differential is what holds a derive's real needs.
+fn leaves_the_index_uses_but_the_table_missed(document: &Document, text: &str) -> Vec<String> {
+    use crate::references::Definition;
+    let Some(program) = document.program.as_ref() else {
+        return Vec::new();
+    };
+    let entry = document.focus;
+    let import_spans = vilan_core::formatter::import_statement_spans(text);
+    let in_import_list = |span: vilan_core::span::Span| {
+        import_spans
+            .iter()
+            .any(|statement| statement.start <= span.start && span.end <= statement.end)
+    };
+    let mut missed = Vec::new();
+    for leaf_span in vilan_core::formatter::import_leaf_name_spans(text) {
+        if program
+            .impl_selector_members
+            .contains_key(&(entry, leaf_span))
+        {
+            continue;
+        }
+        let Some(definition_id) = document.import_path_definition(program, leaf_span) else {
+            continue;
+        };
+        let alias = program.import_alias_spans.get(&(entry, leaf_span)).copied();
+        let definition = Definition::Entity(alias.unwrap_or(definition_id));
+        // A row counts only where the file SPELLS the name the leaf binds: a
+        // lookup answered by the binding is a written occurrence of it. A row
+        // spelled otherwise is the index attributing a site for navigation —
+        // a markup element head (`<svg`, `<div`) is recorded against std's
+        // `view`, though its desugar calls `view` scope-independently (B270)
+        // and needs no import.
+        let bound_name = text.get(leaf_span.into_range()).unwrap_or_default();
+        let indexed = document
+            .reference_index()
+            .occurrences_of(definition)
+            .any(|occurrence| {
+                occurrence.source == entry
+                    && !in_import_list(occurrence.span)
+                    && text.get(occurrence.span.into_range()) == Some(bound_name)
+            });
+        if indexed && !program.import_uses.used.contains(&(entry, leaf_span)) {
+            missed.push(text.get(leaf_span.into_range()).unwrap_or("?").to_string());
+        }
+    }
+    missed
 }
 
 /// Every `.vl` file under `root`, sorted so a census reads the same on every
@@ -217,6 +298,14 @@ const LIBRARY: &[(&str, &str)] = &[
     (
         "shapes/src/extras.vl",
         "export fun helper(): i32 {\n\t2\n}\n",
+    ),
+    // A derive macro the app can reach only through its import: macro
+    // expansion scopes a file's macros by its import statements
+    // (`macros::scope_for`), so deleting the import strands the derive.
+    (
+        "shapes/src/derives.vl",
+        "export macro fun Named(item: Item): Source {\n\t\
+         source(\"fun named_marker(): i32 {\\n\\t7\\n}\\n\")\n}\n",
     ),
     (
         "shapes/src/ext.vl",
@@ -319,6 +408,11 @@ pub(crate) const DEPENDENCY_USES: &[(&str, &str)] = &[
         "module_as_a_qualified_head",
         "import shapes::ext;\n\nfun main() {\n\tprint(shapes_free());\n}\n\n\
          fun shapes_free(): i32 {\n\t3.doubled()\n}\n",
+    ),
+    (
+        "leaf_as_a_dependency_derive",
+        "import shapes::derives::Named;\n\n[derive(Named)]\nstruct Row {\n\tid: i32,\n}\n\n\
+         fun main() {\n\tprint(named_marker());\n}\n",
     ),
     (
         "std_derive_names_the_import",
