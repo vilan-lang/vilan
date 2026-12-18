@@ -532,11 +532,12 @@ fn offered_version(raw_env: RawEnv) -> Option<(u32, String)> {
             return None;
         }
         let mut node: *const NodeVersion = null();
-        let release = if get_node_version(raw_env, &mut node) == OK && !node.is_null() {
-            let node = &*node;
-            format!("v{}.{}.{}", node.major, node.minor, node.patch)
-        } else {
-            "unknown".to_string()
+        // `as_ref` is the null test: a node that answers OK and hands back
+        // no struct reads as an unknown release, not as a dereference.
+        let answered = get_node_version(raw_env, &mut node) == OK;
+        let release = match node.as_ref().filter(|_| answered) {
+            Some(node) => format!("v{}.{}.{}", node.major, node.minor, node.patch),
+            None => "unknown".to_string(),
         };
         Some((napi, release))
     }
@@ -769,8 +770,13 @@ impl Arguments {
         check(unsafe { (api().napi_get_value_external)(env(), value, &mut data) });
         // SAFETY: the tag says this external was made by `Out::host::<T>`,
         // whose data is a live `Box<T>` until its finalizer runs, and a value
-        // being read by this call is not finalized during it.
-        unsafe { &*data.cast::<T>() }.clone()
+        // being read by this call is not finalized during it. `as_ref` turns
+        // an external that carries no data into a refusal: the tag rules it
+        // out, and a wrong tag must not become a null dereference.
+        match unsafe { data.cast::<T>().as_ref() } {
+            Some(host) => host.clone(),
+            None => self.wrong(index, &format!("a `{}` with no value behind it", T::NAME)),
+        }
     }
 }
 
