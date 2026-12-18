@@ -295,6 +295,27 @@ pub fn default_git_dep_root() -> PathBuf {
     toolchain_cache("git-deps")
 }
 
+/// Where the **local package registry** lives (proposal `local-registry.md`,
+/// ruling R1): `~/.vilan/registry`, beside the git-dependency cache and under
+/// the same home-directory rules, unless `VILAN_REGISTRY` names another root.
+///
+/// Unlike the caches around it the registry is not a cache: nothing in it is
+/// re-derivable, `vilan registry add` is what writes it, and resolution only
+/// ever reads it. It lives here for the same reason the cache roots do: the
+/// CLI and the language server must never disagree about where it is.
+pub fn default_registry_root() -> PathBuf {
+    registry_root_from(|name| std::env::var_os(name))
+}
+
+/// [`default_registry_root`]'s decision with the environment as a plain input,
+/// so the override is pinnable without mutating the process environment.
+fn registry_root_from(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    match lookup("VILAN_REGISTRY").filter(|root| !root.is_empty()) {
+        Some(root) => PathBuf::from(root),
+        None => toolchain_cache("registry"),
+    }
+}
+
 /// One `~/.vilan/<leaf>` cache root, falling back to a temp directory (named
 /// `vilan-<leaf>`) when the environment names no home.
 fn toolchain_cache(leaf: &str) -> PathBuf {
@@ -532,6 +553,25 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| OsString::from(*value))
         }
+    }
+
+    #[test]
+    fn vilan_registry_names_the_registry_root() {
+        let named = environment(&[("VILAN_REGISTRY", "/srv/registry")]);
+        assert_eq!(
+            super::registry_root_from(&named),
+            PathBuf::from("/srv/registry")
+        );
+    }
+
+    #[test]
+    fn an_empty_vilan_registry_is_the_default_root() {
+        // An exported-but-empty variable is how a shell spells "unset" more
+        // often than it spells "the current directory".
+        let empty = environment(&[("VILAN_REGISTRY", "")]);
+        let root = super::registry_root_from(&empty);
+        assert!(root.ends_with("registry"), "{}", root.display());
+        assert!(root.is_absolute(), "{}", root.display());
     }
 
     #[test]

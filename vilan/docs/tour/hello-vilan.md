@@ -147,8 +147,9 @@ By default a package's sources live in `src/` and the entry file is
 nothing. Point it elsewhere with `root = "."` (sources beside the
 manifest) or `entry = "app.vl"`.
 
-Dependencies from git, pre-build commands, `default-entry`, and
-workspaces are covered in [Projects and dependencies](projects.md).
+Dependencies from git or from the local package registry, pre-build
+commands, `default-entry`, and workspaces are covered in
+[Projects and dependencies](projects.md).
 
 ## Imports
 

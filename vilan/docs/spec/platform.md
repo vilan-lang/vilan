@@ -154,8 +154,10 @@ exceptions, and refuse an unknown key. Sections:
   error naming the two), and `dependencies` (name →
   `{ path = "…" }` for a local directory, or
   `{ git = "…", tag | rev = "…" }` for a `[library]` repository pinned
-  to exactly one of a tag or a commit; registry dependencies are future
-  work).
+  to exactly one of a tag or a commit, or a version prefix — `"0.1"`,
+  or `{ version = "0.1" }` — for a library in the local package
+  registry, the highest match winning; a `registry = "…"` key naming
+  another registry is refused).
 - **Generated sources**: `[package] generated` (and `[library]
   generated`) names the directory holding the package's **generated**
   sources, relative to the manifest. It must be a relative path inside
@@ -175,7 +177,9 @@ exceptions, and refuse an unknown key. Sections:
   entries builds each for its own platform; reachability (§11.2) is
   what lets one source tree serve several. `[package] default-entry`
   names the entry `vilan run` executes when several are runnable.
-- **`[library]`**: a dependency-only package: `name`, `description`,
+- **`[library]`**: a dependency-only package: `name`, `version`
+  (`"MAJOR.MINOR.PATCH"`, three numbers; optional, required to enter
+  the local package registry), `description`,
   `root`, `generated`, `dependencies`, and **`[library.layer.<name>]`**
   overlays (`root`, `platform = ["…"]`) for per-platform sources.
 - **`[project]`**: a workspace: `packages = ["member", …]` (paths);

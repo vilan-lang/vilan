@@ -98,15 +98,24 @@ pub enum GitPolicy {
     CacheOnly,
 }
 
-/// How one resolution run handles git dependencies: where the cache lives, what
-/// it may do on a miss, and where to announce a fetch (the CLI prints a status
-/// line; `vilan-core` never prints).
+/// How one resolution run handles the dependencies that live outside the
+/// project: where the git cache lives, what it may do on a miss, which local
+/// registry a version requirement reads, and where to announce a fetch or a
+/// registry choice (the CLI prints a status line; `vilan-core` never prints).
 #[derive(Debug, Clone)]
 pub struct GitDeps {
     pub cache_root: PathBuf,
     pub policy: GitPolicy,
-    /// Called once per *actual* fetch, just before it starts. A plain `fn`
-    /// pointer: the sink is a stream, never captured state.
+    /// The local package registry (`local-registry.md`; `~/.vilan/registry`
+    /// unless `VILAN_REGISTRY` says otherwise) that a registry dependency
+    /// resolves against — read-only and offline under either policy. `None`
+    /// refuses every registry dependency: a resolution that was not handed a
+    /// registry must not go looking for the user's (every test is one).
+    pub registry_root: Option<PathBuf>,
+    /// Called once per *actual* fetch, just before it starts, and for each
+    /// registry line (the version taken when several matched, a link passed
+    /// over). A plain `fn` pointer: the sink is a stream, never captured
+    /// state.
     pub report: Option<fn(&str)>,
 }
 
@@ -116,6 +125,7 @@ impl GitDeps {
         GitDeps {
             cache_root: cache_root.into(),
             policy: GitPolicy::Fetch,
+            registry_root: None,
             report: None,
         }
     }
@@ -126,8 +136,15 @@ impl GitDeps {
         GitDeps {
             cache_root: cache_root.into(),
             policy: GitPolicy::CacheOnly,
+            registry_root: None,
             report: None,
         }
+    }
+
+    /// Resolve registry dependencies against the registry at `root`.
+    pub fn with_registry(mut self, root: impl Into<PathBuf>) -> GitDeps {
+        self.registry_root = Some(root.into());
+        self
     }
 
     /// Announce each fetch through `report` before it starts.
@@ -277,7 +294,7 @@ pub fn materialize(
 /// name carries the owner's process id, but a pid is not a liveness test — it
 /// is reused, and it means nothing across machines sharing a home directory).
 /// Six hours is far past any fetch and far short of "leftovers accumulate".
-const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+pub(crate) const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
 /// Remove `.staging-…` directories older than `older_than` — a crashed fetch's
 /// leftovers (`distribution.md` §7's S4 residual). Best-effort and
@@ -290,7 +307,7 @@ const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(6 * 60
 /// not (see the module note on age-pruning): a staging directory is by
 /// definition an incomplete fetch that no one can be reading — only whole,
 /// verified checkouts are ever renamed under a key.
-fn sweep_stale_staging(cache_root: &Path, older_than: std::time::Duration) {
+pub(crate) fn sweep_stale_staging(cache_root: &Path, older_than: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(cache_root) else {
         return;
     };
@@ -426,6 +443,84 @@ fn fetch(source: &GitSource, staging: &Path) -> Result<(), String> {
             })
         }
     }
+}
+
+/// Every ref `url` has, by its full name (`refs/heads/main`, `refs/tags/v1`,
+/// `HEAD`) — `git ls-remote`, which reads the repository's advertisement and
+/// fetches nothing. The local registry asks it to split a GitHub
+/// `tree/<ref>/<directory>` path, where a ref may itself contain `/`
+/// (`local-registry.md` §5.2).
+pub(crate) fn remote_refs(url: &str) -> Result<Vec<String>, String> {
+    let mut command = git();
+    command.arg("ls-remote").arg("--quiet").arg(url);
+    let output = command.output().map_err(|error| {
+        format!("cannot run `git`: {error} (adding a package from a URL needs `git` on the PATH)")
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot list the refs of `{url}`\n  git said: {}",
+            digest(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(_, name)| name.trim().to_string())
+        .collect())
+}
+
+/// Fetches one point of `url` — a refspec (`refs/heads/main`,
+/// `refs/tags/v1`, `HEAD`) or a commit SHA — shallowly into `staging` (which
+/// must not exist), checks it out, and answers the commit it resolved to. The
+/// rev dependency's four steps ([`fetch`]), plus the `rev-parse` that pins
+/// what a moving name meant at this moment: `vilan registry add` resolves a
+/// ref to a commit ONCE (`local-registry.md` §5.2).
+pub(crate) fn fetch_point(url: &str, point: &str, staging: &Path) -> Result<String, String> {
+    let mut initialize = git();
+    initialize.arg("init").arg("--quiet").arg(staging);
+    run(initialize)?;
+    let mut remote = git();
+    remote
+        .arg("-C")
+        .arg(staging)
+        .arg("remote")
+        .arg("add")
+        .arg("origin")
+        .arg(url);
+    run(remote)?;
+    let mut fetch = git();
+    fetch
+        .arg("-C")
+        .arg(staging)
+        .arg("fetch")
+        .arg("--quiet")
+        .arg("--depth")
+        .arg("1")
+        .arg("origin")
+        .arg(point);
+    run(fetch)?;
+    let mut checkout = git();
+    checkout
+        .arg("-C")
+        .arg(staging)
+        .arg("checkout")
+        .arg("--quiet")
+        .arg("--detach")
+        .arg("FETCH_HEAD");
+    run(checkout)?;
+    let mut head = git();
+    head.arg("-C")
+        .arg(staging)
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg("HEAD");
+    let output = head
+        .output()
+        .map_err(|error| format!("cannot run `git`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("git said: {}", digest(&output.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// A `git` invocation that can never block on a human: a private repository
