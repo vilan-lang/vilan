@@ -11,4 +11,8 @@
 # `std::ui` by name.
 [library]
 name = "lucide"
+# The package's own version (local-registry.md R2), not the upstream icon
+# set's, which README.md and the generated header carry. A program takes it
+# from the registry by a prefix: `lucide = "0.1"`.
+version = "0.1.0"
 generated = "src/icons"

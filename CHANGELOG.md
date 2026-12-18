@@ -23,6 +23,15 @@ written down.
 -->
 
 
+## Unreleased
+
+<!-- family: fix -->
+**The editor no longer fades an import the file needs, and Organize Imports no longer deletes one (E379).** Whether an import is used is now the compiler's own record of which lookups each import answered, where it was a reconstruction from the navigation index that missed every form the index had no row for. So a dependency used as `lucide::search()`, a type or a struct literal reached through a module path, a pattern, a top-level `use`, a trait named only in an `impl .. with` clause or imported only so its methods resolve, and a derive imported from a dependency all count as uses. Organize Imports was applied to every file of std, the packages, the examples and the test corpus, and no file that built before fails to build after; on v0.59.0, 36 of them did. Its rescue for a module whose impls are in use now writes a generic subject with holes (`import std::display::(impl List<_>);`), where it wrote a selector the compiler refused.
+
+<!-- family: feature -->
+**Libraries can be taken by version from a local package registry (F205).** A dependency written by version alone, `lucide = "0.1"` or `{ version = "0.1" }`, now resolves against `~/.vilan/registry` (or the directory `VILAN_REGISTRY` names), where it was refused. The version is a prefix and the highest match wins: `"0.1.3"` is that version, `"0.1"` the highest 0.1.x, `"0"` the highest 0.x.y, `"*"` the highest of all. Once found it is an ordinary path dependency, read offline by every command and by the editor, and a build says which version it took when several matched. `vilan registry add` copies a library in from a directory, from a repository URL, from the GitHub page of a directory (`https://github.com/<owner>/<repo>/tree/<ref>/<dir>`; a ref containing `/` is split against the repository's own refs), or from `--git` with `--tag`, `--rev` or `--branch` and `--dir`. A ref is resolved to one commit when the library is added, and the commit is printed; a trailing `.git` on the URL is optional. `vilan registry link` points the registry at a working copy, taken ahead of the copies while its version matches; `list` and `remove` complete the set. `[library]` gains `version = "MAJOR.MINOR.PATCH"`, which a library needs to enter the registry, and lucide is 0.1.0. A named registry (`registry = "name"`) stays refused.
+
+
 ## v0.59.0 — 2026-12-18
 
 <!-- family: fix -->

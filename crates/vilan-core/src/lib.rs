@@ -58,6 +58,7 @@ pub mod parsing;
 pub mod platform_color;
 pub(crate) mod prefix_file;
 pub mod printer;
+pub mod registry;
 pub mod source_map;
 pub mod span;
 pub mod stack_guard;

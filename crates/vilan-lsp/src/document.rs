@@ -450,12 +450,15 @@ fn resolve_project_context(entry_path: &Path, text: &str) -> ProjectContext {
 /// something to point at. A git dependency the editor hasn't been allowed to
 /// fetch is a warning: that manifest is correct, and `vilan build` is the whole
 /// fix.
+///
+/// A registry dependency (`lucide = "0.1"`) resolves here exactly as in the
+/// CLI: the registry is read, never written and never fetched into, so the
+/// editor's policy changes nothing about it (`local-registry.md` §3.4).
 fn resolve_dependencies(
     root: &Path,
     manifest_path: &Path,
 ) -> (BuildWorkspace, Option<ManifestProblem>) {
-    let git = vilan_core::git_dep::GitDeps::cache_only(vilan_embedded::default_git_dep_root());
-    match vilan_core::manifest::resolve_workspace(root, &git) {
+    match vilan_core::manifest::resolve_workspace(root, &editor_sources()) {
         Ok(workspace) => (workspace, None),
         Err(error) => (
             BuildWorkspace::default(),
@@ -474,6 +477,37 @@ fn resolve_dependencies(
             }),
         ),
     }
+}
+
+/// The editor's dependency sources: the git cache read-only, and the same
+/// local registry the CLI reads (`vilan_embedded::default_registry_root`).
+fn editor_sources() -> vilan_core::git_dep::GitDeps {
+    vilan_core::git_dep::GitDeps::cache_only(vilan_embedded::default_git_dep_root())
+        .with_registry(registry_root())
+}
+
+/// The registry the editor reads: `~/.vilan/registry`, or `VILAN_REGISTRY`.
+#[cfg(not(test))]
+fn registry_root() -> PathBuf {
+    vilan_embedded::default_registry_root()
+}
+
+/// The registry an analysis reads under test, set by the one test that plants
+/// one. Process-wide because an analysis runs on its own compiler thread, not
+/// the test's; harmless to every other test of this binary, which declares no
+/// registry dependency and so never reads it.
+#[cfg(test)]
+static TEST_REGISTRY_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Under test, the registry a test planted, or one that does not exist: no
+/// test of this binary may read the developer's own registry.
+#[cfg(test)]
+fn registry_root() -> PathBuf {
+    TEST_REGISTRY_ROOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("vilan-lsp-tests-have-no-registry"))
 }
 
 /// Whether two paths name the same file. Both sides go through the one
@@ -1769,20 +1803,62 @@ fn names_bound_in(source: &str) -> HashSet<String> {
     names
 }
 
-/// A type's written HEAD name, for B318 S3's organizer rewrite — `Style` for
-/// `Style`, for `List<i32>` and for a `List<type T>` block alike, because that
-/// is what a selector's subject is spelled with.
+/// A type's written HEAD name — `Style` for `Style`, for `List<i32>` and for
+/// a `List<type T>` block alike.
 fn subject_head_name(program: &Program, subject: vilan_core::type_::TypeId) -> Option<String> {
+    subject_head_and_arity(program, subject).map(|(name, _)| name.to_string())
+}
+
+/// A type's selector SUBJECT as B318 S3's organizer rewrite writes it: the
+/// head name with one hole per generic parameter its declaration has —
+/// `Style` for `Style`, `List<_>` for `List<i32>` and for a `List<type T>`
+/// block alike (`visibility.md` §3: a hole leaves an argument open, which is
+/// what a rewrite that must admit every instantiation the file calls needs).
+///
+/// E379: the rewrite used to write the head alone, and a selector naming a
+/// generic type without its arguments is refused ("`List` takes 1 type
+/// argument, 0 given"), so the organizer that rescued `import
+/// std::display::Display;` into `import std::display::(impl List);` broke
+/// the very file it was keeping green — the deletion differential's census
+/// found it in four examples and a corpus program.
+fn selector_subject_spelling(
+    program: &Program,
+    subject: vilan_core::type_::TypeId,
+) -> Option<String> {
+    let (name, arity) = subject_head_and_arity(program, subject)?;
+    Some(match arity {
+        0 => name.to_string(),
+        _ => format!("{name}<{}>", vec!["_"; arity].join(", ")),
+    })
+}
+
+/// A nominal type's declared name and how many generic parameters its
+/// declaration takes.
+fn subject_head_and_arity<'a>(
+    program: &'a Program,
+    subject: vilan_core::type_::TypeId,
+) -> Option<(&'a str, usize)> {
     match program.type_id_to_type_map.get(&subject)? {
-        vilan_core::type_::Type::Struct(id, _) => program
-            .structs
-            .get(id)
-            .map(|struct_| struct_.name.to_string()),
+        vilan_core::type_::Type::Struct(id, _) => {
+            let declaration = program.structs.get(id)?;
+            Some((
+                declaration.name,
+                declaration.generic_parameter_constraint_ids.len(),
+            ))
+        }
         vilan_core::type_::Type::Enum(id, _) => {
-            program.enums.get(id).map(|enum_| enum_.name.to_string())
+            let declaration = program.enums.get(id)?;
+            Some((
+                declaration.name,
+                declaration.generic_parameter_constraint_ids.len(),
+            ))
         }
         vilan_core::type_::Type::Trait(id, _) => {
-            program.traits.get(id).map(|trait_| trait_.name.to_string())
+            let declaration = program.traits.get(id)?;
+            Some((
+                declaration.name,
+                declaration.generic_parameter_constraint_ids.len(),
+            ))
         }
         _ => None,
     }
@@ -7436,9 +7512,9 @@ impl Document {
     ///
     /// It is the ORGANIZER's answer, not a second one: the same leaf walk
     /// (`formatter::import_leaf_name_spans`) and the same usage test
-    /// ([`Document::import_leaf_is_used`], which counts type positions, value
-    /// positions and struct constructors, and counts references from code
-    /// generated out of this file so a derive-only import survives). Whatever
+    /// ([`Document::import_leaf_is_used`], which asks the analyzer whether a
+    /// lookup was answered by the leaf's binding — `Program::import_uses`,
+    /// E379 — rather than rebuilding use form by form). Whatever
     /// Organize Imports would prune is what fades, which is the only honest
     /// relationship between a mark and the fix offered for it.
     ///
@@ -7916,27 +7992,27 @@ impl Document {
     }
 
     /// Whether the top-level import whose terminal name occupies `leaf_span` is
-    /// used, so the organizer keeps it. Maps the leaf to the definition it binds
-    /// (`resolve_import` records the leaf as a reference at its own span — see
-    /// `flatten_namespace_branch`/`record_reference`), then asks whether that
-    /// definition is referenced anywhere in this file beyond the import itself.
-    /// An unmappable leaf (an import that didn't resolve — but then the file
-    /// carries a diagnostic and pruning is off) is conservatively kept.
+    /// used, so the organizer keeps it.
     ///
-    /// Conservatism, per the surfaces a use can land in: a reference on ANY of
-    /// them keeps the import.
-    ///  - (A) Type/trait positions — `type_references`, from this file or from
-    ///    code generated out of it, so a derive-only import survives (`[derive(
-    ///    Json)]` alone references `Json`). Generated references used to arrive
-    ///    mislabeled as this file's own and were counted by accident; they now
-    ///    carry `DERIVED_SOURCE` and are counted on purpose, which is what (B)
-    ///    below has always done.
-    ///  - (B) Value positions (call subject, bare value) — the entity map, whose
-    ///    per-use source lets us filter to this file (or code generated from it).
-    ///    `reference_count` is deliberately NOT used: an import binds its leaf
-    ///    directly to the shared definition Id, so that tally aggregates uses
-    ///    across every file and reads ~0 for type-only imports.
-    ///  - (C) Struct constructors (`Point { .. }`) — the initializer map.
+    /// E379: a NAME use is the analyzer's own record, not a reconstruction.
+    /// Every binding an import leaf makes is tagged with the leaf, and every
+    /// lookup a name some code wrote was answered by marks the leaf it came
+    /// from (`Program::import_uses`, `vilan_core::analyzer::import_uses`) —
+    /// a type, a value, a path head of any length, a struct literal's head, a
+    /// pattern, a variant, an alias, a `use` binding, a derive's name — and a
+    /// trait imported only so its methods resolve, which B535's scope check
+    /// marks when it lets such a call through. The rule that read the reference index instead, a table filled form by
+    /// form for navigation, faded every form it had no row for (E145, B335,
+    /// E379's dependency root); it is gone, and what remains here is what is
+    /// about the EDIT rather than about use:
+    ///  - an `(impl …)` selector is asked whether a method resolves to a
+    ///    member it admits (B318 S3) — it binds no name;
+    ///  - (0) a leaf the PRELUDE already binds is redundant, used or not;
+    ///  - (2) a whole-module import brings its file's `impl` blocks, which no
+    ///    name lookup sees.
+    ///
+    /// A leaf whose path did not resolve binds nothing this analysis recorded
+    /// and is kept (but then the file carries a diagnostic and nothing prunes).
     fn import_leaf_is_used(
         &self,
         program: &Program,
@@ -7946,13 +8022,11 @@ impl Document {
     ) -> bool {
         let entry = self.focus;
         // B318 S3: an `(impl …)` selector is a terminal the organizer prunes,
-        // and it binds no NAME at all — so rule (1)'s question ("does this file
-        // spell the thing this leaf binds") is not the question. The selector's
-        // is narrower and strictly easier: does this file resolve a method to
-        // an implementation the selector ADMITS? The analyzer banked exactly
-        // that set when it resolved the selector, so the answer is a lookup
-        // rather than a provenance guess — which is the generalization
-        // `visibility.md` §7.2 says E168's predicate becomes.
+        // and it binds no NAME at all. Its question is narrower and strictly
+        // easier: does this file resolve a method to an implementation the
+        // selector ADMITS? The analyzer banked exactly that set when it
+        // resolved the selector, so the answer is a lookup rather than a
+        // provenance guess — `visibility.md` §7.2.
         if let Some(members) = program.impl_selector_members.get(&(entry, leaf_span)) {
             return self.selector_member_is_used(members, import_spans);
         }
@@ -7961,82 +8035,40 @@ impl Document {
             // pruning on no evidence is how a green build gets broken.
             return true;
         };
-        // E145: an `as` alias binds a NAME OF ITS OWN, and it is the alias —
-        // not the path segment — that the file's code spells. So the alias's
-        // uses are what keep the import, and an alias for a prelude name is
-        // never redundant: it renames the thing, which is the whole point of
-        // writing it.
-        let alias = program.import_alias_spans.get(&(entry, leaf_span)).copied();
         // (0) The PRELUDE already binds this definition ambiently
         // (`prelude.md` §11.1): the import is redundant, so removing it cannot
         // change what the file means, and leaving it would have the estate
         // carry hundreds of dead statements that every copy-pasted new file
         // reproduces. Matched on the DEFINITION, not the name — `import
-        // my_lib::print;` beside an ambient `std::io::print` is not redundant and
-        // survives. This is the action's existing contract ("prune the leaves
-        // the analyzer reports as unused") reaching one more kind of unused.
-        if alias.is_none() && program.prelude_bindings.contains(&definition_id) {
+        // my_lib::print;` beside an ambient `std::io::print` is not redundant
+        // and survives. An `as` alias (E145) binds a NAME OF ITS OWN, which the
+        // prelude does not, so it is never redundant: it renames the thing,
+        // which is the whole point of writing it.
+        let aliased = program.import_alias_spans.contains_key(&(entry, leaf_span));
+        if !aliased && program.prelude_bindings.contains(&definition_id) {
             return false;
         }
-        let definition = Definition::Entity(alias.unwrap_or(definition_id));
-
-        // A reference written by the file's IMPORT LIST is not the file using
-        // anything: an import path's segments resolve to the same definitions
-        // its leaves bind, so counting them let an import justify itself.
-        let written_in_an_import = |span: Span| {
-            import_spans
-                .iter()
-                .any(|statement| statement.start <= span.start && span.end <= statement.end)
-        };
-        // E192, the one exception, and kolt's `views.vl:2-4`: an `(impl S)`
-        // SELECTOR's subject is not a path segment. It is an ordinary type
-        // reference in a type position that happens to be written inside an
-        // import (visibility.md §3.6 — which is why it navigates and renames),
-        // and it needs the name in scope: deleting `import std::map::Map;` from
-        // a copy of kolt made `Map` unresolvable, emptied the selector and
-        // stranded three method calls. So the exclusion above must not cover
-        // it, or a type import whose only job is to name a subject fades — and,
-        // because the fade and the prune are one predicate (E114), Organize
-        // Imports deletes it and breaks a green build.
-        //
-        // It counts exactly when the SELECTOR does. A subject whose selector is
-        // itself about to be pruned is keeping nothing alive, and making the
-        // two answers agree is what lets one pass settle both rather than
-        // leaving a statement to be pruned by the next invocation.
-        let inside_a_live_selector = |span: Span| {
-            program
-                .impl_selector_members
-                .iter()
-                .any(|((source, selector), members)| {
-                    *source == entry
-                        && selector.start <= span.start
-                        && span.end <= selector.end
-                        && self.selector_member_is_used(members, import_spans)
-                })
-        };
-        let used_here = |occurrence: &crate::references::Occurrence| match occurrence.source {
-            // Derive-generated code indexes a template, so its offsets are not
-            // this file's and there is no import list to exclude — any reference
-            // among them is a real use.
-            DERIVED_SOURCE => true,
-            source => {
-                source == entry
-                    && (!written_in_an_import(occurrence.span)
-                        || inside_a_live_selector(occurrence.span))
-            }
-        };
-
-        // (1) The file's own code names the definition — as a type, as a value,
-        // as a constructor, as a method callee, as an enum variant. One question
-        // now, because the reference index answers all of those from one table.
-        if self
-            .reference_index
-            .occurrences_of(definition)
-            .any(used_here)
+        // (1) E379: some code's name was answered by this leaf's binding.
+        let leaf = (entry, leaf_span);
+        if program.import_uses.used.contains(&leaf) {
+            return true;
+        }
+        // E192: an `(impl S)` selector's SUBJECT is a type position that
+        // needs `S` in scope — deleting `import std::map::Map;` from a copy of
+        // kolt emptied a selector and stranded three method calls — but it
+        // keeps the import only while its selector is kept: a subject whose
+        // selector is itself about to be pruned keeps nothing alive, and the
+        // two answers agreeing is what lets one pass settle both.
+        if let Some(selectors) = program.import_uses.subject_of.get(&leaf)
+            && selectors.iter().any(|selector| {
+                program
+                    .impl_selector_members
+                    .get(selector)
+                    .is_some_and(|members| self.selector_member_is_used(members, import_spans))
+            })
         {
             return true;
         }
-
         // (2) A whole-module import brings more than its own name: every `impl`
         // in that module's file arrives with it. So a method call whose
         // implementation lives there IS a use of the import, even though the
@@ -8340,7 +8372,7 @@ impl Document {
                     .declarations
                     .values()
                     .any(|member| *member == used)
-                    .then(|| subject_head_name(program, implementation.subject))
+                    .then(|| selector_subject_spelling(program, implementation.subject))
                     .flatten()
             })?;
             match &subject {
@@ -15816,6 +15848,77 @@ pub(crate) mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The editor resolves a registry dependency as the CLI does: offline,
+    /// from the registry (`local-registry.md` §3.4) — the import resolves, and
+    /// a miss is published on the manifest with the CLI's message.
+    #[test]
+    fn the_editor_resolves_a_registry_dependency() {
+        let registry =
+            std::env::temp_dir().join(format!("vilan_lsp_registry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&registry);
+        let entry = registry.join("shapes").join("0.1.4");
+        std::fs::create_dir_all(entry.join("src")).unwrap();
+        std::fs::write(
+            entry.join("vilan.toml"),
+            "[library]\nname = \"shapes\"\nversion = \"0.1.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            entry.join("src/lib.vl"),
+            "export fun greeting(): str { \"hi\" }\n",
+        )
+        .unwrap();
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(registry.clone());
+        let program = (
+            "src/main.vl",
+            "import shapes::greeting;\n\nfun main() {\n\tgreeting();\n}\n",
+        );
+        let (dir, document) = analyze_workspace(&[
+            program,
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\n\n[package.dependencies]\nshapes = \"0.1\"\n",
+            ),
+        ]);
+        let messages: Vec<String> = document
+            .published_diagnostics()
+            .iter()
+            .map(|item| item.message.clone())
+            .collect();
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.contains("cannot find module")),
+            "the import resolves through the registry: {messages:?}"
+        );
+        assert!(manifest_diagnostic(&document).is_none(), "{messages:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A miss: the manifest carries the registry's message, as an error.
+        let (dir, document) = analyze_workspace(&[
+            program,
+            (
+                "vilan.toml",
+                "[package]\nname = \"app\"\n\n[package.dependencies]\nshapes = \"0.2\"\n",
+            ),
+        ]);
+        let problem = manifest_diagnostic(&document).expect("the miss is published");
+        assert!(
+            problem
+                .message
+                .contains("dependency `shapes = \"0.2\"`: no version 0.2.x of `shapes`")
+                && !problem.warning,
+            "{}",
+            problem.message
+        );
+        *TEST_REGISTRY_ROOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&registry);
     }
 
     // ── the `vilan.toml` diagnostic channel (F5 S5; distribution.md §7's S4
@@ -23719,6 +23822,46 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // E379, the census's `ui-counter` / `element-clones` shape: E168's rescue
+    // for a module whose used impl extends a GENERIC type. The rewrite wrote
+    // the subject's head alone (`import pkg::a::(impl Holder);`), which the
+    // analyzer refuses ("takes 1 type argument"), so the action broke the green
+    // file it was keeping. The subject is spelled with a hole per parameter.
+    #[test]
+    fn a_rescue_rewrite_for_a_generic_subject_spells_its_holes() {
+        let helper = "fun b(): i32 {\n\t1\n}\n\nstruct Holder<T> {\n\tvalue: T,\n}\n\n\
+                      impl Holder<type T> {\n\tfun get(self): T {\n\t\tself.value\n\t}\n}\n";
+        let main = "import pkg::a::Holder;\nimport pkg::a::b;\nimport pkg::c::make;\n\n\
+                    fun main(): i32 {\n\tlet holder: Holder<i32> = make();\n\tholder.get()\n}\n";
+        let maker =
+            "import pkg::a::Holder;\n\nfun make(): Holder<i32> {\n\tHolder { value = 4 }\n}\n";
+        let (dir, document) =
+            analyze_workspace(&[("main.vl", main), ("a.vl", helper), ("c.vl", maker)]);
+        assert!(
+            document.diagnostics.is_empty(),
+            "the pin needs a green program: {:?}",
+            document
+                .diagnostics
+                .iter()
+                .map(|e| &e.msg)
+                .collect::<Vec<_>>(),
+        );
+        let rewritten = organized(&document).expect("the stranded leaf offers an edit");
+        assert!(
+            rewritten.contains("import pkg::a::(impl Holder<_>);"),
+            "the subject keeps its arity: {rewritten}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let (after_dir, after) =
+            analyze_workspace(&[("main.vl", &rewritten), ("a.vl", helper), ("c.vl", maker)]);
+        assert!(
+            after.diagnostics.is_empty(),
+            "the rewrite must leave the program green: {:?}",
+            after.diagnostics.iter().map(|e| &e.msg).collect::<Vec<_>>(),
+        );
+        let _ = std::fs::remove_dir_all(&after_dir);
+    }
+
     /// B318 S3's helper module: a free function to strand, a struct, and the
     /// block whose members are the only thing the entry gets out of the file.
     const SELECTOR_HELPER: &str = "fun b(): i32 {\n\t1\n}\n\nstruct Widget {\n\tx: i32,\n}\n\n\
@@ -24304,6 +24447,304 @@ pub(crate) mod tests {
             .into_iter()
             .map(|(span, _)| text[span.into_range()].to_string())
             .collect()
+    }
+
+    // --- E379: a leaf is used when a lookup was answered by its binding ----
+    //
+    // One pin per form the deletion differential found faded on 9442da906
+    // (`import_use_differential_tests`), each in the shape it was found in.
+    // Each asserts the three faces E114 makes one: no fade, no prune, and
+    // the program the action would leave behind still checks — by asking
+    // the action itself.
+
+    /// The library a dependency pin's app depends on: a function, a struct
+    /// with an exported static, an enum, a glob re-export, and a derive macro.
+    const E379_LIBRARY: &[(&str, &str)] = &[
+        ("shapes/vilan.toml", "[library]\nname = \"shapes\"\n"),
+        (
+            "shapes/src/lib.vl",
+            "export import pkg::extras::*;\n\nexport fun area(): i32 {\n\t1\n}\n\n\
+             export struct Point {\n\tx: i32,\n}\n\n\
+             export impl Point {\n\tfun origin(): Point {\n\t\tPoint { x = 0 }\n\t}\n}\n\n\
+             [derive(PartialEq)]\nexport enum Mode {\n\tOn,\n\tOff,\n}\n",
+        ),
+        (
+            "shapes/src/extras.vl",
+            "export fun helper(): i32 {\n\t2\n}\n",
+        ),
+        (
+            "shapes/src/derives.vl",
+            "export macro fun Named(item: Item): Source {\n\t\
+             source(\"fun named_marker(): i32 {\\n\\t7\\n}\\n\")\n}\n",
+        ),
+    ];
+
+    /// `app/src/main.vl` = `main`, in an app depending on [`E379_LIBRARY`]:
+    /// clean as written, nothing faded, nothing organized away.
+    fn assert_e379_dependency_use_is_kept(main: &str) {
+        let mut files: Vec<(&str, &str)> = vec![
+            ("app/src/main.vl", main),
+            (
+                "app/vilan.toml",
+                "[package]\nname = \"app\"\n\n[package.dependencies]\n\
+                 shapes = { path = \"../shapes\" }\n",
+            ),
+        ];
+        files.extend_from_slice(E379_LIBRARY);
+        let (dir, document) = analyze_workspace(&files);
+        assert_e379_kept(&document, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The three faces of "used": the program checks, nothing fades, and
+    /// Organize Imports either offers nothing or offers an edit whose result
+    /// still checks (a sort is allowed; a prune is what breaks).
+    fn assert_e379_kept(document: &Document, dir: &Path) {
+        assert!(
+            document.diagnostics.is_empty(),
+            "the pin needs a green program: {:?}",
+            document
+                .diagnostics
+                .iter()
+                .map(|error| &error.msg)
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            faded(document).is_empty(),
+            "nothing here is unused: {:?}",
+            faded(document)
+        );
+        assert_eq!(
+            organized(document),
+            None,
+            "the action must not touch a used import (in {})",
+            dir.display()
+        );
+    }
+
+    // The item's exhibit: `import lucide;` used only as `lucide::search()`.
+    // The leaf binds the dependency's namespace (`resolve_import_root`), and
+    // no reference row named that namespace, so the old rule (1) saw nothing.
+    #[test]
+    fn e379_a_dependency_root_used_as_a_call_head_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun main() {\n\tprint(shapes::area());\n}\n",
+        );
+    }
+
+    #[test]
+    fn e379_a_dependency_root_used_in_a_type_position_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun origin(): shapes::Point {\n\tshapes::Point::origin()\n}\n\n\
+             fun main() {\n\tprint(origin().x);\n}\n",
+        );
+    }
+
+    #[test]
+    fn e379_a_dependency_root_used_as_a_struct_literal_head_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun main() {\n\tlet point = shapes::Point { x = 3 };\n\tprint(point.x);\n}\n",
+        );
+    }
+
+    #[test]
+    fn e379_a_dependency_root_used_in_a_pattern_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun on(mode: shapes::Mode): bool {\n\tmatch mode {\n\t\t\
+             shapes::Mode::On => true,\n\t\tshapes::Mode::Off => false,\n\t}\n}\n\n\
+             fun main() {\n\tprint(on(shapes::Mode::On));\n}\n",
+        );
+    }
+
+    #[test]
+    fn e379_a_dependency_root_used_as_a_variant_path_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun main() {\n\tlet mode = shapes::Mode::Off;\n\t\
+             print(mode == shapes::Mode::Off);\n}\n",
+        );
+    }
+
+    // The item's second shape: the root reaching a name its library
+    // re-exports by glob (`export import pkg::extras::*;`).
+    #[test]
+    fn e379_a_dependency_root_reaching_a_glob_reexport_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes;\n\nfun main() {\n\tprint(shapes::helper());\n}\n",
+        );
+    }
+
+    // A derive macro is in a file's scope by its IMPORT (`macros::scope_for`),
+    // so `[derive(Named)]` is a use of the import: deleting it strands the
+    // derive. The macro-name lookup could see the import only once it moved
+    // after the import fixpoint.
+    #[test]
+    fn e379_a_dependency_derive_import_is_not_faded() {
+        assert_e379_dependency_use_is_kept(
+            "import shapes::derives::Named;\n\n[derive(Named)]\nstruct Row {\n\tid: i32,\n}\n\n\
+             fun main() {\n\tprint(named_marker());\n}\n",
+        );
+    }
+
+    // `vilan/test/scoped-import.vl`'s shape: a top-level `use` is a leaf of
+    // the import list the organizer prunes, so its binding is tagged as an
+    // import's is.
+    #[test]
+    fn e379_a_top_level_use_whose_name_is_called_is_not_faded() {
+        let (dir, document) = analyze_workspace(&[(
+            "main.vl",
+            "mod alpha {\n\texport fun tag(): str {\n\t\t\"alpha\"\n\t}\n}\n\n\
+             use alpha::tag;\n\nfun main() {\n\tprint(tag());\n}\n",
+        )]);
+        assert_e379_kept(&document, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // `vilan/test/enum-discriminant.vl`'s shape: variants bound by a
+    // top-level `use`, read as bare patterns and values.
+    #[test]
+    fn e379_top_level_use_variants_read_as_patterns_are_not_faded() {
+        let (dir, document) = analyze_workspace(&[(
+            "main.vl",
+            "enum Level {\n\tLow,\n\tHigh,\n}\n\nuse Level::{ High, Low };\n\n\
+             fun name(level: Level): str {\n\tmatch level {\n\t\tLow => \"low\",\n\t\tHigh => \"high\",\n\t}\n}\n\n\
+             fun main() {\n\tprint(name(Low));\n}\n",
+        )]);
+        assert_e379_kept(&document, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // std's `gfx.vl` shape (`impl Dp with Mul`): a trait named only by an
+    // `impl .. with` clause. The clause's trait is a lookup like any other.
+    #[test]
+    fn e379_a_trait_named_only_by_an_impl_clause_is_not_faded() {
+        let (dir, document) = analyze_workspace(&[(
+            "main.vl",
+            "import std::operators::Mul;\n\nstruct Meters {\n\tvalue: i32,\n}\n\n\
+             impl Meters with Mul {\n\tfun mul(self, other: Meters): Meters {\n\t\t\
+             Meters { value = self.value * other.value }\n\t}\n}\n\n\
+             fun main() {\n\tprint((Meters { value = 2 } * Meters { value = 3 }).value);\n}\n",
+        )]);
+        assert_e379_kept(&document, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trait and its block over a type declared elsewhere: the trait's
+    /// methods resolve only in a file that reaches `t.vl` (B535).
+    const E379_TRAIT_MODULE: &str = "trait Shout {\n\tfun shout(self): i32;\n}\n\n\
+         impl i32 with Shout {\n\tfun shout(self): i32 {\n\t\tself * 2\n\t}\n}\n\n\
+         fun quiet(): i32 {\n\t0\n}\n";
+
+    // The census's last class (std `lens/loaded.vl`, the todo example's
+    // `Debug`, six lens corpus programs): a trait imported only so its
+    // methods resolve. The file never writes the trait's name — `3.shout()`
+    // names `shout` — so no lookup marks the leaf; B535's check lets the call
+    // through BECAUSE the leaf's binding brings the trait's file in, and that
+    // is the use.
+    #[test]
+    fn e379_a_trait_imported_only_for_its_methods_is_not_faded() {
+        let (dir, document) = analyze_workspace(&[
+            (
+                "main.vl",
+                "import pkg::t::Shout;\n\nfun main(): i32 {\n\t3.shout()\n}\n",
+            ),
+            ("t.vl", E379_TRAIT_MODULE),
+        ]);
+        assert_e379_kept(&document, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The mark is per leaf that brings the trait's file: a sibling leaf of
+    // the same module that brings it too is kept with it (the prune deletes
+    // every faded leaf in one pass, so neither may go), and a leaf of an
+    // unrelated module still fades.
+    #[test]
+    fn e379_a_trait_reach_mark_keeps_the_leaves_that_bring_the_file_and_no_other() {
+        let (dir, document) = analyze_workspace(&[
+            (
+                "main.vl",
+                "import pkg::t::{ Shout, quiet };\nimport pkg::u::spare;\n\n\
+                 fun main(): i32 {\n\t3.shout()\n}\n",
+            ),
+            ("t.vl", E379_TRAIT_MODULE),
+            ("u.vl", "fun spare(): i32 {\n\t1\n}\n"),
+        ]);
+        assert!(
+            document.diagnostics.is_empty(),
+            "the pin needs a green program: {:?}",
+            document
+                .diagnostics
+                .iter()
+                .map(|e| &e.msg)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(faded(&document), vec!["spare".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // E379 and WISDOM C7: the used-leaf table is an analyzer fact, so it must
+    // survive the caches. A warm analysis — the entry's world served from the
+    // base cache, a package module's checks from the checked cache — fades
+    // exactly what a cold one does, for the entry AND for a module served as
+    // a view of the entry's world (whose leaves were marked when the STORED
+    // world resolved, not by this analysis). The module's `Shout` is used only
+    // by B535's trait-scope check, which marks from the CHECK phase rather
+    // than a lookup, so the pin holds both kinds of mark to the cache. An
+    // edit to the entry is then analysed warm and compared with a cold
+    // analysis of the same text.
+    #[test]
+    fn e379_a_warm_analysis_fades_the_same_leaves_as_a_cold_one() {
+        let _cache = base_cache_guard();
+        on_big_stack(|| {
+            let main =
+                "import pkg::helper::{ alpha, beta };\n\nfun main() {\n\tprint(alpha());\n}\n";
+            let edited =
+                "import pkg::helper::{ alpha, beta };\n\nfun main() {\n\tprint(alpha() + 1);\n}\n";
+            let helper = "import std::math::{ max, min };\nimport pkg::t::Shout;\n\n\
+                          fun alpha(): i32 {\n\tmin(1, 2).shout()\n}\n\n\
+                          fun beta(): i32 {\n\t3\n}\n";
+            let (dir, _) = analyze_workspace(&[
+                ("main.vl", main),
+                ("helper.vl", helper),
+                ("t.vl", E379_TRAIT_MODULE),
+                ("vilan.toml", ""),
+            ]);
+            let _ = std::fs::remove_file(dir.join("vilan.toml"));
+            let entry = dir.join("main.vl");
+            let helper_path = dir.join("helper.vl");
+            let view = |world: &Document| {
+                let view = Document::view_of(world, &dir, &helper_path, helper, Vec::new())
+                    .expect("the helper is in the entry's world");
+                faded(&view)
+            };
+
+            vilan_core::analyzer::base_cache_clear();
+            let cold = Document::analyze(main, &std_root(), &entry);
+            let (hits_before, _) = vilan_core::analyzer::base_cache_stats();
+            let warm = Document::analyze(main, &std_root(), &entry);
+            let (hits_after, _) = vilan_core::analyzer::base_cache_stats();
+            assert!(
+                hits_after > hits_before,
+                "the second analysis must be served from the base cache, or this pin proves nothing"
+            );
+            assert_eq!(faded(&cold), vec!["beta".to_string()]);
+            assert_eq!(faded(&warm), faded(&cold), "the entry's fades, warm");
+            assert_eq!(view(&cold), vec!["max".to_string()]);
+            assert_eq!(view(&warm), view(&cold), "the served module's fades, warm");
+
+            // A keystroke in the entry, analysed over the warm caches, against
+            // the same text analysed cold.
+            let edited_warm = Document::analyze(edited, &std_root(), &entry);
+            vilan_core::analyzer::base_cache_clear();
+            let edited_cold = Document::analyze(edited, &std_root(), &entry);
+            assert_eq!(
+                faded(&edited_warm),
+                faded(&edited_cold),
+                "an edit's fades, warm"
+            );
+            assert_eq!(view(&edited_warm), view(&edited_cold), "and the module's");
+            assert_eq!(view(&edited_warm), vec!["max".to_string()]);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
@@ -24962,25 +25403,35 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The element-syntax companion (backlog's "companion pin owed"): markup
-    // desugars to a bare `view` accessor in VALUE position, which the entity-map
-    // check ((B) in `import_leaf_is_used`) already detects — this should already
-    // pass; the pin guards it from regressing alongside the module fix above.
+    // The element-syntax companion (backlog's "companion pin owed"), REVERSED
+    // by E379. Markup used to desugar to a bare `view` accessor resolved in
+    // the site's scope, which this import answered. Since B270 it calls
+    // `StdItem("web::ui", "view")`, std's function whatever the site's scope
+    // binds `view` to, so the import answers nothing: deleting it leaves the
+    // file checking (asserted below), which is E379's definition of unused.
+    // The reference index still filed the desugar's row under the import's
+    // definition, and the predicate read that row as a use; the analyzer's
+    // own record (the import's binding answered no lookup) is the truth.
     #[test]
-    fn organize_keeps_a_view_import_used_only_by_markup() {
-        let (dir, document) = analyze_workspace(&[(
-            "main.vl",
-            "import std::web::ui::view;\nfun page() {\n\t<div>\"hi\"</div>\n}\n",
-        )]);
+    fn organize_prunes_a_view_import_markup_no_longer_needs() {
+        let source = "import std::web::ui::view;\nfun page() {\n\t<div>\"hi\"</div>\n}\n";
+        let (dir, document) = analyze_workspace(&[("main.vl", source)]);
         assert!(
             document.diagnostics.is_empty(),
             "{:?}",
             document.diagnostics
         );
-        assert_eq!(
-            organized(&document),
-            None,
-            "an import used only through markup's desugared `view` accessor was pruned",
+        let organized_text =
+            organized(&document).expect("markup does not use the `view` import, so it is pruned");
+        assert!(
+            !organized_text.contains("import"),
+            "the import survived:\n{organized_text}"
+        );
+        let after = Document::analyze(&organized_text, &std_root(), &dir.join("main.vl"));
+        assert!(
+            after.diagnostics.is_empty(),
+            "markup checks without the import: {:?}",
+            after.diagnostics
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -34364,3 +34815,7 @@ fn key_spelling(program: &Program, steps: &[KeyLiteralStep]) -> Option<String> {
     }
     Some(spelled)
 }
+
+#[cfg(test)]
+#[path = "import_use_differential_tests.rs"]
+mod import_use_differential_tests;

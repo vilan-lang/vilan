@@ -132,7 +132,7 @@ impl<'src> Analyzer<'src> {
                     .ok_or_else(|| Unwritable("a generic parameter with no name".to_string()))?;
                 // The parameter must be the one the scope names, or the
                 // spelling would mean a different type there.
-                match self.try_get_type_id_by_name(name, scope_id) {
+                match self.peek_type_id_by_name(name, scope_id) {
                     Some(_) => Ok(name.to_string()),
                     None => Err(Unwritable(format!(
                         "it mentions the generic parameter `{name}`, which is not in scope here"
@@ -286,7 +286,7 @@ impl<'src> Analyzer<'src> {
                 "`{name}` is `[internal]` to std, so this file cannot name it"
             )));
         }
-        if self.try_get_type_id_by_name(name, scope_id) == Some(entity) {
+        if self.peek_type_id_by_name(name, scope_id) == Some(entity) {
             return Ok(name.to_string());
         }
         // Through a module the scope holds by name: the aliases in scope,

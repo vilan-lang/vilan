@@ -25,6 +25,7 @@ mod hint_labels;
 mod hover_labels;
 mod hover_records;
 pub mod id_windows;
+mod import_uses;
 mod item_records;
 mod lazy_tables;
 mod live_ranges;
@@ -44,6 +45,7 @@ pub use dbg_stack::{
 use dbg_stack::{DbgStackViewSite, DbgStackViewState};
 pub use hint_labels::HintLabel;
 pub use hover_labels::{DEFINITION_MEMBER_CAP, PatternLabel, ReferenceHover, TypeDefinitions};
+pub use import_uses::{ImportLeaf, ImportUses};
 pub use liveness::DropExtent;
 
 /// Distinguishes the recursive type operations that resolve generics through a
@@ -5747,6 +5749,21 @@ pub struct Analyzer<'src> {
     /// the page carries; this table does. Filled once, after resolution, by
     /// [`Analyzer::collect_import_alias_spans`].
     import_alias_spans: HashMap<(SourceId, Span), Id>,
+    /// E379: per scope, the names an import LEAF bound there, each with the
+    /// leaves that bound it — what the lookup doors consult to learn that
+    /// the binding they were answered by is an import's
+    /// (`analyzer/import_uses.rs`).
+    import_leaf_bindings: HashMap<Id, HashMap<&'src str, Vec<ImportLeaf>>>,
+    /// E379: each `(impl S)` selector's subject scope, by the selector it
+    /// belongs to (`(file, selector span)`) — a lookup starting there is the
+    /// selector's use of an import, not the file's (E192).
+    selector_scope_spans: HashMap<Id, ImportLeaf>,
+    /// E379: the import leaves the lookup doors were answered by. Interior
+    /// mutability because the type door (`try_get_type_id_by_name`) and the
+    /// namespace door (`member_in_namespace`) are `&self` lookups called
+    /// from `&self` passes; the mark is a set insert and nothing reads it
+    /// until `build()` moves it onto the [`Program`].
+    import_uses: std::cell::RefCell<ImportUses>,
     // Macro invocations (macro-engine.md §2), keyed by the invocation NODE's
     // address (stable: all walked ASTs are leaked or outlive the analysis).
     // Item-position invocations walk to nothing (their output was appended to
@@ -8731,6 +8748,9 @@ impl<'src> Analyzer<'src> {
             prepped_imports: Vec::new(),
             import_aliases: IndexMap::default(),
             import_alias_spans: HashMap::default(),
+            import_leaf_bindings: HashMap::default(),
+            selector_scope_spans: HashMap::default(),
+            import_uses: std::cell::RefCell::new(ImportUses::default()),
             macro_item_invocations: HashSet::default(),
             macro_signatures: HashMap::default(),
             pending_macro_references: Vec::new(),
@@ -39351,9 +39371,24 @@ impl<'src> Analyzer<'src> {
     /// cached into the originating scope like `try_get_expr_id_by_name`'s: a
     /// scope's text sits between the same pair of parent declarations, so a
     /// parent answer is uniform across every use inside the scope.
+    ///
+    /// A lookup DOOR (E379): an answer from a binding an import leaf made
+    /// marks the leaf used (`analyzer/import_uses.rs`).
     fn resolve_value_name_at(
         &mut self,
         name: &'src str,
+        scope_id: Id,
+        use_offset: usize,
+    ) -> Option<Id> {
+        self.resolve_value_name_from(name, scope_id, scope_id, use_offset)
+    }
+
+    /// [`Self::resolve_value_name_at`]'s walk, carrying the scope the lookup
+    /// STARTED in for the import-use mark (E379).
+    fn resolve_value_name_from(
+        &mut self,
+        name: &'src str,
+        from_scope: Id,
         scope_id: Id,
         use_offset: usize,
     ) -> Option<Id> {
@@ -39368,14 +39403,15 @@ impl<'src> Analyzer<'src> {
             // outward without caching: this scope's map slot belongs to its own
             // declaration.
             return parent_id.and_then(|parent_scope_id| {
-                self.resolve_value_name_at(name, parent_scope_id, use_offset)
+                self.resolve_value_name_from(name, from_scope, parent_scope_id, use_offset)
             });
         }
-        if let Some(id) = scope.name_to_id_map.get(name) {
-            return Some(*id);
+        if let Some(id) = scope.name_to_id_map.get(name).copied() {
+            self.note_binding_use(from_scope, scope_id, name);
+            return Some(id);
         }
         let resolved = parent_id.and_then(|parent_scope_id| {
-            self.resolve_value_name_at(name, parent_scope_id, use_offset)
+            self.resolve_value_name_from(name, from_scope, parent_scope_id, use_offset)
         })?;
         let scope = self.mut_scope_for_scope_id(scope_id);
         scope.name_to_id_map.insert(name, resolved);
@@ -39477,7 +39513,20 @@ impl<'src> Analyzer<'src> {
     /// global resolve through any std module path (B52), and the chain
     /// lookup's memoization then cached the entry id INTO the std module's
     /// scope, the one backwards write in the S3 mutation inventory.
+    ///
+    /// A lookup DOOR (E379): a member a namespace holds by IMPORT — a module
+    /// that imports a name a path then reaches through it — marks that
+    /// import's leaf used, since deleting it would strand the path.
     fn member_in_namespace(&self, name: &str, scope_id: Id) -> Option<Id> {
+        let member = self.peek_member_in_namespace(name, scope_id)?;
+        self.note_binding_use(scope_id, scope_id, name);
+        Some(member)
+    }
+
+    /// [`Self::member_in_namespace`] without the import-use mark, for a probe
+    /// that asks whether a namespace HOLDS a name rather than reading one a
+    /// program wrote (a collision check, a refusal's steer).
+    fn peek_member_in_namespace(&self, name: &str, scope_id: Id) -> Option<Id> {
         self.scopes
             .get(&scope_id)
             .and_then(|scope| scope.name_to_id_map.get(name))
@@ -39640,7 +39689,7 @@ impl<'src> Analyzer<'src> {
                 // `a/lib/` with a body or children of its own — and a
                 // declaration named `lib` beside it is the ordinary collision,
                 // which is what this rule is for.
-                if let Some(member_id) = self.member_in_namespace(name, module.body.1) {
+                if let Some(member_id) = self.peek_member_in_namespace(name, module.body.1) {
                     let directory_shaped = self.namespace_only_modules.contains_key(child_id)
                         || self.modules_bodied_by_a_lib_file.contains(child_id);
                     let child = match directory_shaped {
@@ -39673,30 +39722,70 @@ impl<'src> Analyzer<'src> {
         }
     }
 
+    /// Resolves `name` by walking the scope chain from `scope_id`, caching a
+    /// parent's answer into each scope the walk passed through.
+    ///
+    /// A lookup DOOR (E379): an answer from a binding an import leaf made
+    /// marks the leaf used. A cached answer is never a binding's first
+    /// answer — the walk that cached it marked it — so the cache needs no
+    /// tag of its own.
     fn try_get_expr_id_by_name(&mut self, name: &'src str, scope_id: Id) -> Option<Id> {
+        self.expr_id_by_name_from(name, scope_id, scope_id)
+    }
+
+    /// [`Self::try_get_expr_id_by_name`]'s walk, carrying the scope the
+    /// lookup STARTED in for the import-use mark (E379).
+    fn expr_id_by_name_from(
+        &mut self,
+        name: &'src str,
+        from_scope: Id,
+        scope_id: Id,
+    ) -> Option<Id> {
         let scope = self.mut_scope_for_scope_id(scope_id);
         let parent_id = scope.parent_id;
-        scope.name_to_id_map.get(name).copied().or_else(|| {
-            let subject_id = parent_id
-                .and_then(|parent_scope_id| self.try_get_expr_id_by_name(name, parent_scope_id))?;
-            let scope = self.mut_scope_for_scope_id(scope_id);
-            scope.name_to_id_map.insert(name, subject_id);
-            Some(subject_id)
-        })
+        if let Some(id) = scope.name_to_id_map.get(name).copied() {
+            self.note_binding_use(from_scope, scope_id, name);
+            return Some(id);
+        }
+        let subject_id = parent_id.and_then(|parent_scope_id| {
+            self.expr_id_by_name_from(name, from_scope, parent_scope_id)
+        })?;
+        let scope = self.mut_scope_for_scope_id(scope_id);
+        scope.name_to_id_map.insert(name, subject_id);
+        Some(subject_id)
     }
 
     /// Resolves a name in type position, walking outward to the nearest binding
     /// that denotes a *type* (a struct/enum/trait/module/generic, or `Self`),
     /// skipping value bindings — so a parameter type that shares its name with a
     /// value in scope (e.g. a function) still resolves to the type, not the value.
+    ///
+    /// A lookup DOOR (E379): an answer from a binding an import leaf made
+    /// marks the leaf used.
     fn try_get_type_id_by_name(&self, name: &str, scope_id: Id) -> Option<Id> {
+        let (entity_id, hit_scope) = self.type_binding_by_name(name, scope_id)?;
+        self.note_binding_use(scope_id, hit_scope, name);
+        Some(entity_id)
+    }
+
+    /// [`Self::try_get_type_id_by_name`] without the import-use mark: for a
+    /// question about how a scope SPELLS a type (`written_types.rs`), which
+    /// no program wrote.
+    fn peek_type_id_by_name(&self, name: &str, scope_id: Id) -> Option<Id> {
+        self.type_binding_by_name(name, scope_id)
+            .map(|(entity_id, _)| entity_id)
+    }
+
+    /// The type binding `name` resolves to from `scope_id`, with the scope
+    /// that holds it.
+    fn type_binding_by_name(&self, name: &str, scope_id: Id) -> Option<(Id, Id)> {
         let mut current = Some(scope_id);
         while let Some(scope_id) = current {
             let scope = self.scopes.get(&scope_id)?;
             if let Some(entity_id) = scope.name_to_id_map.get(name).copied()
                 && self.entity_denotes_a_type(entity_id)
             {
-                return Some(entity_id);
+                return Some((entity_id, scope_id));
             }
             current = scope.parent_id;
         }
@@ -47214,12 +47303,7 @@ impl<'src> Analyzer<'src> {
                 }
                 _ => return None,
             };
-            current = self
-                .scopes
-                .get(&scope_id)?
-                .name_to_id_map
-                .get(*segment)
-                .copied()?;
+            current = self.member_in_namespace(segment, scope_id)?;
         }
         Some(current)
     }
@@ -56184,6 +56268,10 @@ impl<'src> Analyzer<'src> {
             // the selector's, and nothing outside it may see them.
             let selector_scope = self.create_scope(Some(scope_id));
             let selector_scope_id = self.push_scope(selector_scope);
+            // E379: a lookup starting here is the SELECTOR's use of an import
+            // (E192), counted only while the selector is.
+            self.selector_scope_spans
+                .insert(selector_scope_id, (self.current_source_id, selector.span));
             // A181: a root head in the subject (or the `with` trait) resolves
             // from the root, at whatever position of the type it stands.
             self.selector_subject_scopes.insert(selector_scope_id);
@@ -56982,6 +57070,14 @@ impl<'src> Analyzer<'src> {
         }
         let scope = self.mut_scope_for_scope_id(scope_id);
         scope.name_to_id_map.insert(bind_name, target_id);
+        // E379: the binding is this leaf's, so a lookup it answers marks the
+        // leaf used. The leaf as the editor's leaf walk spells it: the
+        // alias's span when there is one, the terminal segment's otherwise.
+        let leaf = match alias {
+            Some((_, alias_span)) => alias_span,
+            None => leaf_span,
+        };
+        self.tag_import_binding(scope_id, bind_name, (source_id, leaf));
         true
     }
 
@@ -67496,6 +67592,8 @@ impl<'src> Analyzer<'src> {
             return;
         }
         let always_loaded = self.always_loaded_std_files();
+        // E379: which leaves bring which files in, for the calls that pass.
+        let brought = self.import_leaves_by_reached_file();
         // B711 S3b: an entry step's `hash()` is the compiler's, not the author's.
         let minted: HashSet<Id> = self
             .key_entry_hashes
@@ -67578,10 +67676,19 @@ impl<'src> Analyzer<'src> {
             }
             // Generated code is not the author's spelling: a derive's body
             // calls what its own expansion needs.
-            if providing.iter().any(|file| files.contains(file))
-                || self.derived_origin_file(*call_id).is_some()
-                || minted.contains(call_id)
-            {
+            if providing.iter().any(|file| files.contains(file)) {
+                // E379: a trait's method resolves because of what brought a
+                // providing file in, and that import is used. An extension
+                // block's is not marked: E168's rescue keeps such a statement
+                // narrowed to the selector the file needs (`import
+                // a::(impl i32);`), which is a better edit than keeping a
+                // leaf the file never names.
+                if matches!(scoped, ScopedMember::Trait(_)) {
+                    self.note_trait_reach_use(&brought, source, &providing);
+                }
+                continue;
+            }
+            if self.derived_origin_file(*call_id).is_some() || minted.contains(call_id) {
                 continue;
             }
             // At the member's NAME where the call has one (`42.to_string()`
@@ -73971,9 +74078,6 @@ impl<'src> Analyzer<'src> {
         // increments `reference_count` per use, so a second `build()` over a
         // reused base must not see these again — each queued item resolves
         // exactly once, in the build that first sees it.
-        // The walk's macro-name references, resolved now that every marker of
-        // the world being resolved exists (M110 S1, `record_macro_reference`).
-        self.resolve_macro_references();
         let mut remaining = std::mem::take(&mut self.prepped_imports);
         loop {
             let before = remaining.len();
@@ -74067,10 +74171,7 @@ impl<'src> Analyzer<'src> {
                 );
                 let member = namespace_scope_id
                     .and_then(|namespace_scope_id| {
-                        self.scopes
-                            .get(&namespace_scope_id)
-                            .and_then(|scope| scope.name_to_id_map.get(segment))
-                            .copied()
+                        self.member_in_namespace(segment, namespace_scope_id)
                     })
                     .or_else(|| {
                         is_type
@@ -74141,10 +74242,27 @@ impl<'src> Analyzer<'src> {
                 self.import_targets.push((source_id, current));
                 let scope = self.mut_scope_for_scope_id(scope_id);
                 scope.name_to_id_map.insert(bind_name, current);
+                // E379: a top-level `use` is a leaf of the file's import list
+                // too (the organizer sorts and prunes it), so its binding is
+                // tagged exactly as an import's is.
+                let leaf = match alias {
+                    Some((_, alias_span)) => alias_span,
+                    None => leaf_span,
+                };
+                self.tag_import_binding(scope_id, bind_name, (source_id, leaf));
             }
             self.attribute_new_diagnostics(use_diagnostics_before, source_id);
         }
 
+        // The walk's macro-name references, resolved now that every marker of
+        // the world being resolved exists (M110 S1, `record_macro_reference`)
+        // — and now that the files' imports and `use`s have bound (E379). A
+        // macro is in a file's scope by its IMPORT (`macros::scope_for`), so
+        // `[derive(Named)]` is a use of `import lib::Named;`, and the lookup
+        // door can see that only once the import's binding exists. Resolving
+        // before the bindings also let a nested scope memoize an outer answer
+        // the import would then have shadowed.
+        self.resolve_macro_references();
         if split_on {
             split.push(("use-drain", split_mark.elapsed()));
             split_mark = crate::PhaseClock::now();
@@ -81609,6 +81727,11 @@ pub struct Program<'src> {
     /// whether a selector is used (`visibility.md` §7.2). Filled by
     /// [`build_impl_admission`].
     pub impl_selector_members: HashMap<(SourceId, Span), Vec<Id>>,
+    /// E379: the import leaves this analysis USED — every leaf whose binding
+    /// answered a name some code wrote, and (in `subject_of`) the leaves used
+    /// only by an `(impl S)` selector's subject, with their selectors. The
+    /// editor's unused-import fade reads it (`analyzer/import_uses.rs`).
+    pub import_uses: ImportUses,
     /// B318 S4: the per-importer method namespace — which `impl` blocks each
     /// file admits. Built by [`build_impl_admission`] BEFORE the post-build
     /// passes that read it, because `dispatch_refine`'s candidate lists and
@@ -89423,6 +89546,13 @@ fn scrubbed_world(world: &World<'_>) -> World<'static> {
     scrubbed.source_hashes[0] = 0;
     scrubbed.analyzer.source_texts[0] = (SourceId(0), "");
     scrubbed.generated_by_source.remove(&SourceId(0));
+    // E379: the entry's import uses describe the entry's text, which the
+    // next analysis replaces.
+    scrubbed
+        .analyzer
+        .import_uses
+        .get_mut()
+        .forget_source(SourceId(0));
     // SAFETY: lifetime-only transmute. After the scrub, every reference the
     // world holds outlives the store: module/dep texts and ASTs live in
     // `parse_clean_cached`'s leaked cache (`analyze` loads every non-entry
@@ -98286,6 +98416,7 @@ fn analyze_over_world<'src>(
         blanket_residues: std::mem::take(&mut analyzer.blanket_residues),
         scoped_reach_checks: std::mem::take(&mut analyzer.scoped_reach_checks),
         impl_selector_members: HashMap::default(),
+        import_uses: analyzer.import_uses.take(),
         impl_admission: ImplAdmission::default(),
         generic_bounds: analyzer.generic_bounds,
         tuple_walk_views: analyzer.tuple_walk_views,
