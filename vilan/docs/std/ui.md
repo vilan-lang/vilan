@@ -379,6 +379,14 @@ to its own `vilan.toml`:
 lucide = { path = "../../packages/lucide" }
 ```
 
+Or by version, from the [local package registry](../tour/projects.md#registry-dependencies),
+once `vilan registry add vilan/packages/lucide` has put it there:
+
+```toml
+[package.dependencies]
+lucide = "0.1"
+```
+
 ```vilan,fragment
 import lucide;
 
