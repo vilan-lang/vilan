@@ -76,8 +76,17 @@ struct Fixture {
     base_url: String,
 }
 
+/// The dev host's node addon a fixture release may carry (S5).
+const ADDON: &str = "libvilan_rt_gfx_node-9.9.9.so";
+
 impl Fixture {
     fn new(name: &str) -> Fixture {
+        Fixture::new_with(name, false)
+    }
+
+    /// A fixture whose release archive carries the dev host's addon and its
+    /// notices beside the binaries, as releases do from S5 on, when `addon`.
+    fn new_with(name: &str, addon: bool) -> Fixture {
         let root =
             support::scratch_root().join(format!("vilan-upgrade-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -97,6 +106,16 @@ impl Fixture {
             fs::write(&path, format!("#!/bin/sh\necho \"{banner}\"\n")).expect("write dummy");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod dummy");
         }
+        let mut packed = vec!["vilan", "vilan-lsp"];
+        if addon {
+            fs::write(stage.join(ADDON), "the 9.9.9 addon\n").expect("write the addon");
+            fs::write(
+                stage.join("THIRD-PARTY-NOTICES-gfx-node.txt"),
+                "the addon's notices\n",
+            )
+            .expect("write its notices");
+            packed.extend([ADDON, "THIRD-PARTY-NOTICES-gfx-node.txt"]);
+        }
         let assets = root.join("releases/download/v9.9.9");
         fs::create_dir_all(&assets).expect("create release dir");
         let asset_name = format!("vilan-{}.tar.gz", env!("VILAN_TARGET"));
@@ -106,7 +125,7 @@ impl Fixture {
                 .arg(assets.join(&asset_name))
                 .args(["-C"])
                 .arg(&stage)
-                .args(["vilan", "vilan-lsp"]),
+                .args(&packed),
         );
         // E230: the release's extension beside the toolchain, checksummed in
         // the same `sha256sums.txt` — the offline fallback `vilan upgrade`
@@ -317,6 +336,49 @@ fn upgrade_swaps_both_binaries_and_reports_the_new_version() {
         String::from_utf8_lossy(&lsp.stdout).trim(),
         "vilan-lsp 9.9.9 (fake)"
     );
+    // An archive without the dev host's addon (a release from before S5)
+    // installs as it always did, and says nothing about one.
+    assert!(!stdout.contains("dev host's addon"), "{stdout}");
+}
+
+/// S5: a release archive that carries the dev host's addon puts it beside
+/// the binaries with its notices, removes another version's addon there,
+/// and says so.
+#[test]
+fn upgrade_places_the_dev_host_addon_and_removes_another_versions() {
+    let fixture = Fixture::new_with("addon", true);
+    fs::write(
+        fixture.bin.join("libvilan_rt_gfx_node-0.1.0.so"),
+        "an old addon\n",
+    )
+    .expect("seed an old addon");
+    let output = fixture.upgrade(&[], "9.9.9");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "upgrade failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(&format!(
+            "installed the JavaScript dev host's addon, {ADDON}"
+        )),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join(ADDON)).expect("the addon beside vilan"),
+        "the 9.9.9 addon\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.bin.join("THIRD-PARTY-NOTICES-gfx-node.txt"))
+            .expect("its notices"),
+        "the addon's notices\n"
+    );
+    assert!(
+        !fixture.bin.join("libvilan_rt_gfx_node-0.1.0.so").exists(),
+        "another version's addon survived the upgrade"
+    );
+    assert_eq!(fixture.installed_banner(), "vilan 9.9.9 (fake)");
 }
 
 #[test]

@@ -106,6 +106,19 @@ for row in $TARGETS; do
     if [ -z "$suffix" ]; then
         chmod +x "$OUT/$package/bin/vilan" "$OUT/$package/bin/vilan-lsp"
     fi
+    # The JavaScript dev host's node addon (gfx-dev-host.md S5), beside the
+    # binaries in `bin/`: `vilan` looks for it beside the file it runs from,
+    # which is this package's `bin/vilan` (the meta package's stub execs it
+    # by path). Its notices go into the package. Archives from releases
+    # before it shipped carry neither.
+    for addon in "$unpacked"/libvilan_rt_gfx_node-*.so "$unpacked"/libvilan_rt_gfx_node-*.dylib \
+        "$unpacked"/vilan_rt_gfx_node-*.dll; do
+        [ -f "$addon" ] || continue
+        cp "$addon" "$OUT/$package/bin/"
+        [ -f "$unpacked/THIRD-PARTY-NOTICES-gfx-node.txt" ] ||
+            fail "$archive carries ${addon##*/} without its notices (THIRD-PARTY-NOTICES-gfx-node.txt)"
+        cp "$unpacked/THIRD-PARTY-NOTICES-gfx-node.txt" "$OUT/$package/"
+    done
 
     # The archives carry both licenses; a package shipping the binary ships
     # them with it. Third-party notices ride the same rule (F10); archives

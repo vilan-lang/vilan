@@ -316,6 +316,14 @@ leg_webview() {
 #   over a syntax error and ends it with the watcher; `vilan run --inspect`
 #   stops it at a breakpoint in a `.vl` click handler; the info line and the
 #   refusals.
+# - gfx-dev-host.md S5: the smoke the release runs on every archive it
+#   packages (`scripts/dev-host-smoke.sh`), here on a toolchain directory
+#   assembled from this tree's builds: `vilan` alone with the addon beside it
+#   under its versioned name and its notices, no `VILAN_GFX_NODE_ADDON`, and
+#   `ui-counter --check` on the dev host held to its recorded listing. A
+#   change that breaks how a shipped `vilan` finds or loads its addon is red
+#   here rather than first at a release. The addon comes from the target the
+#   tests above built it into, so it costs no second build of the GPU stack.
 leg_gfx() {
     status=0
     (
@@ -365,6 +373,23 @@ leg_gfx() {
     VILAN_REQUIRE_GFX=1 cargo nextest run -p vilan-cli --test gfx_window --test ui_screen \
         --test ui_interaction --test gfx_node --test ui_node --test dev_host ||
         status=$?
+    (
+        target="${CARGO_TARGET_DIR:-target}"
+        cargo build -p vilan-cli || exit 1
+        cargo build --lib --manifest-path crates/vilan-rt-gfx-node/Cargo.toml \
+            --target-dir "$target/tmp/gfx-window/target" || exit 1
+        version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' crates/vilan-rt-gfx-node/Cargo.toml)
+        toolchain=$(mktemp -d)
+        cp "$target/debug/vilan" "$toolchain/vilan" &&
+            cp "$target/tmp/gfx-window/target/debug/libvilan_rt_gfx_node.so" \
+                "$toolchain/libvilan_rt_gfx_node-$version.so" &&
+            cp crates/vilan-rt-gfx-node/THIRD-PARTY-NOTICES.txt \
+                "$toolchain/THIRD-PARTY-NOTICES-gfx-node.txt" &&
+            scripts/dev-host-smoke.sh "$toolchain"
+        smoked=$?
+        rm -rf "$toolchain"
+        exit "$smoked"
+    ) || status=$?
     return "$status"
 }
 

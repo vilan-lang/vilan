@@ -112,10 +112,13 @@ fn locate_beside(directory: &Path) -> Result<PathBuf, String> {
     }
     Err(format!(
         "the JavaScript dev host runs GPU apps through a node addon, and this toolchain has \
-         none: looked for {} and {} beside `vilan`. Build it from a source checkout with \
-         `cargo build --release --manifest-path crates/vilan-rt-gfx-node/Cargo.toml` and \
-         point `{ADDON_OVERRIDE}` at the library it writes, or run the app natively: \
-         `vilan run --backend rust`, without `--watch` or `--inspect`",
+         none: looked for {} and {} beside `vilan`. An installed toolchain gets it from \
+         `vilan upgrade` or by re-running the installer, which put it beside `vilan`. From a \
+         source checkout, `scripts/install-dev.sh` installs it beside the binaries it \
+         installs, or build it with `cargo build --release --manifest-path \
+         crates/vilan-rt-gfx-node/Cargo.toml` and point `{ADDON_OVERRIDE}` at the library it \
+         writes. Or run the app natively: `vilan run --backend rust`, without `--watch` or \
+         `--inspect`",
         versioned.display(),
         plain.display()
     ))
@@ -308,6 +311,8 @@ mod tests {
         assert!(
             message.contains("this toolchain has none: looked for")
                 && message.contains(ADDON_OVERRIDE)
+                && message.contains("`vilan upgrade` or by re-running the installer")
+                && message.contains("`scripts/install-dev.sh` installs it")
                 && message.contains("`vilan run --backend rust`"),
             "{message}"
         );

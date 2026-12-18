@@ -118,11 +118,17 @@ cat << 'FOOTER'
 
   def install
     bin.install "vilan", "vilan-lsp"
+    # The JavaScript dev host's node addon (`vilan run --watch` of a GPU app
+    # loads it into node). `vilan` looks for it beside the file it runs from,
+    # which is this keg's `bin/vilan` once the prefix's link is resolved, so
+    # it goes into the same `bin`.
+    bin.install Dir["libvilan_rt_gfx_node-*.{so,dylib}"]
     # Both licenses travel with the binaries they cover: the archive carries
     # them, and redistributing under either one means shipping its text. The
     # third-party notices cover the statically linked crates the same way.
     prefix.install "LICENSE-MIT", "LICENSE-APACHE"
     prefix.install "THIRD-PARTY-NOTICES.txt" if File.exist?("THIRD-PARTY-NOTICES.txt")
+    prefix.install "THIRD-PARTY-NOTICES-gfx-node.txt" if File.exist?("THIRD-PARTY-NOTICES-gfx-node.txt")
   end
 
   test do

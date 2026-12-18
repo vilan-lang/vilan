@@ -785,7 +785,8 @@ if [ -n "$home_paths" ]; then
 fi
 
 # Every file the bump rewrites, which is exactly what the release commit stages:
-# the CHANGELOG, the lockfile, EVERY workspace member's manifest — DERIVED, the
+# the CHANGELOG, the lockfiles (the workspace's and each excluded crate's own,
+# which `bump-version.sh` refreshes too: S5), EVERY workspace member's manifest — DERIVED, the
 # way `bump-version.sh` derives the set it rewrites, because a named list goes
 # stale the day a crate joins the workspace (it did: `vilan-rt`,
 # `vilan-rt-sqlite` and `vilan-rust` were bumped and never staged, so a
@@ -793,7 +794,7 @@ fi
 # old version) — and the extension's two. `release_scripts.rs` holds this to
 # the workspace's `members`.
 release_files() {
-    printf '%s\n' CHANGELOG.md Cargo.lock crates/*/Cargo.toml \
+    printf '%s\n' CHANGELOG.md Cargo.lock crates/*/Cargo.toml crates/*/Cargo.lock \
         editors/vscode/package.json editors/vscode/package-lock.json \
         crates/vilan-image-wasm/vilan_image.wasm
     if [ -f "perf/report-v${VERSION:-}.md" ]; then

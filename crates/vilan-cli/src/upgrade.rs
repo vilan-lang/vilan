@@ -598,7 +598,7 @@ fn download_verify_swap(
         return Err("the downloaded vilan does not report a version".to_string());
     }
 
-    install_binaries(
+    let addon = install_binaries(
         workdir,
         install_dir,
         std::env::consts::EXE_SUFFIX,
@@ -619,6 +619,9 @@ fn download_verify_swap(
             &install_dir.display().to_string(),
         )
     );
+    if let Some(line) = addon.line() {
+        println!("{line}");
+    }
 
     // Housekeeping while we own ~/.vilan: drop std-cache entries no current
     // binary can use. The week-long age guard keeps any entry a running binary
@@ -679,59 +682,171 @@ fn asset_name(target: &str) -> String {
     format!("vilan-{target}.{extension}")
 }
 
-/// Move the freshly unpacked binaries from `workdir` into `install_dir`.
+/// What became of the JavaScript dev host's node addon an archive carries
+/// beside the binaries (gfx-dev-host.md S5).
+#[derive(Debug, PartialEq, Eq)]
+enum AddonOutcome {
+    /// The archive carries none: a release from before the addon shipped.
+    NotShipped,
+    /// In place beside the binaries, under this file name.
+    Placed(String),
+    /// Shipped, and not put in place: its file name, and why.
+    NotPlaced(String, String),
+}
+
+impl AddonOutcome {
+    /// The line an upgrade ends on about the addon, if it has one to say.
+    fn line(&self) -> Option<String> {
+        match self {
+            AddonOutcome::NotShipped => None,
+            AddonOutcome::Placed(name) => Some(
+                paint::out(
+                    Style::DIM,
+                    &format!("installed the JavaScript dev host's addon, {name}"),
+                )
+                .into_owned(),
+            ),
+            AddonOutcome::NotPlaced(name, why) => Some(
+                paint::out(
+                    Style::YELLOW,
+                    &format!(
+                        "the JavaScript dev host's addon ({name}) was NOT installed: {why}. \
+                         The toolchain is upgraded; `vilan run --watch` and `--inspect` of a \
+                         GPU app need the addon beside `vilan`: re-run the installer to put it \
+                         there"
+                    ),
+                )
+                .into_owned(),
+            ),
+        }
+    }
+}
+
+/// The version of the dev host's node addon `file_name` names, when it names
+/// one by its versioned name: `libvilan_rt_gfx_node-<version>.so` or
+/// `.dylib`, `vilan_rt_gfx_node-<version>.dll`. Every platform's spelling, so
+/// the selection is pinnable from any.
+fn addon_version(file_name: &str) -> Option<&str> {
+    let rest = file_name
+        .strip_prefix("libvilan_rt_gfx_node-")
+        .or_else(|| file_name.strip_prefix("vilan_rt_gfx_node-"))?;
+    let version = [".so", ".dylib", ".dll"]
+        .iter()
+        .find_map(|extension| rest.strip_suffix(extension))?;
+    (!version.is_empty()).then_some(version)
+}
+
+/// Move the freshly unpacked binaries from `workdir` into `install_dir`, and
+/// the dev host's addon with them when the archive carries one.
 ///
 /// `rename_aside` selects the Windows strategy — move the old file to
 /// `<name>.old` before renaming the replacement in, because it may be the
 /// running executable — over unix's rename-over. It is a parameter rather than
 /// a `cfg!` so that both strategies, and the difference between them, are
 /// exercisable from either platform's tests.
+///
+/// The addon is placed BEST-EFFORT, like the notices: the binaries are what
+/// an upgrade is, and a failure to place the addon is reported in what this
+/// answers, never a failed upgrade.
 fn install_binaries(
     workdir: &Path,
     install_dir: &Path,
     executable_suffix: &str,
     rename_aside: bool,
-) -> Result<(), String> {
+) -> Result<AddonOutcome, String> {
     // `vilan-lsp` first so the pair is never newer-cli/older-lsp.
     for binary in ["vilan-lsp", "vilan"] {
         let name = format!("{binary}{executable_suffix}");
-        let destination = install_dir.join(&name);
-        let staged = install_dir.join(format!(".{name}.upgrade-{}", std::process::id()));
-        std::fs::copy(workdir.join(&name), &staged)
-            .map_err(|error| format!("cannot stage into {}: {error}", install_dir.display()))?;
-        if rename_aside && destination.exists() {
-            let aside = install_dir.join(format!("{name}.old"));
-            let _ = std::fs::remove_file(&aside);
-            std::fs::rename(&destination, &aside).map_err(|error| {
-                let _ = std::fs::remove_file(&staged);
-                format!("cannot move {} aside: {error}", destination.display())
-            })?;
-        }
-        std::fs::rename(&staged, &destination).map_err(|error| {
-            let _ = std::fs::remove_file(&staged);
-            format!("cannot replace {}: {error}", destination.display())
-        })?;
+        swap_in(workdir, install_dir, &name, rename_aside)?;
     }
     // The licenses and third-party notices travel with the binaries they
     // cover (F10) — best-effort: an archive from before a file existed
     // simply doesn't ship it, and a failed copy must not fail an upgrade
-    // whose binaries already landed.
-    for notice in ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"] {
+    // whose binaries already landed. The addon's notices are its own file.
+    for notice in [
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "THIRD-PARTY-NOTICES.txt",
+        "THIRD-PARTY-NOTICES-gfx-node.txt",
+    ] {
         let source = workdir.join(notice);
         if source.exists() {
             let _ = std::fs::copy(&source, install_dir.join(notice));
         }
     }
-    Ok(())
+    let shipped = std::fs::read_dir(workdir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .find(|name| addon_version(name).is_some());
+    let Some(addon) = shipped else {
+        return Ok(AddonOutcome::NotShipped);
+    };
+    match swap_in(workdir, install_dir, &addon, rename_aside) {
+        Ok(()) => {
+            sweep_other_addons(install_dir, &addon);
+            Ok(AddonOutcome::Placed(addon))
+        }
+        Err(why) => Ok(AddonOutcome::NotPlaced(addon, why)),
+    }
 }
 
-/// Does `file_name` name an executable a previous upgrade renamed aside?
+/// Puts `workdir`'s `name` in place in `install_dir`: staged beside the
+/// destination (same filesystem), the old file moved aside first under
+/// `rename_aside`, then renamed in.
+fn swap_in(
+    workdir: &Path,
+    install_dir: &Path,
+    name: &str,
+    rename_aside: bool,
+) -> Result<(), String> {
+    let destination = install_dir.join(name);
+    let staged = install_dir.join(format!(".{name}.upgrade-{}", std::process::id()));
+    std::fs::copy(workdir.join(name), &staged)
+        .map_err(|error| format!("cannot stage into {}: {error}", install_dir.display()))?;
+    if rename_aside && destination.exists() {
+        let aside = install_dir.join(format!("{name}.old"));
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(&destination, &aside).map_err(|error| {
+            let _ = std::fs::remove_file(&staged);
+            format!("cannot move {} aside: {error}", destination.display())
+        })?;
+    }
+    std::fs::rename(&staged, &destination).map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        format!("cannot replace {}: {error}", destination.display())
+    })
+}
+
+/// Best-effort removal of every dev host addon in `install_dir` but `keep`:
+/// another version's (the loader refuses it: an addon must be its
+/// toolchain's), and any renamed aside. On Windows one still loaded by a
+/// running node cannot be removed; it is left for the next upgrade's sweep.
+fn sweep_other_addons(install_dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let addon = name.strip_suffix(".old").unwrap_or(&name);
+        if addon_version(addon).is_some() && name != keep {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Does `file_name` name an executable (or the dev host's addon) a previous
+/// upgrade renamed aside?
 /// Selection only, no filesystem, so both platforms' spellings are pinnable
 /// from either.
 fn is_aside_leftover(file_name: &str, executable_suffix: &str) -> bool {
     ["vilan", "vilan-lsp"]
         .iter()
         .any(|binary| file_name == format!("{binary}{executable_suffix}.old"))
+        || file_name
+            .strip_suffix(".old")
+            .is_some_and(|addon| addon_version(addon).is_some())
 }
 
 /// Best-effort removal of the executables a previous upgrade renamed aside.
@@ -858,9 +973,10 @@ fn parse_version(label: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Channel, UPGRADE_LOGO, asset_name, install_binaries, installed_version_in,
-        is_aside_leftover, parse_version, recorded_checksum, sha256_file, steer_message,
-        success_banner, sweep_aside_leftovers, verify_checksum, version_from_tag_url,
+        AddonOutcome, Channel, UPGRADE_LOGO, addon_version, asset_name, install_binaries,
+        installed_version_in, is_aside_leftover, parse_version, recorded_checksum, sha256_file,
+        steer_message, success_banner, sweep_aside_leftovers, verify_checksum,
+        version_from_tag_url,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1156,6 +1272,157 @@ mod tests {
             );
             assert!(!install.join(format!("{binary}.old")).exists());
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_addons_version_is_read_from_its_versioned_name_on_every_platform() {
+        assert_eq!(
+            addon_version("libvilan_rt_gfx_node-0.59.0.so"),
+            Some("0.59.0")
+        );
+        assert_eq!(
+            addon_version("libvilan_rt_gfx_node-0.59.0.dylib"),
+            Some("0.59.0")
+        );
+        assert_eq!(
+            addon_version("vilan_rt_gfx_node-0.59.0.dll"),
+            Some("0.59.0")
+        );
+        // The plain name cargo writes is a source checkout's, never swept.
+        assert_eq!(addon_version("libvilan_rt_gfx_node.so"), None);
+        assert_eq!(addon_version("libvilan_rt_gfx_node-.so"), None);
+        assert_eq!(addon_version("libvilan_rt_gfx_node-0.59.0.so.old"), None);
+        assert_eq!(addon_version("THIRD-PARTY-NOTICES-gfx-node.txt"), None);
+        assert_eq!(addon_version("vilan"), None);
+        // An addon renamed aside is a leftover on either platform.
+        assert!(is_aside_leftover(
+            "vilan_rt_gfx_node-0.58.0.dll.old",
+            ".exe"
+        ));
+        assert!(is_aside_leftover("libvilan_rt_gfx_node-0.58.0.so.old", ""));
+        assert!(!is_aside_leftover("libvilan_rt_gfx_node-0.58.0.so", ""));
+    }
+
+    /// S5: an archive with the addon puts it beside the binaries, with its
+    /// notices, and removes every other version's (and one renamed aside),
+    /// leaving a source checkout's plain-named one and a user's files alone.
+    #[test]
+    fn the_shipped_addon_is_placed_and_other_versions_are_swept() {
+        for (rename_aside, name) in [(true, "aside"), (false, "over")] {
+            let root = scratch(&format!("addon-{name}"));
+            let workdir = root.join("work");
+            let install = root.join("bin");
+            fs::create_dir_all(&workdir).expect("create the work directory");
+            fs::create_dir_all(&install).expect("create the install directory");
+            for file in [
+                "vilan",
+                "vilan-lsp",
+                "libvilan_rt_gfx_node-0.59.0.so",
+                "THIRD-PARTY-NOTICES-gfx-node.txt",
+            ] {
+                fs::write(workdir.join(file), format!("new {file}")).expect("stage");
+            }
+            for file in [
+                "vilan",
+                "vilan-lsp",
+                "libvilan_rt_gfx_node-0.58.0.so",
+                "libvilan_rt_gfx_node-0.57.0.so.old",
+                "libvilan_rt_gfx_node.so",
+                "notes.txt",
+            ] {
+                fs::write(install.join(file), format!("old {file}")).expect("seed");
+            }
+
+            let outcome = install_binaries(&workdir, &install, "", rename_aside).expect("swap");
+
+            assert_eq!(
+                outcome,
+                AddonOutcome::Placed("libvilan_rt_gfx_node-0.59.0.so".to_string())
+            );
+            assert_eq!(
+                fs::read_to_string(install.join("libvilan_rt_gfx_node-0.59.0.so")).expect("read"),
+                "new libvilan_rt_gfx_node-0.59.0.so"
+            );
+            assert_eq!(
+                fs::read_to_string(install.join("THIRD-PARTY-NOTICES-gfx-node.txt")).expect("read"),
+                "new THIRD-PARTY-NOTICES-gfx-node.txt"
+            );
+            for gone in [
+                "libvilan_rt_gfx_node-0.58.0.so",
+                "libvilan_rt_gfx_node-0.57.0.so.old",
+            ] {
+                assert!(!install.join(gone).exists(), "{gone} survived the sweep");
+            }
+            for kept in ["libvilan_rt_gfx_node.so", "notes.txt"] {
+                assert!(install.join(kept).exists(), "{kept} was swept away");
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// An archive from before the addon shipped installs as it always did,
+    /// and leaves an addon already there alone: nothing replaces it.
+    #[test]
+    fn an_archive_without_the_addon_installs_cleanly() {
+        let root = scratch("addon-none");
+        let workdir = root.join("work");
+        let install = root.join("bin");
+        fs::create_dir_all(&workdir).expect("create the work directory");
+        fs::create_dir_all(&install).expect("create the install directory");
+        for binary in ["vilan", "vilan-lsp"] {
+            fs::write(workdir.join(binary), format!("new {binary}")).expect("stage");
+        }
+        fs::write(install.join("libvilan_rt_gfx_node-0.58.0.so"), "old").expect("seed");
+        let outcome = install_binaries(&workdir, &install, "", false).expect("swap");
+        assert_eq!(outcome, AddonOutcome::NotShipped);
+        assert_eq!(outcome.line(), None);
+        assert!(install.join("libvilan_rt_gfx_node-0.58.0.so").exists());
+        assert_eq!(
+            fs::read_to_string(install.join("vilan")).expect("read"),
+            "new vilan"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An addon that cannot be put in place does not fail the upgrade whose
+    /// binaries landed: it is said, by name and with the reason.
+    #[cfg(unix)]
+    #[test]
+    fn an_addon_that_cannot_be_placed_is_said_and_does_not_fail_the_upgrade() {
+        let root = scratch("addon-blocked");
+        let workdir = root.join("work");
+        let install = root.join("bin");
+        fs::create_dir_all(&workdir).expect("create the work directory");
+        fs::create_dir_all(&install).expect("create the install directory");
+        for file in ["vilan", "vilan-lsp", "libvilan_rt_gfx_node-0.59.0.so"] {
+            fs::write(workdir.join(file), format!("new {file}")).expect("stage");
+        }
+        // A directory where the addon goes: the rename onto it fails.
+        fs::create_dir_all(
+            install
+                .join("libvilan_rt_gfx_node-0.59.0.so")
+                .join("in-the-way"),
+        )
+        .expect("block the destination");
+        let outcome = install_binaries(&workdir, &install, "", false).expect("the binaries landed");
+        let AddonOutcome::NotPlaced(name, why) = &outcome else {
+            panic!("placed regardless: {outcome:?}");
+        };
+        assert_eq!(name, "libvilan_rt_gfx_node-0.59.0.so");
+        assert!(why.starts_with("cannot replace "), "{why}");
+        let line = outcome.line().expect("a line");
+        assert!(
+            line.contains(
+                "the JavaScript dev host's addon (libvilan_rt_gfx_node-0.59.0.so) was \
+                 NOT installed: cannot replace "
+            ) && line.contains("re-run the installer to put it there"),
+            "{line}"
+        );
+        assert_eq!(
+            fs::read_to_string(install.join("vilan")).expect("read"),
+            "new vilan"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

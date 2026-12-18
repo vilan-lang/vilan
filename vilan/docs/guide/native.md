@@ -465,11 +465,21 @@ with `vilan run --backend rust`.
 **What it needs.** Node 18 or later (on node, not deno or bun, which are
 refused by name), and the addon of the same toolchain version, beside the
 `vilan` executable. Each is checked before the app starts, and the message
-says what was found and what to do. A toolchain built from source puts the
-addon there with `cargo build --release --manifest-path
-crates/vilan-rt-gfx-node/Cargo.toml`, or points `VILAN_GFX_NODE_ADDON` at
-it. A desktop window (`std::window`) is not a GPU app: it stays native, and
-its page has the browser's own dev loop.
+says what was found and what to do. An installed toolchain carries the addon:
+the installers, `vilan upgrade`, npm and Homebrew put it beside `vilan`, so
+nothing needs a compiler. A toolchain built from source gets it from
+`scripts/install-dev.sh`, or from `cargo build --release --manifest-path
+crates/vilan-rt-gfx-node/Cargo.toml` with `VILAN_GFX_NODE_ADDON` pointed at
+the library it writes. A desktop window (`std::window`) is not a GPU app: it
+stays native, and its page has the browser's own dev loop.
+
+**On Linux the addon is a glibc build.** The toolchain's own Linux binaries
+are musl builds that run on any distribution, but the addon is loaded into
+node, so it must match node's C library: it needs a node built against glibc
+2.28 or later, which is what nodejs.org's Linux builds and nearly every
+distribution's are. A node built against musl (Alpine's) and a glibc older
+than 2.28 are refused before the addon is opened. Run such an app natively
+with `vilan run --backend rust`.
 
 ## Elements and layout
 

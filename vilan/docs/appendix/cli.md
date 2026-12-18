@@ -456,8 +456,9 @@ node. When that overrides a named `rust`, one line says so:
 is `rust` (./vilan.toml)``. A `std::gfx` or `std::ui` app then runs on
 the **dev host**: node, drawing through the addon that ships beside
 `vilan` (versioned `libvilan_rt_gfx_node-<version>.so`, or the plain name;
-`.dll` and `.dylib` on Windows and macOS; `VILAN_GFX_NODE_ADDON` names
-another, for development). A save restarts it only once the new build is
+`.dll` and `.dylib` on Windows and macOS; every install channel puts it
+there; `VILAN_GFX_NODE_ADDON` names another, for development). On Linux the
+addon is a glibc build and needs a node built against glibc 2.28 or later. A save restarts it only once the new build is
 good, its windows where they were; a failed build leaves it running. See
 the native guide's
 [dev host](../guide/native.md#while-you-work-on-it-the-dev-host). A
