@@ -36,6 +36,7 @@ mod field_family;
 mod field_syntax_keys;
 mod generics;
 mod hmr;
+mod import_uses;
 mod index_type;
 mod iterators;
 mod keys;
