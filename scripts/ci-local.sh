@@ -291,13 +291,53 @@ leg_webview() {
 #   in a scroll) scrolled by the wheel and clicked; and P4's exit test,
 #   `vilan/examples/ui-todo` on `std::ui::kit`, held to its own recorded
 #   listing and then typed into and clicked in a window. REQUIRED here too.
+# - gfx-dev-host.md S1: the host proper builds WITHOUT the native runtime
+#   (`--no-default-features`, the shape a second host depends on), so the
+#   crate is linted and its unit pins run that way too, and its dependency
+#   tree is held to carry no `vilan-rt` crate. The second host's proof
+#   (`tests/second_host.rs`, run by the `cargo test` above) builds
+#   `examples/second_host.rs` that way and drives it under xvfb.
+# - gfx-dev-host.md S2: the dev host's node addon, `crates/vilan-rt-gfx-node`,
+#   outside the workspace too with its own lockfile (a subset of the GPU
+#   crate's), held to the same bars: fmt, clippy, its tests (the loop's
+#   requirements and the exit cases, under node in a window under xvfb,
+#   REQUIRED), audit and its own notices, and its tree held to carry no
+#   `vilan-rt` crate. Then `crates/vilan-cli/tests/gfx_node.rs`: the gfx
+#   example built for node and run through the addon, its offscreen scene the
+#   native build's byte for byte. Both need `node` on PATH.
+# - gfx-dev-host.md S3: `std::ui` through the addon,
+#   `crates/vilan-cli/tests/ui_node.rs`, the PARITY leg (R7: required on
+#   Linux): every `std::ui` example's windowless mode run natively and under
+#   node, the outputs equal; text indices across the boundary; and the todo
+#   list under node in a window.
+# - gfx-dev-host.md S4: the command line runs a GPU app on the dev host,
+#   `crates/vilan-cli/tests/dev_host.rs`: `vilan run --watch` restarts
+#   `ui-counter` on a save with its window where it was, keeps it running
+#   over a syntax error and ends it with the watcher; `vilan run --inspect`
+#   stops it at a breakpoint in a `.vl` click handler; the info line and the
+#   refusals.
+# - gfx-dev-host.md S5: the smoke the release runs on every archive it
+#   packages (`scripts/dev-host-smoke.sh`), here on a toolchain directory
+#   assembled from this tree's builds: `vilan` alone with the addon beside it
+#   under its versioned name and its notices, no `VILAN_GFX_NODE_ADDON`, and
+#   `ui-counter --check` on the dev host held to its recorded listing. A
+#   change that breaks how a shipped `vilan` finds or loads its addon is red
+#   here rather than first at a release. The addon comes from the target the
+#   tests above built it into, so it costs no second build of the GPU stack.
 leg_gfx() {
     status=0
     (
         cd crates/vilan-rt-gfx
         cargo fmt --check || exit 1
         cargo clippy --all-targets -- -D warnings || exit 1
+        cargo clippy --no-default-features --all-targets -- -D warnings || exit 1
         VILAN_REQUIRE_GFX=1 cargo test || exit 1
+        cargo test --no-default-features --lib || exit 1
+        tree=$(cargo tree --no-default-features -e normal,build --prefix none) || exit 1
+        if printf '%s\n' "$tree" | grep -E '^vilan-rt(-poll)? v'; then
+            echo "the host proper's tree names a runtime crate" >&2
+            exit 1
+        fi
         cargo audit --deny unsound || exit 1
         # `--offline`: the licence texts come from the crates' own files in
         # the lockfile's sources, never from clearlydefined.io, so a byte
@@ -313,14 +353,48 @@ leg_gfx() {
         tr -d '\r' <"$notices" | cmp - THIRD-PARTY-NOTICES.txt || exit 1
         rm -f "$notices"
     ) || status=$?
+    (
+        cd crates/vilan-rt-gfx-node
+        cargo fmt --check || exit 1
+        cargo clippy --all-targets -- -D warnings || exit 1
+        VILAN_REQUIRE_GFX=1 cargo test || exit 1
+        tree=$(cargo tree -e normal,build --prefix none) || exit 1
+        if printf '%s\n' "$tree" | grep -E '^vilan-rt(-poll)? v'; then
+            echo "the node addon's tree names a runtime crate" >&2
+            exit 1
+        fi
+        cargo audit --deny unsound || exit 1
+        cargo fetch --locked || exit 1
+        notices=$(mktemp)
+        cargo about generate --offline -c about.toml ../../about.hbs -o "$notices" || exit 1
+        tr -d '\r' <"$notices" | cmp - THIRD-PARTY-NOTICES.txt || exit 1
+        rm -f "$notices"
+    ) || status=$?
     VILAN_REQUIRE_GFX=1 cargo nextest run -p vilan-cli --test gfx_window --test ui_screen \
-        --test ui_interaction ||
+        --test ui_interaction --test gfx_node --test ui_node --test dev_host ||
         status=$?
+    (
+        target="${CARGO_TARGET_DIR:-target}"
+        cargo build -p vilan-cli || exit 1
+        cargo build --lib --manifest-path crates/vilan-rt-gfx-node/Cargo.toml \
+            --target-dir "$target/tmp/gfx-window/target" || exit 1
+        version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' crates/vilan-rt-gfx-node/Cargo.toml)
+        toolchain=$(mktemp -d)
+        cp "$target/debug/vilan" "$toolchain/vilan" &&
+            cp "$target/tmp/gfx-window/target/debug/libvilan_rt_gfx_node.so" \
+                "$toolchain/libvilan_rt_gfx_node-$version.so" &&
+            cp crates/vilan-rt-gfx-node/THIRD-PARTY-NOTICES.txt \
+                "$toolchain/THIRD-PARTY-NOTICES-gfx-node.txt" &&
+            scripts/dev-host-smoke.sh "$toolchain"
+        smoked=$?
+        rm -rf "$toolchain"
+        exit "$smoked"
+    ) || status=$?
     return "$status"
 }
 
 # LOCAL ONLY. Not the windows suite — the windows COMPILE. See the header.
-# The second and third commands are the webview and GPU crates' (outside the
+# The commands after the first are the webview, GPU and node addon crates' (outside the
 # workspace, so the first does not reach them): `wry`'s WebView2 half and
 # `tao`'s Win32 half, and `wgpu`'s DirectX 12 and `winit`'s Win32 halves,
 # cross-check from Linux, which nothing in CI does.
@@ -331,6 +405,10 @@ leg_windows() {
     (cd crates/vilan-rt-webview && cargo clippy --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     (cd crates/vilan-rt-gfx && cargo clippy --all-targets \
+        --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
+    (cd crates/vilan-rt-gfx && cargo clippy --no-default-features --all-targets \
+        --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
+    (cd crates/vilan-rt-gfx-node && cargo clippy --all-targets \
         --target x86_64-pc-windows-msvc -- -D warnings) || status=$?
     return "$status"
 }

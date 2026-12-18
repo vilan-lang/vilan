@@ -1,12 +1,26 @@
-//! The host: the window system's loop (`winit`) on the main thread, turning
-//! the vilan program's executor inside its handlers (native-ui.md R8). See
-//! the module above for the arrangement; this file is its mechanics.
+//! The host's handler of the window system's loop (`winit`), turning the
+//! program inside its handlers (native-ui.md R8), and the native DRIVER of
+//! that loop ([`run`]). See the module above for the arrangement and the
+//! contract; this file is its mechanics.
+//!
+//! # Drivers
+//!
+//! [`Shell`] is the loop's `ApplicationHandler`: everything the host does
+//! happens inside its handlers, whoever feeds it the window system's events.
+//! [`run`] feeds it through `run_app`, which owns the thread until the
+//! program finishes. A host whose thread belongs to another loop (node's)
+//! feeds the SAME handler through `winit`'s `pump_app_events`: it pumps when
+//! the window system has something (its descriptor is readable, or its own
+//! wake fired), when [`Shell::control_flow`] says a time was reached, and
+//! once more before its loop sleeps; it stops pumping once
+//! [`Shell::finished`], and then calls [`Shell::finish`]. One loop per
+//! process: a driver never drops the window system's loop to make another.
 //!
 //! Every handler that has something for the program queues it and either
 //! turns at once (a frame asked for, a resize, a close request: work that
 //! ends in a presented frame or a closed window, done in step) or notes that
 //! a turn is owed, which `about_to_wait` pays once for the whole batch of
-//! events the system delivered (pointer motion, keys, the executor's wake, a
+//! events the system delivered (pointer motion, keys, the program's wake, a
 //! deadline reached). After every turn [`Shell::settle`] does what only the
 //! host can: make the windows asked for, close the windows closed, present
 //! the frames built.
@@ -38,7 +52,7 @@
 //! (`access.rs`), and then shown: the adapter must exist before the window is
 //! first shown. Every window event reaches the adapter first, and after every
 //! turn each window's tree is published if a tool listens and it may have
-//! changed. An adapter's wakes arrive as user events, like the executor's.
+//! changed. An adapter's wakes arrive as user events, like the program's.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -46,8 +60,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use vilan_rt::executor::Turn;
-use vilan_rt::{panic_with, str_new};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{Ime, StartCause, WindowEvent};
@@ -57,42 +69,19 @@ use winit::window::{Window, WindowId};
 use super::access::{self, WindowAccess};
 use super::input::{RawEvent, enqueue};
 use super::options::{self, Placement, WindowOptions};
-use super::{HostWake, STATE, TEXT_SCALE, report, with_text};
+use super::{HostWake, Program, STATE, TEXT_SCALE, Turn, Wake, fail, report, with_text};
 use crate::units::Units;
-use crate::window::{FrameOutcome, WindowRenderer};
+use crate::window::{FrameOutcome, Presentation, WindowRenderer};
 
-/// Runs the window system's loop until the program's loop finishes (or
-/// fails), turning it with `turn`. A failure raised out of a turn is raised
-/// again here, after the loop has ended.
-pub(crate) fn run(event_loop: EventLoop<HostWake>, turn: &dyn Fn() -> Turn) {
-    event_loop.set_control_flow(ControlFlow::Wait);
-    let mut shell = Shell {
-        shares_x_connection: shares_x_connection(&event_loop),
-        proxy: event_loop.create_proxy(),
-        access: HashMap::new(),
-        turn,
-        renderers: HashMap::new(),
-        ids: HashMap::new(),
-        started: false,
-        owes_a_turn: false,
-        deadline: None,
-        drain: PresentDrain::default(),
-        finished: false,
-        failure: None,
-    };
+/// The native driver: runs the window system's loop until the program
+/// finishes (or fails), turning it with `program`. A failure raised out of a
+/// turn is raised again here, after the loop has ended.
+pub fn run(event_loop: EventLoop<HostWake>, program: &dyn Program) {
+    let mut shell = Shell::new(&event_loop, program);
     let ran = event_loop.run_app(&mut shell);
-    report::finish();
-    let failure = shell.failure.take();
-    // The windows go before the loop function returns: their surfaces first,
-    // then the windows the program's slots still hold (a SIGTERM ends the
-    // loop with a window open).
-    drop(shell);
-    STATE.with(|state| state.borrow_mut().windows.clear());
-    if let Some(payload) = failure {
-        resume_unwind(payload);
-    }
+    shell.finish();
     if let Err(error) = ran {
-        panic_with(&format!("the window system's loop failed: {error}"));
+        fail(&format!("the window system's loop failed: {error}"));
     }
 }
 
@@ -112,8 +101,11 @@ fn shares_x_connection(_event_loop: &EventLoop<HostWake>) -> bool {
     false
 }
 
-struct Shell<'turn> {
-    turn: &'turn dyn Fn() -> Turn,
+/// The window system loop's handler: the host's whole side of the loop (the
+/// module documentation). Made by a driver for `event_loop` and fed that
+/// loop's events until [`Shell::finished`]; then [`Shell::finish`].
+pub struct Shell<'program> {
+    program: &'program dyn Program,
     /// The loop is X11's: every present starts [`PresentDrain`]'s schedule.
     shares_x_connection: bool,
     /// Each open window's surface and renderer, by the program's id.
@@ -125,6 +117,9 @@ struct Shell<'turn> {
     /// Each open window's accessibility adapter, by the program's id.
     access: HashMap<u32, WindowAccess>,
     started: bool,
+    /// The loop is asked to exit when the handler is done; not a
+    /// [`Shell::pumped`]'s.
+    exits: bool,
     /// Something was queued for the program, or it was woken, since its last
     /// turn.
     owes_a_turn: bool,
@@ -134,6 +129,8 @@ struct Shell<'turn> {
     drain: PresentDrain,
     finished: bool,
     failure: Option<Box<dyn Any + Send>>,
+    /// What the handler last asked the loop to wait with.
+    control_flow: ControlFlow,
 }
 
 /// When the loop wakes after a presented frame, though nothing asked it to,
@@ -189,10 +186,11 @@ impl PresentDrain {
 }
 
 /// The control flow to wait with: until the earlier of the program's
-/// deadline and the next drain wake, or for an event when there is neither.
+/// deadline and the host's own next wake (a drain wake, or buffers to fit to
+/// a window that was resized), or for an event when there is neither.
 /// Never `Poll`: an idle loop sleeps.
-pub(crate) fn wait_for(deadline: Option<Instant>, drain_wake: Option<Instant>) -> ControlFlow {
-    match (deadline, drain_wake) {
+pub(crate) fn wait_for(deadline: Option<Instant>, host_wake: Option<Instant>) -> ControlFlow {
+    match (deadline, host_wake) {
         (Some(deadline), Some(wake)) => ControlFlow::WaitUntil(deadline.min(wake)),
         (Some(at), None) | (None, Some(at)) => ControlFlow::WaitUntil(at),
         (None, None) => ControlFlow::Wait,
@@ -200,35 +198,104 @@ pub(crate) fn wait_for(deadline: Option<Instant>, drain_wake: Option<Instant>) -
 }
 
 /// Whether a wait that ended at its time owes the program a turn: only when
-/// the program's deadline — its earliest executor timer, element timers
+/// the program's deadline — natively its earliest executor timer, element timers
 /// (`host/ui/timers.rs`) included — has been reached at `now`. A drain wake
 /// ([`PresentDrain`]) reaches no deadline, and an idle program has none.
 pub(crate) fn deadline_reached(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| deadline <= now)
 }
 
-impl Shell<'_> {
+impl<'program> Shell<'program> {
+    /// The handler for a driver that pumps `event_loop` itself, and may give
+    /// it another handler after this one (a second host, whose process lives
+    /// on when its last window closes). The loop is never asked to exit:
+    /// `winit`'s X11 and Wayland loops, once asked, end every later pump at
+    /// once. The driver reads [`Shell::finished`] instead. The first turn is
+    /// owed from the start, since a loop says `resumed` to its first handler
+    /// only.
+    pub fn pumped(event_loop: &EventLoop<HostWake>, program: &'program dyn Program) -> Self {
+        Shell {
+            exits: false,
+            started: true,
+            owes_a_turn: true,
+            ..Shell::new(event_loop, program)
+        }
+    }
+
+    /// The handler for `event_loop`, turning `program`. Sets the loop to
+    /// wait for events: an idle loop sleeps.
+    pub fn new(event_loop: &EventLoop<HostWake>, program: &'program dyn Program) -> Self {
+        event_loop.set_control_flow(ControlFlow::Wait);
+        Shell {
+            shares_x_connection: shares_x_connection(event_loop),
+            proxy: event_loop.create_proxy(),
+            access: HashMap::new(),
+            program,
+            renderers: HashMap::new(),
+            ids: HashMap::new(),
+            started: false,
+            exits: true,
+            owes_a_turn: false,
+            deadline: None,
+            drain: PresentDrain::default(),
+            finished: false,
+            failure: None,
+            control_flow: ControlFlow::Wait,
+        }
+    }
+
+    /// Whether the program finished, or failed: the loop has been asked to
+    /// exit (but not a [`Shell::pumped`]'s), and a driver feeds the handler
+    /// nothing more.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// What the handler asked the loop to wait with after its last batch of
+    /// events: `WaitUntil` the earlier of the program's deadline and the next
+    /// wake after a present (F169), or `Wait` for an event. Never `Poll`. A
+    /// driver that pumps the loop itself pumps again at that time.
+    pub fn control_flow(&self) -> ControlFlow {
+        self.control_flow
+    }
+
+    /// Ends the host's side of the loop, once it has stopped: the report's
+    /// exit, every window's surface and then the windows the program's slots
+    /// still hold (a SIGTERM ends the loop with a window open), and a failure
+    /// raised out of a turn raised again, here.
+    pub fn finish(mut self) {
+        report::finish();
+        let failure = self.failure.take();
+        // The windows go before the loop function returns: their surfaces
+        // first, then the windows the program's slots still hold.
+        drop(self);
+        STATE.with(|state| state.borrow_mut().windows.clear());
+        if let Some(payload) = failure {
+            resume_unwind(payload);
+        }
+    }
+
     /// Turns the program until it has nothing left to do now, settling after
     /// each turn — a settle that answers an open or closes the last window
     /// owes the program another turn at once.
     fn turn_now(&mut self, event_loop: &ActiveEventLoop) {
         while !self.finished {
             self.owes_a_turn = false;
-            match catch_unwind(AssertUnwindSafe(self.turn)) {
+            let program = self.program;
+            match catch_unwind(AssertUnwindSafe(|| program.turn())) {
                 Err(payload) => return self.fail(event_loop, payload),
-                Ok(Turn::Finished(_)) => {
-                    self.finished = true;
-                    event_loop.exit();
+                Ok(Turn::Finished) => {
+                    self.finish_loop(event_loop);
                     return;
                 }
-                Ok(Turn::Idle { deadline, .. }) => self.deadline = deadline,
+                Ok(Turn::Idle { deadline }) => self.deadline = deadline,
             }
             if let Err(message) = self.settle(event_loop) {
                 // A failure the host found (a frame it could not present) is
                 // raised as the program's: the guard's hook prints it in the
                 // program's own failure shape, and the loop ends with it.
                 let payload =
-                    catch_unwind(|| panic_with(&message)).expect_err("`panic_with` always panics");
+                    catch_unwind(|| fail(&message)).expect_err("`panic_with` always panics");
                 return self.fail(event_loop, payload);
             }
             if !self.owes_a_turn {
@@ -248,8 +315,15 @@ impl Shell<'_> {
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, payload: Box<dyn Any + Send>) {
         self.failure = Some(payload);
+        self.finish_loop(event_loop);
+    }
+
+    /// The handler is done, and the loop with it unless a driver pumps it.
+    fn finish_loop(&mut self, event_loop: &ActiveEventLoop) {
         self.finished = true;
-        event_loop.exit();
+        if self.exits {
+            event_loop.exit();
+        }
     }
 
     /// The host's half of a turn: windows made, windows closed, frames
@@ -261,7 +335,7 @@ impl Shell<'_> {
     }
 
     /// Makes every window the program asked for since the last settle, and
-    /// leaves each answer for its source to deliver.
+    /// leaves each answer for [`super::window_work`] to deliver.
     fn make_windows(&mut self, event_loop: &ActiveEventLoop) {
         let asked: Vec<(u32, String, (f64, f64), WindowOptions)> = STATE.with(|state| {
             state
@@ -300,7 +374,7 @@ impl Shell<'_> {
                         slot.window = Some(window);
                         self.renderers.insert(id, renderer);
                     }
-                    Err(reason) => slot.answer = Some(Err(str_new(&reason))),
+                    Err(reason) => slot.answer = Some(Err(reason)),
                 }
             });
             self.owes_a_turn = true;
@@ -333,12 +407,21 @@ impl Shell<'_> {
             self.access.remove(&id);
         }
         if none_left {
-            // Unless a stop is already under way: a second request ends the
-            // process at once, with exit code 1.
-            if !vilan_rt::executor::termination_requested() {
-                vilan_rt::executor::request_termination();
-            }
+            self.program.last_window_closed();
             self.owes_a_turn = true;
+        }
+    }
+
+    /// Fits the buffers of each window that was resized and has been still since
+    /// (`window.rs`), and owes it a frame in the new ones.
+    fn fit_buffers(&mut self) {
+        for (id, renderer) in &mut self.renderers {
+            if renderer.fit() {
+                report::buffers_made();
+                report::requested(*id);
+                super::with_window(*id, |slot| slot.frame_due = true);
+                self.owes_a_turn = true;
+            }
         }
     }
 
@@ -373,7 +456,10 @@ impl Shell<'_> {
             }
             match rendered {
                 Ok(FrameOutcome::Presented(stats)) => {
-                    super::with_window(id, |slot| slot.last_draw_us = took);
+                    super::with_window(id, |slot| {
+                        slot.last_draw_us = took;
+                        slot.presented += 1;
+                    });
                     report::presented(id, &stats, finished);
                     if self.shares_x_connection {
                         self.drain.presented(Instant::now());
@@ -416,13 +502,44 @@ impl Shell<'_> {
 /// it was made on, by its outer size as the window system knows it then.
 /// (On X11 a window manager adds its frame only when the window is shown, so
 /// there the frame is not counted; under xvfb there is no frame to count.)
+///
+/// On Windows how frames are presented decides how the window is made
+/// (`window.rs`), so a window that cannot be drawn in the first way is closed
+/// and made again for the next.
 fn make_window(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    size: (f64, f64),
+    window_options: &WindowOptions,
+    id: u32,
+    proxy: &EventLoopProxy<HostWake>,
+) -> Result<(WindowRenderer, WindowAccess), String> {
+    let mut refusal = String::new();
+    for presentation in Presentation::to_try() {
+        match make_window_presenting(
+            event_loop,
+            title,
+            size,
+            window_options,
+            id,
+            proxy,
+            presentation,
+        ) {
+            Ok(made) => return Ok(made),
+            Err(reason) => refusal = reason,
+        }
+    }
+    Err(refusal)
+}
+
+fn make_window_presenting(
     event_loop: &ActiveEventLoop,
     title: &str,
     (width, height): (f64, f64),
     window_options: &WindowOptions,
     id: u32,
     proxy: &EventLoopProxy<HostWake>,
+    presentation: Presentation,
 ) -> Result<(WindowRenderer, WindowAccess), String> {
     let attributes = window_options.attributes(
         Window::default_attributes()
@@ -430,6 +547,11 @@ fn make_window(
             .with_title(title)
             .with_inner_size(LogicalSize::new(width, height)),
     );
+    #[cfg(target_os = "windows")]
+    let attributes = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attributes.with_no_redirection_bitmap(presentation.composition)
+    };
     let window = event_loop
         .create_window(attributes)
         .map_err(|error| format!("cannot open a window: {error}"))?;
@@ -438,7 +560,7 @@ fn make_window(
     }
     let access = WindowAccess::new(event_loop, &window, id, proxy);
     window.set_visible(true);
-    let renderer = WindowRenderer::new(event_loop, Arc::new(window))
+    let renderer = WindowRenderer::presenting(event_loop, Arc::new(window), presentation)
         .map_err(|error| format!("cannot draw in a window: {error}"))?;
     Ok((renderer, access))
 }
@@ -465,17 +587,17 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: HostWake) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, HostWake(event): HostWake) {
         match event {
-            HostWake::Executor => self.owes_a_turn = true,
+            Wake::Program => self.owes_a_turn = true,
             // A tool started listening: its whole tree now, though no turn
             // is owed.
-            HostWake::AccessActivated(id) => {
+            Wake::AccessActivated(id) => {
                 if let Some(access) = self.access.get_mut(&id) {
                     access.publish(id);
                 }
             }
-            HostWake::Action(id, request) => {
+            Wake::Action(id, request) => {
                 access::request(id, request);
                 self.owes_a_turn = true;
             }
@@ -504,6 +626,13 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
         });
         match event {
             WindowEvent::RedrawRequested => {
+                let kept = self
+                    .renderers
+                    .get(&id)
+                    .is_some_and(WindowRenderer::keeps_its_frame);
+                if super::with_window(id, |slot| slot.repaint_owes_a_frame(kept)) != Some(true) {
+                    return;
+                }
                 report::requested(id);
                 super::with_window(id, |slot| slot.frame_due = true);
                 self.turn_now(event_loop);
@@ -519,7 +648,9 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
                     if (renderer.size().width, renderer.size().height) != surface {
                         report::resized(id, size.width, size.height);
                     }
-                    renderer.resize(size);
+                    if renderer.resize(size) {
+                        report::buffers_made();
+                    }
                 }
                 report::requested(id);
                 let scale = super::with_window(id, |slot| {
@@ -536,6 +667,9 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
                     ),
                 );
                 self.turn_now(event_loop);
+                if let Some(renderer) = self.renderers.get(&id) {
+                    renderer.wait_for_the_screen();
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 if let Some(renderer) = self.renderers.get(&id) {
@@ -612,12 +746,16 @@ impl ApplicationHandler<HostWake> for Shell<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.fit_buffers();
         if self.owes_a_turn {
             self.turn_now(event_loop);
         }
         if !self.finished {
             let drain_wake = self.drain.next_wake(Instant::now());
-            event_loop.set_control_flow(wait_for(self.deadline, drain_wake));
+            let fit_wake = self.renderers.values().filter_map(WindowRenderer::fit_at);
+            let host_wake = drain_wake.into_iter().chain(fit_wake).min();
+            self.control_flow = wait_for(self.deadline, host_wake);
+            event_loop.set_control_flow(self.control_flow);
         }
     }
 }

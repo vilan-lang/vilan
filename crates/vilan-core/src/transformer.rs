@@ -10,7 +10,7 @@ use crate::id::Id;
 use crate::impl_select;
 use crate::interpreter::ConstValue;
 use crate::node::{BinaryOp, Convention, ExternBinding};
-use crate::options::BuildOptions;
+use crate::options::{BuildOptions, DevHost};
 use crate::source_map::{MARK, MARK_TEXT, MarkKind, SourceMap, SourceMark};
 use crate::span::Span;
 use crate::teardown;
@@ -1324,58 +1324,163 @@ pub(crate) struct NativeOnly {
 
 /// The `__`-named free externs only the NATIVE backend implements, by the std
 /// module that declares them: `std::window`'s desktop window (F1 M2), which is
-/// the operating system's webview, `std::gfx`'s GPU window (native-ui.md P1),
-/// which is drawn by a renderer linked into the binary, and `std::ui`'s
-/// elements (P2), laid out and drawn by that same renderer — none has a
-/// JavaScript twin. Keyed by PREFIX: each module's externs share one, and only
-/// that module declares names with it. The interpreter refuses them as host
-/// capabilities too.
+/// the operating system's webview, linked into the binary. It has no
+/// JavaScript twin, and the dev host does not run it (gfx-dev-host.md R10).
+/// Keyed by PREFIX: the module's externs share one, and only that module
+/// declares names with it. The interpreter refuses them as host capabilities
+/// too, as it does [`gpu_extern`]'s.
 pub(crate) fn native_only_extern(symbol: &str) -> Option<NativeOnly> {
-    const NATIVE_ONLY: &[(&str, NativeOnly)] = &[
-        (
-            "__window_",
-            NativeOnly {
-                module: "std::window",
-                why: "a desktop window is the operating system's webview, linked into a native \
-                      binary, and a JavaScript build has none",
-            },
-        ),
-        (
-            "__gfx_",
-            NativeOnly {
-                module: "std::gfx",
-                why: "a GPU window is drawn by a renderer linked into a native binary, and a \
-                      JavaScript build has none",
-            },
-        ),
-        (
-            "__ui_",
-            NativeOnly {
-                module: "std::ui",
-                why: "its elements are laid out and drawn by the GPU renderer linked into a \
-                      native binary, and a JavaScript build has none",
-            },
-        ),
-    ];
-    NATIVE_ONLY
-        .iter()
-        .find(|(prefix, _)| symbol.starts_with(prefix))
-        .map(|(_, native_only)| *native_only)
+    symbol.starts_with("__window_").then_some(NativeOnly {
+        module: "std::window",
+        why: "a desktop window is the operating system's webview, linked into a native binary, \
+              and a JavaScript build has none",
+    })
+}
+
+/// The std module of a GPU extern: `std::gfx`'s GPU window (native-ui.md P1)
+/// and `std::ui`'s elements (P2), drawn and laid out by the renderer linked
+/// into a native binary, or by the same renderer in the dev host's node addon
+/// (gfx-dev-host.md S4), which is the only JavaScript build of them. Keyed by
+/// prefix, as [`native_only_extern`] is.
+pub(crate) fn gpu_extern(symbol: &str) -> Option<&'static str> {
+    if symbol.starts_with("__gfx_") {
+        Some("std::gfx")
+    } else if symbol.starts_with("__ui_") {
+        Some("std::ui")
+    } else {
+        None
+    }
+}
+
+/// The loader of the GPU dev host's node addon (gfx-dev-host.md 3.4), whose
+/// source is the addon crate's own `loader.cjs`: carried into every bundle
+/// that reaches `std::gfx` or `std::ui` under the dev host, so the addon is
+/// the one file a toolchain ships for it.
+const DEV_HOST_LOADER: &str = include_str!("../../vilan-rt-gfx-node/loader.cjs");
+
+/// The name the dev host's prelude binds the loaded addon to, and every GPU
+/// extern call reads its function from.
+const DEV_HOST_BINDING: &str = "__vilan_gfx_host";
+
+/// `text` as a JavaScript string literal.
+fn javascript_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            character
+                if u32::from(character) < 0x20
+                    || character == '\u{2028}'
+                    || character == '\u{2029}' =>
+            {
+                quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The dev host's prelude (gfx-dev-host.md 3.4): the loader, run as the
+/// CommonJS module it is, then the addon at `addon` loaded through it once,
+/// before any of the program runs. The loader checks node's N-API version and
+/// that the addon is this toolchain's; a failure there is the program's
+/// first and only line, an `error:` with what was found and what to do, and
+/// exit 1, never a stack through the prelude.
+fn dev_host_prelude(addon: &str) -> String {
+    format!(
+        "import {{ createRequire as __vilan_gfx_require }} from \"node:module\";\n\
+         const {DEV_HOST_BINDING} = (() => {{\n\
+         const module = {{ exports: {{}} }};\n\
+         (function (require, module, exports, __dirname) {{\n\
+         {DEV_HOST_LOADER}\
+         }})(__vilan_gfx_require(import.meta.url), module, module.exports, \"\");\n\
+         try {{\n\
+         return module.exports.load({{ addon: {addon}, version: {version} }});\n\
+         }} catch (error) {{\n\
+         process.stderr.write(`error: ${{error.message}}\\n`);\n\
+         process.exit(1);\n\
+         }}\n\
+         }})();",
+        addon = javascript_string(addon),
+        version = javascript_string(env!("CARGO_PKG_VERSION")),
+    )
+}
+
+/// Why a JavaScript build refuses a program that reaches `std::gfx` or
+/// `std::ui` (`symbol` is the first of their externs it reached), or `None`
+/// when it builds: on the dev host, for node.
+fn gpu_refusal(
+    symbol: &str,
+    platform: crate::target::Platform,
+    dev_host: DevHost,
+) -> Option<Error> {
+    let module = gpu_extern(symbol).unwrap_or("std::gfx");
+    let refused = |msg: String| Error {
+        trace: Vec::new(),
+        note: None,
+        span: Span::default(),
+        msg,
+    };
+    // R11: node only, whatever the command.
+    let other = match platform {
+        crate::target::Platform::Deno { .. } => Some("deno"),
+        crate::target::Platform::Bun { .. } => Some("bun"),
+        _ => None,
+    };
+    if let Some(other) = other {
+        return Some(refused(format!(
+            "this program reaches `{module}` (its `{symbol}`), and its platform is `{other}`: \
+             the JavaScript dev host of a GPU app runs on node only. Run it with node \
+             (`target = \"node\"`, or `--platform node`), or build it natively with \
+             `--backend rust`"
+        )));
+    }
+    match dev_host {
+        DevHost::Addon(_) => None,
+        DevHost::Missing(message) => Some(refused(message.to_string())),
+        // R4: the JavaScript build of a GPU app is the dev host, a dev tool.
+        DevHost::Off => Some(refused(format!(
+            "this program reaches `{module}` (its `{symbol}`), and a JavaScript build of a GPU \
+             app is its dev host, which `vilan run` starts (with `--watch` and `--inspect` \
+             too): a bundle for it would name the dev host's addon by a path on this machine, \
+             so it is not something to ship. Build the app natively with \
+             `vilan build --backend rust`, or set `backend = \"rust\"` under `[package]` in \
+             `vilan.toml`"
+        ))),
+    }
 }
 
 /// The JavaScript backend's refusal of a program that reaches a native-only
 /// module (F1 M2) — never a bundle that calls a helper it does not define.
-fn native_only_refusal(symbol: &str, native_only: NativeOnly) -> Error {
+fn native_only_refusal(symbol: &str, native_only: NativeOnly, dev_host: DevHost) -> Error {
     let NativeOnly { module, why } = native_only;
+    let msg = if dev_host == DevHost::Off {
+        format!(
+            "this program reaches `{module}` (its `{symbol}`), which only the native backend \
+             builds: {why}. Build it with `vilan build --backend rust`, or set \
+             `backend = \"rust\"` under `[package]` in `vilan.toml`"
+        )
+    } else {
+        // R10: the dev host runs GPU windows, not the webview shell, whose
+        // page has the browser's own dev loop.
+        format!(
+            "this program reaches `{module}` (its `{symbol}`), which the JavaScript dev host \
+             does not run: {why}, and the dev host runs `std::gfx` and `std::ui` only (a \
+             webview's page has the browser's own dev loop). Run it natively, with \
+             `vilan run --backend rust` and without `--watch` or `--inspect`"
+        )
+    };
     Error {
         trace: Vec::new(),
         note: None,
         span: Span::default(),
-        msg: format!(
-            "this program reaches `{module}` (its `{symbol}`), which only the native backend \
-             builds: {why}. Build it with `vilan build --backend rust`, or set \
-             `backend = \"rust\"` under `[package]` in `vilan.toml`"
-        ),
+        msg,
     }
 }
 
@@ -4203,6 +4308,13 @@ struct Transformer<'src> {
     // ([`native_only_refusal`]); a check does not, because `vilan check` is
     // the same for both backends.
     native_only_reached: Option<(&'src str, NativeOnly)>,
+    // gfx-dev-host.md 3.4: the first `std::gfx` or `std::ui` extern a call
+    // reached. Under the dev host ([`DevHost::Addon`]) the call reads its
+    // function from the loaded addon and the prelude loads it; otherwise an
+    // emitting build refuses the program ([`gpu_refusal`]).
+    gpu_reached: Option<&'src str>,
+    // Where the GPU externs go: the build's `dev_host` option.
+    dev_host: DevHost,
     // E257 S5: leave source-map marks in the tree — a `Mark` before each
     // statement and tail, an `At` around each call. Set only by
     // [`transform_with_source_map`]; every other walk (a plain build, a
@@ -4708,6 +4820,8 @@ impl<'src> Transformer<'src> {
             recorder: None,
             diagnose_only: false,
             native_only_reached: None,
+            gpu_reached: None,
+            dev_host: options.dev_host,
             source_marks: false,
             debug_recorder: None,
         }
@@ -5382,7 +5496,19 @@ impl<'src> Transformer<'src> {
         if !self.diagnose_only
             && let Some((symbol, native_only)) = self.native_only_reached
         {
-            return Err(native_only_refusal(symbol, native_only));
+            return Err(native_only_refusal(symbol, native_only, self.dev_host));
+        }
+        // gfx-dev-host.md 3.4: the GPU externs, on the dev host or refused.
+        let mut imports = imports;
+        if !self.diagnose_only
+            && let Some(symbol) = self.gpu_reached
+        {
+            if let Some(refusal) = gpu_refusal(symbol, self.program.platform, self.dev_host) {
+                return Err(refusal);
+            }
+            if let DevHost::Addon(addon) = self.dev_host {
+                imports.push(dev_host_prelude(addon));
+            }
         }
         let mut helpers = self.used_helpers.into_iter().collect::<Vec<_>>();
         close_helper_dependencies(&mut helpers);
@@ -12731,6 +12857,16 @@ impl<'src> Transformer<'src> {
                 // lives in the helper table (glue for shapes the extern binding
                 // forms can't express — option-object arguments, `??`
                 // flattening, global property reads).
+                if gpu_extern(symbol).is_some() {
+                    self.gpu_reached.get_or_insert(symbol);
+                    return js::Node::Call(
+                        Box::new(js::Node::Property(
+                            Box::new(js::Node::Local(DEV_HOST_BINDING.to_string())),
+                            symbol.to_string(),
+                        )),
+                        args,
+                    );
+                }
                 if let Some(native_only) = native_only_extern(symbol) {
                     self.native_only_reached
                         .get_or_insert((symbol, native_only));

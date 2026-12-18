@@ -36,36 +36,48 @@
 //! the character it types (`"a"`, `"A"`, `"1"`, and `" "` for the space bar),
 //! `named` 0; or the name of a key that types none (`"Enter"`, `"ArrowUp"`,
 //! `"Escape"`), winit's `NamedKey` spelled as written, `named` 1.
+//!
+//! # For a host
+//!
+//! Public for a second host (gfx-dev-host.md S1): the table above is what
+//! every host hands the program, so a host that builds or reads events
+//! itself (a parity check, a driver's own probe) uses these constructors
+//! and codes rather than its own copy. The host proper's [`Shell`] is where
+//! `winit`'s window events are translated, for whichever driver feeds it.
+//! [`host_clock`] is the ONE clock a press's time and an element timer's due
+//! time are read from: a host stamps nothing with a clock of its own.
+//!
+//! [`Shell`]: super::Shell
 
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 /// The most numbers any event carries.
-pub(crate) const NUMBERS: usize = 5;
+pub const NUMBERS: usize = 5;
 
 /// Scroll by LINES (a mouse wheel's notches) arrives as dp at this many dp
 /// per line, so a program reads one unit whatever the device.
-pub(crate) const DP_PER_SCROLL_LINE: f64 = 32.0;
+pub const DP_PER_SCROLL_LINE: f64 = 32.0;
 
-pub(crate) const POINTER_MOVED: i32 = 0;
-pub(crate) const POINTER_PRESSED: i32 = 1;
-pub(crate) const POINTER_RELEASED: i32 = 2;
-pub(crate) const POINTER_LEFT: i32 = 3;
-pub(crate) const SCROLLED: i32 = 4;
-pub(crate) const KEY_PRESSED: i32 = 5;
-pub(crate) const KEY_RELEASED: i32 = 6;
-pub(crate) const TEXT_INPUT: i32 = 7;
-pub(crate) const RESIZED: i32 = 8;
-pub(crate) const SCALE_CHANGED: i32 = 9;
-pub(crate) const CLOSE_REQUESTED: i32 = 10;
-pub(crate) const FOCUS_CHANGED: i32 = 11;
+pub const POINTER_MOVED: i32 = 0;
+pub const POINTER_PRESSED: i32 = 1;
+pub const POINTER_RELEASED: i32 = 2;
+pub const POINTER_LEFT: i32 = 3;
+pub const SCROLLED: i32 = 4;
+pub const KEY_PRESSED: i32 = 5;
+pub const KEY_RELEASED: i32 = 6;
+pub const TEXT_INPUT: i32 = 7;
+pub const RESIZED: i32 = 8;
+pub const SCALE_CHANGED: i32 = 9;
+pub const CLOSE_REQUESTED: i32 = 10;
+pub const FOCUS_CHANGED: i32 = 11;
 
 /// One event, ready to cross.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RawEvent {
-    pub(crate) kind: i32,
-    pub(crate) numbers: [f64; NUMBERS],
-    pub(crate) text: Option<String>,
+pub struct RawEvent {
+    pub kind: i32,
+    pub numbers: [f64; NUMBERS],
+    pub text: Option<String>,
 }
 
 impl RawEvent {
@@ -79,13 +91,13 @@ impl RawEvent {
         }
     }
 
-    pub(crate) fn pointer_moved(x: f64, y: f64) -> RawEvent {
+    pub fn pointer_moved(x: f64, y: f64) -> RawEvent {
         RawEvent::new(POINTER_MOVED, &[x, y])
     }
 
     /// `time`: a press's, in milliseconds ([`since_start`]); a release
     /// carries none.
-    pub(crate) fn pointer_button(
+    pub fn pointer_button(
         state: ElementState,
         x: f64,
         y: f64,
@@ -105,13 +117,13 @@ impl RawEvent {
         }
     }
 
-    pub(crate) fn pointer_left() -> RawEvent {
+    pub fn pointer_left() -> RawEvent {
         RawEvent::new(POINTER_LEFT, &[])
     }
 
     /// `delta` in device pixels (or lines) as winit reports it; `content_scale`
     /// turns pixels into dp.
-    pub(crate) fn scrolled(
+    pub fn scrolled(
         x: f64,
         y: f64,
         delta: MouseScrollDelta,
@@ -137,7 +149,7 @@ impl RawEvent {
     /// as a second event. Control characters (Enter's `\r`, Backspace,
     /// Tab, Escape) type nothing a text field would insert: those keys
     /// arrive as named keys only.
-    pub(crate) fn key(event: &KeyEvent, modifiers: ModifiersState) -> Vec<RawEvent> {
+    pub fn key(event: &KeyEvent, modifiers: ModifiersState) -> Vec<RawEvent> {
         let kind = match event.state {
             ElementState::Pressed => KEY_PRESSED,
             ElementState::Released => KEY_RELEASED,
@@ -174,39 +186,39 @@ impl RawEvent {
         modifiers.alt_key() || !(modifiers.control_key() || modifiers.super_key())
     }
 
-    pub(crate) fn text_input(text: String) -> RawEvent {
+    pub fn text_input(text: String) -> RawEvent {
         let mut event = RawEvent::new(TEXT_INPUT, &[]);
         event.text = Some(text);
         event
     }
 
-    pub(crate) fn resized(width: f64, height: f64) -> RawEvent {
+    pub fn resized(width: f64, height: f64) -> RawEvent {
         RawEvent::new(RESIZED, &[width, height])
     }
 
-    pub(crate) fn scale_changed(scale_factor: f64) -> RawEvent {
+    pub fn scale_changed(scale_factor: f64) -> RawEvent {
         RawEvent::new(SCALE_CHANGED, &[scale_factor])
     }
 
-    pub(crate) fn close_requested() -> RawEvent {
+    pub fn close_requested() -> RawEvent {
         RawEvent::new(CLOSE_REQUESTED, &[])
     }
 
     /// The window gained (`true`) or lost the system's keyboard focus.
-    pub(crate) fn focus_changed(focused: bool) -> RawEvent {
+    pub fn focus_changed(focused: bool) -> RawEvent {
         RawEvent::new(FOCUS_CHANGED, &[f64::from(u8::from(focused))])
     }
 }
 
 /// Milliseconds since the host first asked: a press's time.
-pub(crate) fn since_start() -> f64 {
+pub fn since_start() -> f64 {
     host_clock().as_secs_f64() * 1000.0
 }
 
 /// The host's ONE clock: the time since it was first read. A press's time
 /// ([`since_start`]) and an element timer's due time (`ui/timers.rs`) are
 /// both read from it, and the tree is handed its readings, never the clock.
-pub(crate) fn host_clock() -> std::time::Duration {
+pub fn host_clock() -> std::time::Duration {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed()
 }

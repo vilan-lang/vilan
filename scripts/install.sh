@@ -5,7 +5,10 @@
 #   curl -fsSL https://github.com/vilan-lang/vilan/releases/latest/download/install.sh | sh
 #
 # Idempotent: re-running it updates in place. It touches the install
-# directory and, when VS Code is on this machine, its extensions: the Vilan
+# directory - the binaries, their notices, and the JavaScript dev host's node
+# addon the archive carries beside them (`vilan run --watch` of a GPU app runs
+# on it; any other version's addon there is removed) - and, when VS Code is
+# on this machine, its extensions: the Vilan
 # extension is installed alongside the toolchain (E229), because an editor
 # extension older than its language server silently lacks what the server's
 # release notes promise. From the gallery by id when the editor can reach it —
@@ -130,12 +133,31 @@ main() {
         (cd "$workdir" && checksum "$VSIX")
     fi
 
+    # The dev host's node addon, by its versioned name, when the archive
+    # carries one (releases before it did not).
+    addon="$(tar -tzf "$workdir/$asset" | sed 's|^\./||' |
+        grep -E '^libvilan_rt_gfx_node-[^/]+\.(so|dylib)$' | head -n 1 || true)"
+
     mkdir -p "$BIN_DIR"
     # Remove first so updating a currently-running vilan can't fail on
-    # overwrite (ETXTBSY on Linux).
+    # overwrite (ETXTBSY on Linux) - and the addon, which a running node may
+    # have mapped: writing over it in place would change the code under it.
     rm -f "$BIN_DIR/vilan" "$BIN_DIR/vilan-lsp"
+    [ -z "$addon" ] || rm -f "$BIN_DIR/$addon"
     tar -xzf "$workdir/$asset" -C "$BIN_DIR"
     chmod +x "$BIN_DIR/vilan" "$BIN_DIR/vilan-lsp"
+
+    # Another version's addon is one the loader refuses (an addon must be its
+    # toolchain's): removed. A source checkout's plain-named one is left.
+    if [ -n "$addon" ]; then
+        for other in "$BIN_DIR"/libvilan_rt_gfx_node-*.so "$BIN_DIR"/libvilan_rt_gfx_node-*.dylib; do
+            [ -e "$other" ] || continue
+            [ "$other" = "$BIN_DIR/$addon" ] || rm -f "$other"
+        done
+        dev_host="JavaScript dev host: installed its node addon, $addon (\`vilan run --watch\` of a GPU app runs on it)"
+    else
+        dev_host="JavaScript dev host: this release carries no node addon"
+    fi
 
     # The toolchain is in place; an editor that refuses the extension is
     # reported, never a reason to call the install failed.
@@ -153,6 +175,7 @@ main() {
 
     say ""
     say "installed $("$BIN_DIR/vilan" --version) to $BIN_DIR"
+    say "$dev_host"
     say "$extension"
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;

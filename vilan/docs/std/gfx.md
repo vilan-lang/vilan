@@ -10,11 +10,16 @@ not builds its window from [`std::ui`](ui.md)'s elements, laid out for it. The
 [native guide](../guide/native.md#a-gpu-drawn-window) walks through a whole
 program.
 
-**Native only.** A GPU window is part of a native build: `vilan run --backend
-rust .`, or a plain `vilan run .` in a package whose `vilan.toml` sets
+**Native when built.** A GPU window is part of a native build: `vilan run
+--backend rust .`, or a plain `vilan run .` in a package whose `vilan.toml` sets
 `backend = "rust"` under `[package]`. The JavaScript build refuses a program
 that reaches this module, naming it; `vilan check` accepts one, because a check
-is the same for both backends. It is a
+is the same for both backends. For development, `vilan run --watch` and `vilan
+run --inspect` run the app on the JavaScript dev host instead — node, with the
+same renderer — and restart it on a save with its windows where they were (the
+native guide's [dev host](../guide/native.md#while-you-work-on-it-the-dev-host)).
+The dev host is for development: ship the native build, and measure frame
+times there. It is a
 process module, so a browser build that reaches it is refused at the platform
 check. What is plain vilan — lengths, geometry, colours, the builders — runs
 anywhere; the refusal is by reach, at the first call that needs the GPU or the
@@ -605,7 +610,7 @@ median, 95th percentile and maximum of each part of a frame in microseconds
 (layout, paint, the frame callback, encode, submit, waiting for the surface,
 present, and the interval between frames that were asked for back to back).
 `WGPU_BACKEND` picks the graphics API (`vulkan`, `dx12`, `metal` or `gl`) instead
-of the system's default, and `WGPU_DEBUG=1` names every GPU object for a frame
+of the system's default, which on Windows is DirectX 12, and `WGPU_DEBUG=1` names every GPU object for a frame
 debugger.
 
 ```sh

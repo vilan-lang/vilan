@@ -16,7 +16,7 @@
 //!
 //! When a tool starts listening, the adapter's thread calls the activation
 //! handler, which marks a full tree owed and wakes the loop
-//! ([`HostWake::AccessActivated`]); the next publish sends the whole tree.
+//! ([`Wake::AccessActivated`]); the next publish sends the whole tree.
 //! The mark is set under the adapter's own lock, and the update that pays it
 //! is built under the same lock, so the platform's first tree is always a
 //! whole one, whichever thread got there first.
@@ -32,8 +32,8 @@
 //! # Actions
 //!
 //! An action arrives on the adapter's thread, crosses to the loop as a
-//! [`HostWake::Action`], and waits in its window's queue for a turn, as a
-//! window event does. The window's source takes one when no window event is
+//! [`Wake::Action`], and waits in its window's queue for a turn, as a
+//! window event does. The window's work ([`super::window_work`]) takes one when no window event is
 //! waiting, and carries out its plan (`UiTree::plan_access_action`): a focus
 //! and a scroll into view are done at once, as `focus()` and Tab's reveal
 //! do them; a click, a key, typed text and a wheel step are QUEUED as the
@@ -50,7 +50,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use super::input::{self as raw_input, NUMBERS, RawEvent, enqueue};
-use super::{HostWake, STATE, ui, with_window};
+use super::{HostWake, STATE, Wake, ui, with_window};
 use crate::geometry::Point;
 use crate::ui::{AccessPublisher, AccessStep, AccessTree, AccessWindow};
 
@@ -91,7 +91,7 @@ impl ActivationHandler for Activation {
         self.owed.store(true, Ordering::SeqCst);
         let _ = self
             .proxy
-            .send_event(HostWake::AccessActivated(self.window));
+            .send_event(HostWake(Wake::AccessActivated(self.window)));
         None
     }
 }
@@ -106,7 +106,7 @@ impl ActionHandler for Actions {
         // The loop is gone only once the program is ending.
         let _ = self
             .proxy
-            .send_event(HostWake::Action(self.window, request));
+            .send_event(HostWake(Wake::Action(self.window, request)));
     }
 }
 

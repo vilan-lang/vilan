@@ -188,3 +188,70 @@ impl OffscreenRenderer {
         Ok(pixels)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OffscreenRenderer;
+    use crate::gpu::{AdapterPreference, GpuContext};
+    use crate::renderer::Target;
+    use crate::{Color, Rect, Rectangle, SceneBuilder, TextSystem, Units};
+
+    /// F203: a frame drawn into a larger texture (a window's buffers while it
+    /// is resized) is the frame of its own size, pixel for pixel, in the top left
+    /// corner, with the background everywhere else — never scaled to the
+    /// texture, and nothing of it past its own edges.
+    #[test]
+    fn f203_a_frame_smaller_than_its_texture_is_drawn_in_its_corner() {
+        let Ok(context) = GpuContext::headless(AdapterPreference::Software) else {
+            let required = std::env::var_os("VILAN_REQUIRE_GFX").is_some_and(|value| value != "0");
+            assert!(!required, "no software GPU adapter");
+            eprintln!("SKIPPED: no software GPU adapter");
+            return;
+        };
+        let mut scene = SceneBuilder::new();
+        let blue = Color::rgba(40, 80, 200, 255);
+        let red = Color::rgba(200, 40, 40, 255);
+        scene.rectangle(Rectangle::new(Rect::new(0.0, 0.0, 10.0, 6.0), blue));
+        // Past the frame's right and bottom edges.
+        scene.rectangle(Rectangle::new(Rect::new(30.0, 20.0, 40.0, 40.0), red));
+        let scene = scene.finish().expect("balanced");
+        let units = Units::new(1.0, 1.0).expect("units");
+        let background = Color::rgba(0x35, 0x35, 0x35, 255);
+        let mut text = TextSystem::without_system_fonts();
+
+        let mut small = OffscreenRenderer::new(context.clone(), 40, 30).expect("40 x 30");
+        small
+            .render(&scene, units, &mut text, background)
+            .expect("the frame at its own size");
+        let mut large = OffscreenRenderer::new(context, 64, 48).expect("64 x 48");
+        large
+            .renderer
+            .render(
+                &large.context,
+                Target {
+                    view: &large.view,
+                    width: 40,
+                    height: 30,
+                },
+                &scene,
+                units,
+                &mut text,
+                background,
+            )
+            .expect("the frame in the larger texture");
+        let small = small.read_rgba().expect("small");
+        let large = large.read_rgba().expect("large");
+        for y in 0..48_usize {
+            for x in 0..64_usize {
+                let at = (y * 64 + x) * 4;
+                let expected = if x < 40 && y < 30 {
+                    let at = (y * 40 + x) * 4;
+                    &small[at..at + 4]
+                } else {
+                    &[0x35, 0x35, 0x35, 255][..]
+                };
+                assert_eq!(&large[at..at + 4], expected, "at {x},{y}");
+            }
+        }
+    }
+}

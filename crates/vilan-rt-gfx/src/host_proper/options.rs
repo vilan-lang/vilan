@@ -43,7 +43,7 @@
 
 use std::cell::RefCell;
 
-use vilan_rt::panic_with;
+use super::fail;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::window::{ResizeDirection, Window, WindowAttributes};
 
@@ -109,6 +109,11 @@ pub(crate) struct WindowOptions {
     pub(crate) skip_taskbar: bool,
     /// `None`: the platform's default (none on Windows, a shadow on macOS).
     pub(crate) shadow: Option<bool>,
+    /// Whether the window takes the keyboard focus when it opens. Always
+    /// `true` but on the dev host, which reopens a window on every save and
+    /// must not take the focus from the editor the save came from
+    /// ([`open_unfocused`]). No std option sets it.
+    pub(crate) active: bool,
 }
 
 impl Default for WindowOptions {
@@ -121,6 +126,7 @@ impl Default for WindowOptions {
             placement: Placement::System,
             skip_taskbar: false,
             shadow: None,
+            active: true,
         }
     }
 }
@@ -151,11 +157,28 @@ pub fn open_option(which: i32, a: f64, b: f64) {
             which::CENTERED => options.placement = Placement::Centered,
             which::SKIP_TASKBAR => options.skip_taskbar = flag(a),
             which::SHADOW => options.shadow = Some(flag(a)),
-            _ => panic_with(&format!(
+            _ => fail(&format!(
                 "{which} is not a `std::gfx` window option to open with"
             )),
         }
     });
+}
+
+/// The next window opened does not take the keyboard focus, where the window
+/// system can open one so (Windows and macOS; X11 and Wayland cannot, and
+/// the window manager decides). For a second host only: the dev host reopens
+/// a window that did not have the focus when the program was restarted
+/// (gfx-dev-host.md section 4, stage 1). Held as the other options are.
+pub fn open_unfocused() {
+    PENDING.with(|pending| pending.borrow_mut().active = false);
+}
+
+/// Why an open of a `width` x `height` dp window would be refused with the
+/// options set since the last open, or `None`; takes nothing. For a second
+/// host that wants to change the size a program asked for (the dev host
+/// restores a window's size after a restart) without making the open fail.
+pub fn open_refusal(width: f64, height: f64) -> Option<String> {
+    PENDING.with(|pending| pending.borrow().refusal(width, height))
 }
 
 /// The options set since the last open, leaving none: what `__gfx_open`
@@ -247,7 +270,8 @@ impl WindowOptions {
     pub(crate) fn attributes(&self, base: WindowAttributes) -> WindowAttributes {
         let mut attributes = base
             .with_decorations(self.decorations)
-            .with_resizable(self.resizable);
+            .with_resizable(self.resizable)
+            .with_active(self.active);
         if self.resizable {
             if let Some((width, height)) = self.min_size {
                 attributes = attributes.with_min_inner_size(LogicalSize::new(width, height));
@@ -374,7 +398,7 @@ pub(crate) fn resize_direction(edge: f64) -> ResizeDirection {
         5 => ResizeDirection::NorthEast,
         6 => ResizeDirection::SouthWest,
         7 => ResizeDirection::SouthEast,
-        _ => panic_with(&format!("{edge} is not a `std::gfx` window edge")),
+        _ => fail(&format!("{edge} is not a `std::gfx` window edge")),
     }
 }
 
@@ -481,7 +505,7 @@ pub(crate) fn apply(
                 let _ = window.drag_resize_window(direction);
             }
         }
-        _ => panic_with(&format!(
+        _ => fail(&format!(
             "{which} is not a `std::gfx` window option to change"
         )),
     }
@@ -768,6 +792,7 @@ mod tests {
             placement: Placement::At(-10.0, 40.0),
             skip_taskbar: true,
             shadow: Some(false),
+            active: false,
         };
         assert_eq!(
             options.text(),

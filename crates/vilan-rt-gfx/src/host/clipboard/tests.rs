@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use vilan_rt::str_new;
 
-use super::{ClipboardBackend, Make, Worker, set_text, shut_down, text, use_for_tests};
+use super::{set_text, text};
+use crate::host_proper::clipboard::{ClipboardBackend, Make, Worker, shut_down, use_for_tests};
 
 /// A clipboard in memory: what it holds, whether its reads fail, how many
 /// were made, and whether it was dropped.

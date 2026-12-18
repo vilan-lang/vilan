@@ -33,9 +33,34 @@ const TERM_GRACE: Duration = Duration::from_secs(5);
 /// How long a KILLED group may take to be gone before the harness says so.
 const KILL_LIMIT: Duration = Duration::from_secs(30);
 
+/// The line the wrapper prints after the program: its exit code, as the
+/// wrapper's shell saw it.
+const EXIT_MARKER: &str = "vilan-test-exit ";
+
+/// What `xvfb-run` runs: a shell that names the display, runs the program
+/// and then says how it ended.
+///
+/// `xvfb-run` returns the program's exit code only when its own clean-up
+/// works: when removing its temporary directory fails it exits 5 instead, and
+/// a program that exited 1 was read as one that exited 5, twice on CI (B793).
+/// So the code is taken here, before `xvfb-run` cleans up, and
+/// [`Running::exit`] reads it from the last line.
+///
+/// The shell stays for that line instead of `exec`ing the program. `trap :`
+/// keeps a SIGTERM to the whole group ([`end_group`]) from ending it before
+/// the program: a shell runs a trap only after its foreground command has
+/// ended, and a caught signal (unlike an ignored one) is back to its default
+/// in the program. The line starts with a newline of its own, so it is a
+/// whole line after a program whose last one was not.
+const WRAPPER: &str = "printf 'display %s %s\\n' \"$DISPLAY\" \"$XAUTHORITY\"; \
+     trap : TERM INT HUP; \
+     \"$0\" \"$@\"; code=$?; \
+     printf '\\nvilan-test-exit %s\\n' \"$code\"; exit \"$code\"";
+
 /// A program in a virtual display, its stdout arriving line by line. The
 /// first line is the wrapper's: the display and its authority file, which the
-/// injector connects with.
+/// injector connects with. The last is the wrapper's too ([`WRAPPER`]), and
+/// [`Running::exit`] takes it out.
 pub struct Running {
     child: Child,
     lines: mpsc::Receiver<String>,
@@ -68,7 +93,7 @@ impl Running {
         command.envs(environment.iter().map(|(name, value)| (name, value)));
         command
             .args(["-a", "-s", "-screen 0 1280x1024x24", "sh", "-c"])
-            .arg("printf 'display %s %s\\n' \"$DISPLAY\" \"$XAUTHORITY\"; exec \"$0\" \"$@\"")
+            .arg(WRAPPER)
             .arg(binary)
             .args(arguments)
             // X11 under xvfb whatever session the suite runs in, at 100%.
@@ -231,7 +256,8 @@ impl Running {
                     self.seen.push(line);
                 }
                 let stderr = self.stderr();
-                return (status.code(), std::mem::take(&mut self.seen), stderr);
+                let code = self.program_code(status.code(), &stderr);
+                return (code, std::mem::take(&mut self.seen), stderr);
             }
             if started.elapsed() > RUN_LIMIT {
                 end_group(&mut self.child);
@@ -245,6 +271,35 @@ impl Running {
             // the exit is noticed.
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+impl Running {
+    /// The program's exit code from the wrapper's last line, which is taken
+    /// out of `seen` (with the newline the wrapper put before it); `wrapper`,
+    /// `xvfb-run`'s own code, when the wrapper's shell never got to print one
+    /// (the group was killed).
+    fn program_code(&mut self, wrapper: Option<i32>, stderr: &str) -> Option<i32> {
+        let Some(index) = self
+            .seen
+            .iter()
+            .rposition(|line| line.starts_with(EXIT_MARKER))
+        else {
+            return wrapper;
+        };
+        let line = self.seen.remove(index);
+        if index > 0 && self.seen[index - 1].is_empty() {
+            self.seen.remove(index - 1);
+        }
+        let code = line[EXIT_MARKER.len()..]
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the wrapper's exit line is {line:?}"));
+        if wrapper != Some(code) {
+            // Kept visible: this is B793 happening, and its cause is unknown.
+            eprintln!("xvfb-run exited {wrapper:?} after the program exited {code}:\n{stderr}");
+        }
+        Some(code)
     }
 }
 

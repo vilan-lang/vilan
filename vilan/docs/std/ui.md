@@ -12,10 +12,15 @@ which draws the result (native-ui.md, parts P2 and P3). The
 [native guide](../guide/native.md#elements-and-layout) walks through a whole
 screen and a counter.
 
-**Native only**, as `std::gfx` is: build it with `--backend rust`, or set
+**Native when built**, as `std::gfx` is: build it with `--backend rust`, or set
 `backend = "rust"` under `[package]` in `vilan.toml` and a plain `vilan run .`
 does. The JavaScript build refuses a program that reaches this module, naming
-it; `vilan check` accepts one. What is plain vilan —
+it; `vilan check` accepts one. While you work on it, `vilan run --watch` and
+`vilan run --inspect` run it on the JavaScript dev host, which restarts it on a
+save with its windows where they were and stops it at breakpoints in `.vl`
+files (the native guide's
+[dev host](../guide/native.md#while-you-work-on-it-the-dev-host)). Ship the
+native build: frame times on the dev host say nothing about it. What is plain vilan —
 a `Style` and its `+`, its conditions, the enums — runs anywhere; the refusal is
 by reach, at the first element made.
 
@@ -385,9 +390,9 @@ import lucide;
 
 `vilan/examples/ui-icons` is a row of them. An icon a program does not call costs
 its binary nothing: the native build emits only the functions the program
-reaches. Drawing one is native only, as all of `std::ui` is; a JavaScript build of
-a program that draws one stops with the same message as for any `std::ui`
-element. The package's README says how to regenerate it and what its licence asks.
+reaches. Drawing one is native when built, as all of `std::ui` is; a JavaScript
+build of a program that draws one stops with the same message as for any
+`std::ui` element, and the dev host draws it as the native build does. The package's README says how to regenerate it and what its licence asks.
 
 An icon font (Material Symbols, Font Awesome: `register_font` and a text run)
 works too, with no package. It is not the route to take: it names its icons by

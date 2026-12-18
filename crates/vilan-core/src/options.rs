@@ -86,6 +86,31 @@ pub struct BuildOptions {
     /// by the build's writers and `vilan run` — the JavaScript itself is the
     /// same bytes either way, so no golden depends on it.
     pub source_maps: bool,
+    /// Whether this JavaScript build is for the dev host of GPU apps
+    /// (gfx-dev-host.md 3.4, R3 and R4), and where its node addon is. Set
+    /// only by `vilan run`, never by `vilan build` or a manifest: a bundle
+    /// built this way names the addon by a path on this machine, so it is a
+    /// dev tool and not something to ship. A program that reaches no
+    /// `std::gfx` or `std::ui` is the same bytes whatever this says.
+    pub dev_host: DevHost,
+}
+
+/// Where a JavaScript build sends `std::gfx`'s `__gfx_*` and `std::ui`'s
+/// `__ui_*` externs (gfx-dev-host.md 3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevHost {
+    /// Not a dev host build: a program that reaches a GPU module is refused,
+    /// saying that `vilan run` runs it on the dev host and `vilan build`
+    /// builds it natively (R4).
+    #[default]
+    Off,
+    /// The dev host: every GPU extern forwards to the node addon at this
+    /// path, loaded once when the program starts.
+    Addon(&'static str),
+    /// The dev host was asked for and its addon is not there: a program that
+    /// reaches a GPU module is refused with this message, which says what was
+    /// looked for and what to do. A program that reaches none builds.
+    Missing(&'static str),
 }
 
 /// The `[build] dbg` policy (debugging.md Q4).
@@ -124,6 +149,7 @@ impl BuildOptions {
                 infer_const: false,
                 dbg: DbgPolicy::Keep,
                 source_maps: true,
+                dev_host: DevHost::Off,
             },
             Preset::Release => Self {
                 indent: false,
@@ -134,6 +160,7 @@ impl BuildOptions {
                 infer_const: true,
                 dbg: DbgPolicy::Refuse,
                 source_maps: false,
+                dev_host: DevHost::Off,
             },
         }
     }

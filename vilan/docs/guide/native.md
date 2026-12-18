@@ -102,8 +102,9 @@ message, rather than silently mis-compiled: the browser platform (`std::web::dom
 (deterministic teardown natively is its own slice; a resource with no `Drop`,
 such as a pipe node, builds as an ordinary move-only type), a handful of host bindings
 (`std::fs`'s file handles and its watcher among them),
-`--watch` (a native round is a full `cargo build`; the dev loop's hot-swap
-belongs to the JS backend), and **TLS**: a native client dialling `wss://` stops
+`--watch` and `--inspect` (they run on the JavaScript backend instead, and
+say so: a native round is a full `cargo build`, and the dev loop's hot-swap and
+node's inspector belong to the JS backend), and **TLS**: a native client dialling `wss://` stops
 at the dial with a message saying the native backend has no TLS — the URL is a
 value, so this one is refused when the program runs rather than when it builds.
 Dial `ws://`, behind a TLS-terminating proxy (caddy, nginx) when the server
@@ -368,10 +369,11 @@ after that turn, and closing the last window is the graceful stop SIGTERM makes
 — servers drain, `main` returns, exit code 0. A failure in a callback is the
 program's failure, exit code 1.
 
-**Native only, by name.** The JavaScript backend refuses a program that
-reaches `std::gfx`, saying so and naming both ways to ask for the native one
+**Native when built.** A JavaScript build of a program that reaches
+`std::gfx` is refused, saying so and naming both ways to ask for the native one
 (`--backend rust`, or `backend = "rust"` under `[package]`); `vilan check`
-accepts it.
+accepts it. While you work on the app, `vilan run --watch` and `vilan run
+--inspect` run it on the [dev host](#while-you-work-on-it-the-dev-host).
 
 **What happens underneath.** The window system's loop (`winit`) owns the
 process's main thread, and the program runs ON THAT THREAD, inside it: the
@@ -408,6 +410,77 @@ to ship beside a binary that draws.
 it a virtual one, and Mesa's software Vulkan draws without a GPU. To draw with
 no display at all — a test, a thumbnail — `Offscreen::new(width,
 height).render(draw)` draws one frame into a `std::image` picture.
+
+### While you work on it: the dev host
+
+A save should not cost a native build. So `vilan run --watch` and `vilan run
+--inspect` run a `std::gfx` or `std::ui` app on the **JavaScript dev host**:
+node, drawing through a node addon that ships with the toolchain. It is the
+same renderer and the same layout code as the native build, so the window
+looks the same.
+
+```sh
+vilan run --watch .     # rebuilds and restarts on every save
+vilan run --inspect .   # node's inspector: breakpoints in .vl files
+```
+
+Both run on the dev host whatever backend the package names, and say so in
+one line, so the switch is never silent:
+
+```text
+info: `--watch` runs on the JavaScript dev host; this package's backend is `rust` (./vilan.toml)
+```
+
+A plain `vilan run .` and every `vilan build` stay native. `vilan run
+--backend js` runs a GPU app on the dev host too.
+
+**A save restarts the app, and its windows come back where they were.** The
+new build is made first. If it fails, the error is printed and the running app
+is left alone. If it is good, the running app is asked to end: its windows
+close cleanly, on every system, and the new one opens each window at the
+place, size and maximised state the old one had. Windows are matched by the
+order they opened in and by title. A place no longer on a monitor is dropped.
+A window that did not have the focus opens without taking it on Windows and
+macOS; X11 and Wayland may give it the focus. On Wayland an app cannot place
+its own window, so only the size comes back. The places live in the watcher
+and are gone when it ends. Closing the app's last window by hand ends the
+app, as a program that ends by itself under `--watch` always has: the watcher
+goes on watching, and the next save starts it again, at its own place. Ending
+the watcher ends the app.
+
+**A breakpoint freezes the window.** The app's JavaScript runs on the thread
+that draws, so while it is paused the window draws nothing and does not
+answer. It goes on when you resume.
+
+**On Windows, while a window is dragged or resized** it keeps drawing, but
+timers and network replies wait until the mouse button is released. The
+system holds the app in its own loop for as long as the drag lasts.
+
+**The dev host is for development. Ship the native build.** A JavaScript
+build of a GPU app would name the addon by a path on your machine, so `vilan
+build --backend js` refuses one and says to build it natively. Frame times
+measured on the dev host say nothing about the shipped app: measure those
+with `vilan run --backend rust`.
+
+**What it needs.** Node 18 or later (on node, not deno or bun, which are
+refused by name), and the addon of the same toolchain version, beside the
+`vilan` executable. Each is checked before the app starts, and the message
+says what was found and what to do. An installed toolchain carries the addon:
+the installers, `vilan upgrade`, npm and Homebrew put it beside `vilan`, so
+nothing needs a compiler. When a toolchain that is already the newest release
+has no addon beside it, `vilan upgrade` fetches it from that release. A toolchain built from source gets it from
+`scripts/install-dev.sh`, or from `cargo build --release --manifest-path
+crates/vilan-rt-gfx-node/Cargo.toml` with `VILAN_GFX_NODE_ADDON` pointed at
+the library it writes. A desktop window (`std::window`) is not a GPU app: it
+stays native, and its page has the browser's own dev loop.
+
+**On Linux the addon is a glibc build.** The toolchain's own Linux binaries
+are musl builds that run on any distribution, but the addon is loaded into
+node, so it must match node's C library: it needs a node built against glibc
+2.28 or later, which is what nodejs.org's Linux builds and nearly every
+distribution's are. A node built against musl (Alpine's) and a glibc older
+than 2.28 are refused before the addon is opened. Run such an app natively
+with `vilan run --backend rust`.
 
 ## Elements and layout
 

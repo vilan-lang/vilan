@@ -10,6 +10,7 @@ use std::{
 use ariadne::{Color, Label, Report, ReportKind, sources};
 use clap::{Parser as _, Subcommand};
 mod bindgen;
+mod dev_host;
 mod explain;
 mod fix;
 mod hmr;
@@ -590,29 +591,28 @@ fn run_cli() -> ExitCode {
             inspect_brk,
         } => match effective_backend(backend.as_deref(), file.as_deref()) {
             Err(message) => report_error::<ExitCode>(&message),
-            Ok(chosen)
+            Ok(mut chosen) => {
+                // R3 (gfx-dev-host.md): `--watch` and `--inspect` run on the
+                // JavaScript dev host whatever backend was named, and say so
+                // when it was another (N216's rule: the CLI says when it does
+                // something other than what the command line suggests).
+                let dev_loop = dev_loop_flags(watch, inspect.is_some(), inspect_brk.is_some());
                 if chosen.backend == Backend::Rust
-                    && (inspect.is_some() || inspect_brk.is_some()) =>
-            {
-                report_error::<ExitCode>(&format!(
-                    "`--inspect` starts node's inspector, and {} runs no node: \
-                     debug the native binary with lldb or gdb (CodeLLDB in VS Code).",
-                    chosen.native_request()
-                ))
-            }
-            // `--watch` is the JS dev loop — HMR, a swapped bundle, a restarted
-            // node process. None of it exists natively yet (the round would be a
-            // full `cargo build`), so the combination is refused rather than
-            // silently taking the JS path.
-            Ok(chosen) if chosen.backend == Backend::Rust && watch => {
-                report_error::<ExitCode>(&format!(
-                    "{} has no `--watch` yet: the native round is a full `cargo build`, \
-                     and the dev loop's swap is the JS backend's. Re-run `vilan run` after an \
-                     edit.",
-                    chosen.native_request()
-                ))
-            }
-            Ok(backend) => {
+                    && let Some(flags) = &dev_loop
+                {
+                    eprintln!(
+                        "{} {}",
+                        paint::info_prefix(),
+                        dev_host_override_line(flags, &chosen)
+                    );
+                    chosen = ChosenBackend {
+                        backend: Backend::Js,
+                        source: BackendSource::Default,
+                    };
+                }
+                if chosen.backend == Backend::Js {
+                    use_dev_host();
+                }
                 let inspect = Inspect::from_flags(inspect, inspect_brk);
                 if inspect.is_some() {
                     FORCE_SOURCE_MAPS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -620,7 +620,7 @@ fn run_cli() -> ExitCode {
                 if watch {
                     run_watch(file, args, no_hmr, hmr_port, entry, inspect)
                 } else {
-                    run_once(file, &args, entry.as_deref(), &backend, inspect.as_ref())
+                    run_once(file, &args, entry.as_deref(), &chosen, inspect.as_ref())
                 }
             }
         },
@@ -961,6 +961,60 @@ fn native_workspace_refusal(chosen: &ChosenBackend, building: bool) -> String {
         "{head}browser bundle and a process server, and the native backend has neither yet. \
          {way_out}"
     )
+}
+
+/// The dev loop's flags a `vilan run` was given, as its info line names
+/// them (`--watch`, `--inspect`, `--watch` and `--inspect-brk`), or `None`.
+fn dev_loop_flags(watch: bool, inspect: bool, inspect_brk: bool) -> Option<String> {
+    let flags: Vec<&str> = [
+        (watch, "`--watch`"),
+        (inspect, "`--inspect`"),
+        (inspect_brk, "`--inspect-brk`"),
+    ]
+    .into_iter()
+    .filter_map(|(given, flag)| given.then_some(flag))
+    .collect();
+    (!flags.is_empty()).then(|| flags.join(" and "))
+}
+
+/// R3's info line: the dev loop's `flags` run on the JavaScript dev host,
+/// although `chosen` named the native backend. Information, not a warning:
+/// the command does what it was asked, on the backend that has a dev loop.
+fn dev_host_override_line(flags: &str, chosen: &ChosenBackend) -> String {
+    let named = match &chosen.source {
+        BackendSource::Manifest(path) => {
+            format!("this package's backend is `rust` ({})", path.display())
+        }
+        BackendSource::Default | BackendSource::Flag => {
+            "`--backend rust` is for `vilan run` and `vilan build` without them".to_string()
+        }
+    };
+    let verb = if flags.contains(" and ") {
+        "run"
+    } else {
+        "runs"
+    };
+    format!("{flags} {verb} on the JavaScript dev host; {named}")
+}
+
+/// Where a JavaScript build of this command sends `std::gfx` and `std::ui`
+/// (gfx-dev-host.md 3.4): set by `vilan run` alone, the one command that
+/// runs a GPU app on the dev host (R3, R4). Unset, a JavaScript build
+/// refuses a GPU program. A process-level setting for [`FORCE_SOURCE_MAPS`]'s
+/// reason: every compile of the command reads it.
+static DEV_HOST: std::sync::OnceLock<vilan_core::DevHost> = std::sync::OnceLock::new();
+
+/// This command runs GPU apps on the dev host: finds its addon, once. A
+/// missing addon refuses only a program that reaches a GPU module, with what
+/// was looked for and what to do.
+fn use_dev_host() {
+    DEV_HOST.get_or_init(|| {
+        let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        match dev_host::locate_addon() {
+            Ok(addon) => vilan_core::DevHost::Addon(leak(addon.display().to_string())),
+            Err(message) => vilan_core::DevHost::Missing(leak(message)),
+        }
+    });
 }
 
 /// Runs the project's build hooks before it is built (A9), reporting and
@@ -1796,6 +1850,22 @@ fn run_watch(
         activate_hmr(&file, hmr_port)
     };
     let mut state = WatchState::default();
+    // The connection to the GPU apps this session runs on the dev host, when
+    // it runs them there (`dev_host.rs`).
+    let mut dev_session = match DEV_HOST.get() {
+        Some(vilan_core::DevHost::Addon(_)) => match dev_host::Session::start() {
+            Ok(session) => Some(session),
+            Err(error) => {
+                eprintln!(
+                    "{} cannot listen for the dev host's apps on the loopback interface \
+                     ({error}): a save restarts a GPU app without keeping its windows' places",
+                    paint::warning_prefix()
+                );
+                None
+            }
+        },
+        _ => None,
+    };
     let code = watch_loop(&roots, move || {
         match &channel {
             Some(channel) => {
@@ -1813,7 +1883,16 @@ fn run_watch(
                 // The plain restart loop recompiles and respawns wholesale, so
                 // the per-leg skip doesn't drop in naturally here (there are no
                 // retained per-leg artifacts to reuse) (backlog E12).
-                if let Some(mut previous) = child.take() {
+                let mut previous = child.take();
+                // A GPU app on the dev host (gfx-dev-host.md section 4, stage
+                // 1) runs on until the new build is good, and is then asked to
+                // end, so its windows close cleanly and their places carry to
+                // the next round. Any other program is ended first, as always.
+                let gpu_app = match (&mut dev_session, previous.as_mut()) {
+                    (Some(session), Some(previous)) => session.linked(previous),
+                    _ => false,
+                };
+                if !gpu_app && let Some(mut previous) = previous.take() {
                     let _ = previous.kill();
                     let _ = previous.wait();
                     // The child is reaped, so nothing holds the round's temp
@@ -1821,8 +1900,43 @@ fn run_watch(
                     // writes it.
                     remove_watch_script();
                 }
-                child =
-                    build_and_spawn_run(file.clone(), &args, entry.as_deref(), inspect.as_ref());
+                let mut launching = || {
+                    if let Some(mut running) = previous.take() {
+                        let session = dev_session.as_mut().expect("a linked app has a session");
+                        if session.stop(&mut running) {
+                            eprintln!(
+                                "{} the app did not end within 5 seconds of being asked to, \
+                                 and was killed",
+                                paint::warning_prefix()
+                            );
+                        }
+                        remove_watch_script();
+                    }
+                    dev_session
+                        .as_mut()
+                        .map(dev_host::Session::environment)
+                        .unwrap_or_default()
+                };
+                child = build_and_spawn_run(
+                    file.clone(),
+                    &args,
+                    entry.as_deref(),
+                    inspect.as_ref(),
+                    &mut launching,
+                );
+                // A round that did not build left the app running.
+                if child.is_none()
+                    && let Some(running) = previous.take()
+                {
+                    eprintln!(
+                        "{}",
+                        paint::err(
+                            paint::Style::CYAN,
+                            "[watch] the app runs on as it was until the next good build"
+                        )
+                    );
+                    child = Some(running);
+                }
             }
         }
         // **This path has no failure verdict to give**, so it reports none, and
@@ -2455,11 +2569,18 @@ fn remove_watch_script() {
 /// Builds the run target and spawns it with Node **without waiting**, returning the
 /// child so the next `run --watch` round can stop it. `None` after reporting a
 /// compile error or a non-runnable project.
+///
+/// `launching` runs once the build is good, just before the program is
+/// written and started (or, for a workspace, before its artifacts are
+/// written): it ends the previous round's program if that is still running,
+/// and answers what to add to the new one's environment. A round that fails
+/// before it never calls it.
 fn build_and_spawn_run(
     file: Option<PathBuf>,
     args: &[String],
     entry: Option<&str>,
     inspect: Option<&Inspect>,
+    launching: &mut dyn FnMut() -> Vec<(&'static str, String)>,
 ) -> Option<ManagedChild> {
     let project = match resolve_project(file) {
         Ok(project) => project,
@@ -2474,19 +2595,23 @@ fn build_and_spawn_run(
     }
     // `mapped`: the round wrote the script's map (E257 S6), so node reports
     // a stack in `.vl` lines as `vilan run`'s does.
-    let launch = |script: &Path, cwd: Option<&Path>, mapped: bool| match spawn_watched_node(
-        script,
-        &node_flags(mapped, inspect),
-        args,
-        cwd,
-        &[],
-    ) {
-        Ok(child) => Some(child),
-        Err(error) => {
-            eprintln!("{} failed to launch `node`: {error}", paint::error_prefix());
-            None
-        }
-    };
+    let launch =
+        |script: &Path,
+         cwd: Option<&Path>,
+         mapped: bool,
+         environment: Vec<(&'static str, String)>| match spawn_watched_node(
+            script,
+            &node_flags(mapped, inspect),
+            args,
+            cwd,
+            &environment,
+        ) {
+            Ok(child) => Some(child),
+            Err(error) => {
+                eprintln!("{} failed to launch `node`: {error}", paint::error_prefix());
+                None
+            }
+        };
     match project {
         Project::Single { unit, platform, .. } => {
             let platform = platform.unwrap_or_default();
@@ -2509,6 +2634,7 @@ fn build_and_spawn_run(
                 None,
             )
             .ok()?;
+            let environment = launching();
             // Assets go beside the *canonical* build output — `<entry>.css`, where
             // `build` writes them and the served program reads them — not beside the
             // /tmp watch script Node executes (which nothing serves). Each watch
@@ -2548,7 +2674,7 @@ fn build_and_spawn_run(
                     return None;
                 }
             };
-            launch(&script, None, mapped)
+            launch(&script, None, mapped, environment)
         }
         Project::Workspace {
             root,
@@ -2570,6 +2696,9 @@ fn build_and_spawn_run(
                     return None;
                 }
             };
+            // The artifacts are written in place, under a program that may
+            // still hold them, so the previous one ends first here.
+            let environment = launching();
             if build_workspace_artifacts(&root, &members, false, Emission::WholeBundles, None)
                 .is_err()
             {
@@ -2577,7 +2706,7 @@ fn build_and_spawn_run(
             }
             let script = artifact_path(Path::new("dist"), &server.name, NODE_LEG);
             let mapped = source_map_path(&root.join(&script)).is_file();
-            launch(&script, Some(&root), mapped)
+            launch(&script, Some(&root), mapped, environment)
         }
         Project::Library { name, .. } => {
             not_buildable_library(&name);
@@ -5088,6 +5217,11 @@ fn compile_unit(
     // `check` output stays byte-identical.
     let mut options = unit.options;
     options.hmr = hmr;
+    if backend == Backend::Js
+        && let Some(dev_host) = DEV_HOST.get()
+    {
+        options.dev_host = *dev_host;
+    }
     if FORCE_SOURCE_MAPS.load(std::sync::atomic::Ordering::Relaxed) {
         options.source_maps = true;
     }

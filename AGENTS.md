@@ -253,6 +253,46 @@ Rust workspace, seventeen crates, plus the language's own tree:
   (`tests/support/atspi.rs`), skipped without at-spi2-core. Never start AT-SPI's launcher
   without a private `XDG_RUNTIME_DIR` and `GSETTINGS_BACKEND=memory`: it takes the user's
   `$XDG_RUNTIME_DIR/at-spi/bus` and writes the accessibility switch into their dconf.
+- `crates/vilan-rt-gfx-node` — the JavaScript dev host's node addon (gfx-dev-host.md, slices
+  S2 and S3): a `cdylib` over the GPU crate's host proper (`default-features = false`), outside
+  the workspace with its own lockfile (a subset of the GPU crate's), `about.toml` and notices, in
+  the `gfx` and `windows` legs. Every `__gfx_*` and `__ui_*` extern is exported under its own
+  name (`src/exports.rs`, `src/ui.rs`; its unit test walks std's source both ways); N-API and
+  libuv are declared in `src/napi.rs` and looked up in the running node at load (the only two
+  modules allowing `unsafe` are that and `src/uv.rs`). The loop is the paper's design B: libuv
+  handles on node's loop pump `winit` without blocking (Windows and macOS: a 4 ms timer while a
+  window is open); element timers ride a second timer, the contract's alarm. An animation is
+  PACED (`src/pacing.rs`, rule 1): after a frame that asked for the next, node's own turns stop
+  pumping and a frame-clock thread wakes the loop shortly before the display's next refresh, so
+  a present that waits for the display never holds node's turns. A program's throw and a
+  `process.exit` inside a callback are KEPT and handed to node only after the window system's
+  callback has returned (`loader.cjs` captures node's uncaught path for the duration and defers
+  the exit), and node's `exit` tears the windows down; nothing is left to a thread-local's
+  destructor (Windows crashed both ways). The compiler emits for it when the CLI asks
+  (S4): `vilan run` alone sets `BuildOptions::dev_host` (`vilan-core`'s `DevHost`), and a JS
+  build that reaches a `__gfx_*`/`__ui_*` extern then carries `loader.cjs` in its prelude and
+  calls the addon through it; any other JS build of a GPU program is refused (R4, R11).
+  `crates/vilan-cli/src/dev_host.rs` finds the addon (beside `vilan`, versioned or plain;
+  `VILAN_GFX_NODE_ADDON` overrides it for development and tests) and holds the watcher's
+  loopback link to the app: a save stops it gracefully, keeps its windows' places
+  (`src/places.rs`) and hands them to the next round. `run --watch` and `run --inspect` run
+  on the dev host whatever backend was named, with one info line (R3).
+  `crates/vilan-cli/tests/gfx_node.rs`, `ui_node.rs` (every `std::ui` example's windowless
+  mode prints the same on both hosts, and one runs in a window under node) and `dev_host.rs`
+  (the watch restart, the breakpoint, the info line and the refusals) drive it through
+  `vilan run`. It SHIPS (S5): every release archive carries it at its root as
+  `<stem>-<version>.<ext>` with `THIRD-PARTY-NOTICES-gfx-node.txt`; on Linux it is a glibc
+  build linked against glibc 2.28 in a digest-pinned manylinux_2_28 container
+  (`scripts/gfx-addon-manylinux.sh`, asserted by `scripts/check-glibc-floor.sh`) beside the
+  musl toolchain, and `loader.cjs` refuses a musl node or an older glibc before opening it.
+  `scripts/dev-host-smoke.sh` runs `ui-counter --check` on the dev host from an unpacked
+  archive (release.yml on each leg that runs its own target; the `gfx` leg on a hand-made
+  one). `install.sh`, `install.ps1`, `vilan upgrade`, `npm-package.sh`, `brew-formula.sh`
+  and `install-dev.sh` place it beside `vilan` and sweep other versions; `bump-version.sh`
+  refreshes the excluded crates' lockfiles so `--locked` builds survive a bump.
+  Its own tests (`tests/node.rs`, drivers in `tests/js/`) run under node in a window under xvfb;
+  `VILAN_GFX_NODE_TEST_VSYNC_HZ` and `VILAN_GFX_NODE_TEST_NO_DESCRIPTOR` are their test-only
+  switches (a present that waits for a refresh; X11 driven as Windows is).
 - `crates/vilan-image` — `std::image`'s codec core (M185, proposal/image.md): decode with a
   header-checked pixel limit and EXIF orientation, a Lanczos3 resampler of its own (sines from
   additions and multiplications, so both backends get the same bits), crop, encode — over the

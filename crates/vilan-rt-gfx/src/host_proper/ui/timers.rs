@@ -1,18 +1,21 @@
-//! `std::ui`'s element timers on the program's side (F176): the
-//! `__ui_timer` and `__ui_cancel_timer` externs over the tree's timers
-//! (`ui/timers.rs`, where the rules are), and the WAIT for them.
+//! `std::ui`'s element timers in the host (F176): the `__ui_timer` and
+//! `__ui_cancel_timer` functions over the tree's timers (`ui/timers.rs`,
+//! where the rules are), and the WAIT for them.
 //!
-//! # One executor timer
+//! # One alarm
 //!
-//! The tree keeps every element's timers; the host keeps at most ONE timer
-//! of the executor's (`vilan_rt::executor::timer`), armed for the earliest
-//! due time of them all and armed again whenever that time changes (a timer
-//! set, cancelled, fired, or gone with its element). Its firing runs a pass
-//! ([`fire`]) inside a turn, in a task of its own, as a `std::time::Timer`
-//! would: so element timers fire in the program's own loop on both of its
-//! loops — the window system's (the host's `shell.rs`), where the executor's
-//! earliest deadline is the turn's `Turn::Idle { deadline }` and so already
-//! one of `wait_for`'s, and the owned loop of a program with no display.
+//! The tree keeps every element's timers; the host keeps at most ONE alarm
+//! of the program's side armed ([`Alarms`], the contract's third item: the
+//! host's module documentation), for the earliest due time of them all, and
+//! arms it again whenever that time changes (a timer set, cancelled, fired,
+//! or gone with its element). Its firing runs a pass ([`fire`]) inside a
+//! turn. Natively the alarm is a timer of the executor's
+//! (`vilan_rt::executor::timer`) and the task that waits on it, as a
+//! `std::time::Timer` would be: so element timers fire in the program's own
+//! loop on both of its loops — the window system's (the host's `shell.rs`),
+//! where the executor's earliest deadline is the turn's `Turn::Idle {
+//! deadline }` and so already one of `wait_for`'s, and the owned loop of a
+//! program with no display.
 //! Built on the executor's deadline rather than beside it, the wake rules
 //! hold without a second wait in the shell: with no timer nothing is armed
 //! and an idle window wakes zero times; many timers are one deadline; and the
@@ -22,9 +25,10 @@
 //! # Time
 //!
 //! Due times are read from the host's one clock (`input::host_clock`, the
-//! clock a press's time is stamped by). The executor's timer is armed for
+//! clock a press's time is stamped by). The alarm is armed for
 //! the WHOLE milliseconds that cover the wait (rounded up), so when it fires
 //! the clock has reached the due time and the pass finds the timer due.
+//! An alarm never fires early on that clock: the contract asks it of a host.
 //!
 //! An armed timer keeps the program running, as a pending `std::time::Timer`
 //! does: a repeating timer on an element that stays is a program that does
@@ -38,7 +42,7 @@
 //! from its first call the clock moves only by that call, which steps it to
 //! each due time in turn and runs that time's pass, so what fires, and in
 //! which order, follows from the program alone, never from the machine's
-//! speed. While it is stopped no executor timer is armed: no timer wakes the
+//! speed. While it is stopped no alarm is armed: no timer wakes the
 //! program, and a timer left pending does not keep it running. Presses keep
 //! the host's clock (a delivered press carries no time anyway).
 
@@ -46,15 +50,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use vilan_rt::executor::{TimerHandle, spawn, timer as executor_timer};
-use vilan_rt::panic_with;
-
 use super::{Node, with_tree};
-use crate::host::input::host_clock;
+use crate::host_proper::input::host_clock;
+use crate::host_proper::{Alarms, fail};
 use crate::ui::{Handler, TimerId};
 
 thread_local! {
-    /// The executor timer armed for the earliest due time, if any.
+    /// The alarm the program's side gave ([`set_alarms`]).
+    static ALARMS: RefCell<Option<Rc<dyn Alarms>>> = const { RefCell::new(None) };
+    /// The alarm armed for the earliest due time, if any.
     static ARMED: RefCell<Option<Armed>> = const { RefCell::new(None) };
     /// The timers' clock once the program stopped it (the module's "A
     /// stopped clock").
@@ -68,7 +72,26 @@ fn clock() -> Duration {
 
 struct Armed {
     due: Duration,
-    handle: TimerHandle,
+    /// Cancels it.
+    cancel: Box<dyn FnOnce()>,
+}
+
+/// This thread's alarm, from now on: the host's `set_alarms`.
+pub(crate) fn set_alarms(alarms: Rc<dyn Alarms>) {
+    ALARMS.with(|slot| *slot.borrow_mut() = Some(alarms));
+}
+
+/// Arms this thread's alarm for `milliseconds`, to [`fire`].
+fn arm(milliseconds: i32) -> Box<dyn FnOnce()> {
+    let alarms = ALARMS
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| {
+            fail(
+                "a `std::ui` timer was set before the host gave its alarm: a host calls \
+             `set_alarms` on the thread that draws before the program runs",
+            )
+        });
+    alarms.arm(milliseconds, Box::new(fire))
 }
 
 /// `__ui_timer(node, delay, period, handler)` — a timer on the element:
@@ -106,7 +129,7 @@ pub fn cancel_timer(id: f64) {
 /// number at all is the program's mistake.
 fn milliseconds(value: f64, what: &str) -> Duration {
     if !value.is_finite() {
-        panic_with(&format!(
+        fail(&format!(
             "a `std::ui` timer's {what} must be a finite number of milliseconds, not {value}"
         ));
     }
@@ -141,7 +164,7 @@ pub fn timer_count() -> i32 {
     with_tree(|tree| i32::try_from(tree.timer_count()).unwrap_or(i32::MAX))
 }
 
-/// Arms the executor's timer for the earliest due time of the tree's timers,
+/// Arms the alarm for the earliest due time of the tree's timers,
 /// when that is not the time it is armed for: cancelling the one armed
 /// before, and arming none when no timer is left or the clock is stopped.
 pub(crate) fn rearm() {
@@ -154,23 +177,15 @@ pub(crate) fn rearm() {
         }
         let old = armed.take();
         if let Some(due) = due {
-            let handle = executor_timer(covering_milliseconds(due, clock()));
-            let waited = handle.clone();
-            spawn(
-                async move {
-                    if waited.wait(None).await {
-                        fire();
-                    }
-                },
-                "std::ui timer",
-            );
-            *armed = Some(Armed { due, handle });
+            let cancel = arm(covering_milliseconds(due, clock()));
+            *armed = Some(Armed { due, cancel });
         }
         old
     });
-    // Cancelled with nothing borrowed: its waiting task ends with `false`.
+    // Cancelled with nothing borrowed (natively, its waiting task ends with
+    // `false`).
     if let Some(old) = old {
-        old.handle.cancel();
+        (old.cancel)();
     }
 }
 
@@ -181,7 +196,7 @@ pub(crate) fn covering_milliseconds(due: Duration, now: Duration) -> i32 {
     i32::try_from(wait).unwrap_or(i32::MAX)
 }
 
-/// The executor's timer fired: one pass over the tree's timers due now (the
+/// The alarm fired: one pass over the tree's timers due now (the
 /// rules are `ui/timers.rs`'s), each handler called with nothing of the tree
 /// borrowed, and the next due time armed — on the way out of a failing
 /// handler too.
@@ -207,6 +222,3 @@ fn pass(now: Duration) {
         drop(handler);
     }
 }
-
-#[cfg(test)]
-mod tests;

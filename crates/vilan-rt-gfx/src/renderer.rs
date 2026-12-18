@@ -299,7 +299,10 @@ fn premultiplied(pixels: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A texture a frame is drawn into, and its size in device pixels.
+/// A texture a frame is drawn into, and the size of the frame in device
+/// pixels: its top left corner, when the texture is larger (a window's
+/// buffers while it is resized, `window.rs`). The background covers the whole
+/// texture.
 pub(crate) struct Target<'a> {
     pub(crate) view: &'a wgpu::TextureView,
     pub(crate) width: u32,
@@ -340,6 +343,25 @@ fn instance_buffer(device: &wgpu::Device, label: &str, bytes: u64) -> wgpu::Buff
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+/// `color` as a pass clears an sRGB target with it: premultiplied LINEAR
+/// values.
+pub(crate) fn clear_color(color: Color) -> wgpu::Color {
+    let [red, green, blue, alpha] = color.sanitized();
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    wgpu::Color {
+        r: f64::from(linear(red) * alpha),
+        g: f64::from(linear(green) * alpha),
+        b: f64::from(linear(blue) * alpha),
+        a: f64::from(alpha),
+    }
 }
 
 impl Renderer {
@@ -668,21 +690,6 @@ impl Renderer {
             }),
         );
 
-        let [red, green, blue, alpha] = background.sanitized();
-        // The clear colour is written to an sRGB target as LINEAR values.
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let clear = wgpu::Color {
-            r: f64::from(linear(red) * alpha),
-            g: f64::from(linear(green) * alpha),
-            b: f64::from(linear(blue) * alpha),
-            a: f64::from(alpha),
-        };
         let mut command_encoder =
             context
                 .device
@@ -697,12 +704,13 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
+                        load: wgpu::LoadOp::Clear(clear_color(background)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
             for batch in &self.frame.batches {
                 match batch.kind {

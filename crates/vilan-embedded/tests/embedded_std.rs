@@ -216,7 +216,11 @@ fn the_optional_crates_embed_and_materialize_beside_the_runtime() {
             "tao = { version = \"=0.37.2\"",
         ),
         // native-ui.md P1: the GPU crate, outside the workspace (R11), its
-        // exact pins and its two sibling path dependencies kept.
+        // exact pins and its two sibling path dependencies kept; optional
+        // since gfx-dev-host.md S1, and turned on by its default feature,
+        // whose `[features]` block the materialized manifest keeps (without
+        // it the generated project would build the GPU crate with no native
+        // side at all).
         (
             "vilan-rt-gfx",
             RT_GFX_MANIFEST,
@@ -230,7 +234,12 @@ fn the_optional_crates_embed_and_materialize_beside_the_runtime() {
         (
             "vilan-rt-gfx",
             RT_GFX_MANIFEST,
-            "vilan-rt-poll = { path = \"../vilan-rt-poll\" }",
+            "vilan-rt-poll = { path = \"../vilan-rt-poll\", optional = true }",
+        ),
+        (
+            "vilan-rt-gfx",
+            RT_GFX_MANIFEST,
+            "[features]\ndefault = [\"native\"]\nnative = [\"dep:vilan-rt\", \"dep:vilan-rt-poll\"]",
         ),
     ];
     // native-ui.md P1: the GPU crate's shader is source the collector carries

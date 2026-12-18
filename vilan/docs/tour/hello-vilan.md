@@ -19,7 +19,8 @@ On Windows, in PowerShell:
 irm https://github.com/vilan-lang/vilan/releases/latest/download/install.ps1 | iex
 ```
 
-Either way `vilan` (and `vilan-lsp`, the language server) lands in
+Either way `vilan` (and `vilan-lsp`, the language server, and the node addon
+that runs GPU apps under `vilan run --watch`) lands in
 `~/.vilan/bin` (`%USERPROFILE%\.vilan\bin` on Windows). The unix script
 prints the PATH line to add; the PowerShell one edits your user PATH
 itself, so open a new terminal afterwards. `vilan --version` confirms it

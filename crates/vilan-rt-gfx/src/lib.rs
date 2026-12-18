@@ -19,10 +19,14 @@
 //! | Layer | [`SceneBuilder::push_layer`]: opacity |
 //!
 //! A vilan program reaches this crate through `std::gfx`
-//! (`vilan/std/src/gfx.vl`): [`host`] is its side of the seam, and the host
-//! that runs the program's event loop inside the window system's on the main
-//! thread (native-ui.md R8). The surface maps onto this API as described
-//! below.
+//! (`vilan/std/src/gfx.vl`): [`host_proper`] is the host that runs the
+//! program inside the window system's loop on the main thread (native-ui.md
+//! R8) and the functions behind `std::gfx` and `std::ui`, whoever the program
+//! is; `host` (the cargo feature `native`, on by default) is the native
+//! program's side of the seam over it, at the paths the Rust backend emits
+//! (gfx-dev-host.md S1, where the contract between the two is in
+//! [`host_proper`]'s documentation). The surface maps onto this API as
+//! described below.
 //!
 //! # How a frame is drawn
 //!
@@ -88,7 +92,7 @@
 //!
 //! A frame callback fills a [`SceneBuilder`] the host holds for the frame;
 //! the vilan `Frame` it is handed is that frame's token, and each primitive
-//! crosses as the numbers it is made of (one call into [`host`] per
+//! crosses as the numbers it is made of (one call into [`host_proper`] per
 //! primitive, nothing allocated per primitive), `push_*`/`pop` as plain calls.
 //! Misuse is one error at [`SceneBuilder::finish`], raised as the program's
 //! failure, not a check per call. A shaped [`TextLayout`], an [`Image`]
@@ -133,10 +137,14 @@
 
 mod atlas;
 mod color;
+#[cfg(windows)]
+mod composition;
 mod encode;
 mod geometry;
 mod gpu;
+#[cfg(feature = "native")]
 pub mod host;
+pub mod host_proper;
 mod offscreen;
 mod order;
 mod path;
@@ -157,6 +165,9 @@ pub use renderer::FrameStats;
 pub use scene::{Border, Image, Rectangle, Scene, SceneBuilder, SceneError, Shadow, Underline};
 pub use text::{FontFamily, SUBPIXEL_BINS, TextLayout, TextStyle, TextSystem};
 pub use units::Units;
+/// The GPU layer, re-exported so a caller (a second host, gfx-dev-host.md)
+/// names the same `wgpu` this crate was built against.
+pub use wgpu;
 pub use window::{FrameOutcome, WindowRenderer};
 /// The window layer, re-exported so a caller names the same `winit` this
 /// crate was built against.

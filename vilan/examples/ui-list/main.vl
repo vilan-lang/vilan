@@ -26,11 +26,35 @@
 //             last action, and what the frame took (layout, paint, the window's
 //             draw of the frame before) — and the first frame's scroll box; the
 //             test drives it with the wheel, a click and the three keys
+//   --check --font <ttf>
+//             no window: the screen laid out and driven with `deliver` — the wheel,
+//             a click on a row, and the three keys — with what each step left
+//             printed: the offset and the scroll's range, the row clicked and
+//             its clicks, the first rows and the boxes of the first rows the
+//             column holds; 1,000 rows unless --rows says otherwise
 //   --rows N  N rows instead of 10,000
 
-import std::gfx::{ Color, Frame, KeyName, KeyPress, Point, Window, dp };
+import std::display::Display;
+import std::fs::read_bytes;
+import std::gfx::{
+	Button,
+	Color,
+	Event,
+	FontFamily,
+	Frame,
+	KeyName,
+	KeyPress,
+	Modifiers,
+	Point,
+	Pointer,
+	Scroll,
+	Size,
+	Window,
+	dp,
+	register_font,
+};
 import std::io::print;
-import std::process::args;
+import std::process::{ args, exit };
 import std::range::Range;
 import std::reactive::{ ListCell, Signal, SignalCell };
 import std::shared::Shared;
@@ -40,10 +64,12 @@ import std::ui::{
 	ScrollElement,
 	Style,
 	column,
+	deliver,
 	draw,
 	each_by,
 	hovered,
 	last_frame,
+	layout,
 	mount,
 	row,
 	scroll,
@@ -102,32 +128,35 @@ fun list_row(entry: SignalCell<Entry>, entries: ListCell<Entry>, clicked: Shared
 	</row>.element()
 }
 
-fun main() {
-	let arguments = args();
-	let smoke = arguments.contains("--smoke");
-	mut count = 10000;
-	for index in Range::new(1, arguments.len().as_i32()) {
-		if arguments[(index - 1).as_usize()] == "--rows" {
-			count = arguments[index.as_usize()].parse_f64().unwrap_or(10000.0).as_i32();
-		}
-	}
-	let window = match Window::builder().title("vilan ui list").size(dp(480), dp(640)).open() {
-		Ok(let window) => window,
-		// No display, no GPU: say why.
-		Err(let reason) => {
-			print(i"no window: {reason}");
-			ret;
-		},
-	};
+/// The list's state: its entries, and what the screen's handlers write.
+struct ListState {
+	entries: ListCell<Entry>,
+	next_id: Shared<i32>,
+	clicked: Shared<i32>,
+	action: Shared<str>,
+	offset: SignalCell<Point>,
+}
+
+fun list_state(count: i32): ListState {
 	mut initial: List<Entry> = [];
 	for id in Range::new(0, count) {
 		initial.push(Entry { id, clicks = 0 });
 	}
-	let entries: ListCell<Entry> = ListCell::of(initial);
-	let next_id: Shared<i32> = Shared::new(count);
-	let clicked: Shared<i32> = Shared::new(-1);
-	let action: Shared<str> = Shared::new("none");
-	let offset: SignalCell<Point> = Signal::new(Point::new(dp(0), dp(0)));
+	ListState {
+		entries = ListCell::of(initial),
+		next_id = Shared::new(count),
+		clicked = Shared::new(-1),
+		action = Shared::new("none"),
+		offset = Signal::new(Point::new(dp(0), dp(0))),
+	}
+}
+
+/// The screen: a heading, and the rows in a scroll (answered beside the root).
+fun list_screen(state: ListState, count: i32, font: Option<str>): (ScrollElement, Element) {
+	let entries = state.entries;
+	let next_id = state.next_id;
+	let clicked = state.clicked;
+	let action = state.action;
 	// The three keys: a row added at the top, the top row removed, the bottom row
 	// moved to the top.
 	let on_key = |key: KeyPress| {
@@ -148,7 +177,7 @@ fun main() {
 			_ => {},
 		}
 	};
-	let viewport: ScrollElement = <scroll grow(1.0) offset(offset) label("viewport")>
+	let viewport: ScrollElement = <scroll grow(1.0) offset(state.offset) label("viewport")>
 		<column label("rows")>
 			{each_by(
 				entries,
@@ -157,16 +186,51 @@ fun main() {
 			)}
 		</column>
 	</scroll>;
-	let root = <column
-		style(style().text_color(Color::rgb(30, 30, 40)))
-		label("list")
-		on_key(on_key)
-	>
+	let look = match font {
+		Some(let family) => style()
+			.text_color(Color::rgb(30, 30, 40))
+			.font(FontFamily::Named(family)),
+		None => style().text_color(Color::rgb(30, 30, 40)),
+	};
+	let root = <column style(look) label("list") on_key(on_key)>
 		<text padding(dp(12)) style(style().weight(700))>
 			{i"{count} rows: scroll, click one, or press a, d or m"}
 		</text>
 		{viewport}
-	</column>;
+	</column>.element();
+	(viewport, root)
+}
+
+fun main() {
+	let arguments = args();
+	let checking = arguments.contains("--check");
+	// The check lays out a thousand rows: every step it prints is about the rows
+	// in view, and a thousand lay out quickly on either backend.
+	mut count = if checking { 1000 } else { 10000 };
+	for index in Range::new(1, arguments.len().as_i32()) {
+		if arguments[(index - 1).as_usize()] == "--rows" {
+			count = arguments[index.as_usize()].parse_f64().unwrap_or(count.as_f64()).as_i32();
+		}
+	}
+	if checking {
+		check(arguments, count);
+		ret;
+	}
+	let smoke = arguments.contains("--smoke");
+	let window = match Window::builder().title("vilan ui list").size(dp(480), dp(640)).open() {
+		Ok(let window) => window,
+		// No display, no GPU: say why.
+		Err(let reason) => {
+			print(i"no window: {reason}");
+			ret;
+		},
+	};
+	let state = list_state(count);
+	let entries = state.entries;
+	let clicked = state.clicked;
+	let action = state.action;
+	let offset = state.offset;
+	let (viewport, root) = list_screen(state, count, None);
 	mount(window, root);
 	if !smoke {
 		ret;
@@ -184,6 +248,102 @@ fun main() {
 			print(i"box viewport {bounds.x.value()} {bounds.y.value()} {bounds.width.value()} {bounds.height.value()} range={viewport.range().height.value()}");
 		}
 	});
+}
+
+/// Check mode: the screen with no window, driven as the smoke test drives the
+/// window, each step's result printed after a layout.
+fun check(arguments: List<str>, count: i32) {
+	let font = match register_font(read_bytes(after(arguments, "--font"))) {
+		Ok(let families) => families[0],
+		Err(let reason) => {
+			print(i"font: {reason}");
+			exit(2);
+			""
+		},
+	};
+	let size = Size::new(dp(480), dp(640));
+	let state = list_state(count);
+	let entries = state.entries;
+	let offset = state.offset;
+	let clicked = state.clicked;
+	let action = state.action;
+	let (viewport, root) = list_screen(state, count, Some(font));
+	let report = |what: str| {
+		layout(root, size, 1.0);
+		let list = entries.get();
+		mut first: List<str> = [];
+		for at in Range::new(0, 3) {
+			if at.as_usize() < list.len() {
+				let entry = list[at.as_usize()];
+				first.push(i"{entry.id}:{entry.clicks}");
+			}
+		}
+		mut clicks = 0;
+		for entry in list {
+			if entry.id == clicked.read() {
+				clicks = entry.clicks;
+			}
+		}
+		mut boxes: List<str> = [];
+		for entry in root.outline() {
+			if entry.kind == "row" && entry.depth == 3 && boxes.len() < 3 {
+				boxes.push(i"{entry.bounds.x.value()},{entry.bounds.y.value()} {entry.bounds.width.value()}x{entry.bounds.height.value()}");
+			}
+		}
+		print(i"{what}: offset={offset.get().y.value()} range={viewport.range().height.value()} rows={entries.size()} clicked={clicked.read()}:{clicks} action={action.read()} first=[{first.join(" ")}] boxes=[{boxes.join(" ")}]");
+	};
+	let none = Modifiers { shift = false, control = false, alt = false, meta = false };
+	let primary = |at: Point| Pointer { position = at, button = Button::Left, modifiers = none };
+	let key = |typed: str| KeyPress {
+		key = KeyName::Char(typed),
+		repeat = false,
+		modifiers = none,
+	};
+
+	// 1. The first layout, and the scroll's box.
+	report("first layout");
+	let bounds = viewport.element().bounds();
+	print(i"box viewport {bounds.x.value()} {bounds.y.value()} {bounds.width.value()} {bounds.height.value()}");
+	let middle = Point::new(bounds.x + bounds.width / 2.0, bounds.y + bounds.height / 2.0);
+
+	// 2. Three wheel notches: the offset moves, and the rows with it.
+	for notch in Range::new(1, 4) {
+		deliver(root, Event::PointerMoved(middle));
+		deliver(root, Event::Scrolled(Scroll {
+			position = middle,
+			x = dp(0),
+			y = dp(-48),
+			modifiers = none,
+		}));
+		report(i"wheel {notch}");
+	}
+
+	// 3. A click on the row under the pointer: its count, and no other.
+	deliver(root, Event::PointerPressed(primary(middle)));
+	deliver(root, Event::PointerReleased(primary(middle)));
+	report("click");
+
+	// 4. The keys: a row added at the top, the top row removed, the bottom row
+	// moved to the top.
+	for typed in ["a", "d", "m"] {
+		deliver(root, Event::KeyPressed(key(typed)));
+		report(i"key {typed}");
+	}
+
+	// 5. Back to the top, by the program: the offset it wrote, the first rows.
+	offset.set(Point::new(dp(0), dp(0)));
+	report("scrolled to the top");
+}
+
+fun after(arguments: List<str>, flag: str): str {
+	for index in Range::new(1, arguments.len().as_i32()) {
+		if arguments[(index - 1).as_usize()] == flag {
+			ret arguments[index.as_usize()];
+		}
+	}
+	print(i"{flag} needs a value");
+	exit(2);
+	""
 }
 
 main();

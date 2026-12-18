@@ -145,8 +145,9 @@ dbg = "strip"    # dbg(x) is x and dbg_stack() nothing; "keep" prints in release
   build ends with `Built natively in <time>` there (or `Up to date
   natively` when there was nothing to compile), then the usual `Compiled
   <source> -> <binary>` on stdout; `vilan run` below shows the whole
-  transcript. `vilan run --backend rust` runs the binary it built; it
-  takes no `--watch`. Without the flag, the package's own
+  transcript. `vilan run --backend rust` runs the binary it built; with
+  `--watch` or `--inspect` it runs on the JavaScript backend instead,
+  and says so (`vilan run` below). Without the flag, the package's own
   `[package] backend = "js" | "rust"` decides (a package that is always
   native writes `backend = "rust"` once); the flag, when given, overrides
   it either way.
@@ -444,9 +445,25 @@ report.
 - `--inspect[=[host:]port]`: run under node's inspector (default
   `127.0.0.1:9229`) with the program's source map, so a debugger that
   attaches sets breakpoints in `.vl` files. `--inspect-brk` also holds the
-  program before its first line until the debugger resumes it. Neither takes
-  `--watch` or `--backend rust`. See
+  program before its first line until the debugger resumes it. Under
+  `--watch`, every round starts under the inspector again. See
   [debugging](../guide/debugging.md#in-a-debugger).
+
+`--watch` and `--inspect` run on the JavaScript backend whatever backend
+the flag or the manifest names: the native backend has no dev loop and no
+node. When that overrides a named `rust`, one line says so:
+``info: `--watch` runs on the JavaScript dev host; this package's backend
+is `rust` (./vilan.toml)``. A `std::gfx` or `std::ui` app then runs on
+the **dev host**: node, drawing through the addon that ships beside
+`vilan` (versioned `libvilan_rt_gfx_node-<version>.so`, or the plain name;
+`.dll` and `.dylib` on Windows and macOS; every install channel puts it
+there; `VILAN_GFX_NODE_ADDON` names another, for development). On Linux the
+addon is a glibc build and needs a node built against glibc 2.28 or later. A save restarts it only once the new build is
+good, its windows where they were; a failed build leaves it running. See
+the native guide's
+[dev host](../guide/native.md#while-you-work-on-it-the-dev-host). A
+JavaScript `vilan build` of a GPU app is refused: the dev host is for
+development, and the shipped app is native.
 
 A program `vilan run` starts runs with node's `--enable-source-maps` whenever
 its build wrote a map (the `debug` preset's default), so an uncaught panic's
