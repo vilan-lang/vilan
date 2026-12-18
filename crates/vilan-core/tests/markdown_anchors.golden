@@ -81,6 +81,7 @@ guide/native.md h1 native-binaries
 guide/native.md h2 what-it-reaches-and-what-it-refuses-by-name
 guide/native.md h2 a-desktop-window
 guide/native.md h2 a-gpu-drawn-window
+guide/native.md h3 while-you-work-on-it-the-dev-host
 guide/native.md h2 elements-and-layout
 guide/native.md h3 interaction
 guide/native.md h3 lists-and-conditional-children
